@@ -1,0 +1,23 @@
+# SMA(20/50) cross on SPY minute bars, Alpaca IEX data.
+# First: scripts/paper-env.sh stratwright download --symbols SPY \
+#   --start 2025-01-02 --end 2025-04-01 --bars 60 --adjustment split --calendar
+title = "SMA 20/50 cross, SPY 1-minute, Q1 2025"
+venue = "alpaca"
+start = "2025-01-02"
+end = "2025-04-01"
+initial_cash = 100000
+sessions = true
+
+[bars]
+span_secs = 60
+adjustment = "split"
+
+[fill]
+model = "next_bar_open"
+
+[[strategy]]
+kind = "sma_cross"
+symbol = "SPY"
+fast = 20
+slow = 50
+weight = 0.5

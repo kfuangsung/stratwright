@@ -1,0 +1,38 @@
+[package]
+name = "stratwright-kraken"
+description = "Kraken spot venue adapter: capability profile, fee model, public history, and the live adapter (signed REST orders, WS v2 executions and market data)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+stratwright-core.workspace = true
+stratwright-data.workspace = true
+stratwright-sim.workspace = true
+stratwright-live.workspace = true
+rust_decimal.workspace = true
+jiff.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The same HTTP and WebSocket stacks alpacars uses, so the tree holds one of each.
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "native-tls", "charset", "http2", "system-proxy"] }
+tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+# Kraken's request signature: HMAC-SHA512 over the path and SHA-256(nonce + body).
+hmac = "0.13"
+sha2 = "0.11"
+base64 = "0.22"
+
+[dev-dependencies]
+rust_decimal_macros.workspace = true
+stratwright-venue-tests.workspace = true
+# A stateful mock of Kraken's private REST API and WS v2 executions channel.
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,281 @@
+//! The risk gate, inside `Engine::step`: every intent passes it before a
+//! command leaves the engine. A refused intent never reaches the venue; the
+//! strategy gets an `Order` event with `Rejected(Risk(..))` instead.
+
+use std::fmt;
+
+use rust_decimal::Decimal;
+use stratwright_core::{
+    ClientOrderId, Instruments, Ledger, Money, OrderIntent, Price, Qty, Side, StrategyId,
+    VenueCapabilities, Violation, capabilities, notional,
+};
+
+use crate::cache::{MarketCache, to_price};
+use crate::engine::Book;
+
+/// Limits the gate enforces. `None` means "no limit". Defaults live here and
+/// only here.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RiskLimits {
+    /// Largest single order, as `qty × reference price × multiplier`.
+    pub max_order_notional: Option<Money>,
+    /// Largest absolute position per symbol, counting open orders on the
+    /// same side as if they filled.
+    pub max_position_notional: Option<Money>,
+    pub max_open_orders_per_strategy: Option<usize>,
+    pub max_open_orders_total: Option<usize>,
+    /// A limit or stop price may sit at most this fraction away from the
+    /// current mark (0.10 = 10%). Skipped when there is no mark.
+    pub price_band: Option<Decimal>,
+    /// Buys must be covered by cash left after open buy orders and
+    /// `min_cash_buffer`.
+    pub require_cash_for_buys: bool,
+    pub min_cash_buffer: Money,
+}
+
+impl RiskLimits {
+    /// `self` with a config change's `key=value` lines applied. Keys are
+    /// the field names; numbers are plain decimals; `none` lifts an
+    /// optional limit. Any bad line refuses the whole change.
+    pub fn with_changes(&self, c: &stratwright_core::ConfigChange) -> Result<Self, String> {
+        fn dec(k: &str, v: &str) -> Result<Decimal, String> {
+            v.parse::<Decimal>()
+                .map_err(|_| format!("{k}: not a number: {v}"))
+        }
+        fn opt<T>(v: &str, f: impl FnOnce() -> Result<T, String>) -> Result<Option<T>, String> {
+            if v.eq_ignore_ascii_case("none") {
+                Ok(None)
+            } else {
+                f().map(Some)
+            }
+        }
+        let count = |k: &str, v: &str| {
+            v.parse::<usize>()
+                .map_err(|_| format!("{k}: not a count: {v}"))
+        };
+        let mut l = self.clone();
+        for (k, v) in c.pairs()? {
+            match k {
+                "max_order_notional" => l.max_order_notional = opt(v, || dec(k, v).map(Money))?,
+                "max_position_notional" => {
+                    l.max_position_notional = opt(v, || dec(k, v).map(Money))?
+                }
+                "max_open_orders_per_strategy" => {
+                    l.max_open_orders_per_strategy = opt(v, || count(k, v))?
+                }
+                "max_open_orders_total" => l.max_open_orders_total = opt(v, || count(k, v))?,
+                "price_band" => l.price_band = opt(v, || dec(k, v))?,
+                "require_cash_for_buys" => {
+                    l.require_cash_for_buys =
+                        v.parse().map_err(|_| format!("{k}: not true/false: {v}"))?;
+                }
+                "min_cash_buffer" => l.min_cash_buffer = Money(dec(k, v)?),
+                other => return Err(format!("unknown risk limit {other}")),
+            }
+        }
+        Ok(l)
+    }
+}
+
+impl Default for RiskLimits {
+    fn default() -> Self {
+        Self {
+            max_order_notional: None,
+            max_position_notional: None,
+            max_open_orders_per_strategy: Some(20),
+            max_open_orders_total: Some(100),
+            price_band: Some(Decimal::new(10, 2)),
+            require_cash_for_buys: true,
+            min_cash_buffer: Money::ZERO,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum RiskReject {
+    /// The kill switch is on.
+    Halted(String),
+    UnknownInstrument,
+    Capability(Violation),
+    /// A market order with no quote, trade or bar to price it against.
+    NoReferencePrice,
+    OrderNotional {
+        notional: Money,
+        max: Money,
+    },
+    PositionNotional {
+        notional: Money,
+        max: Money,
+    },
+    TooManyOpenOrders {
+        open: usize,
+        max: usize,
+    },
+    PriceBand {
+        price: Price,
+        mark: Price,
+    },
+    InsufficientCash {
+        need: Money,
+        available: Money,
+    },
+    /// Shorting is not allowed for this asset class at this venue.
+    ShortingNotAllowed,
+    /// An open order on the same symbol has the opposite side (venues refuse
+    /// these as potential wash trades).
+    OpposingOrder(ClientOrderId),
+}
+
+impl fmt::Display for RiskReject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Halted(why) => write!(f, "trading halted: {why}"),
+            Self::UnknownInstrument => f.write_str("unknown instrument"),
+            Self::Capability(v) => write!(f, "{v}"),
+            Self::NoReferencePrice => f.write_str("no reference price for a market order"),
+            Self::OrderNotional { notional, max } => {
+                write!(f, "order notional {notional} exceeds {max}")
+            }
+            Self::PositionNotional { notional, max } => {
+                write!(f, "position notional {notional} would exceed {max}")
+            }
+            Self::TooManyOpenOrders { open, max } => write!(f, "{open} open orders, limit {max}"),
+            Self::PriceBand { price, mark } => {
+                write!(f, "price {price} is outside the band around {mark}")
+            }
+            Self::InsufficientCash { need, available } => {
+                write!(f, "needs {need} cash, {available} available")
+            }
+            Self::ShortingNotAllowed => f.write_str("shorting not allowed"),
+            Self::OpposingOrder(cid) => write!(f, "opposing open order {cid}"),
+        }
+    }
+}
+
+/// Everything the gate reads. Borrowed from the engine for one check.
+pub(crate) struct RiskInput<'a> {
+    pub limits: &'a RiskLimits,
+    pub caps: &'a VenueCapabilities,
+    pub halted: Option<&'a str>,
+    pub instruments: &'a Instruments,
+    pub ledger: &'a Ledger,
+    pub book: &'a Book,
+    pub cache: &'a MarketCache,
+    pub strategy: StrategyId,
+    /// The order being replaced: its quantity no longer counts.
+    pub replacing: Option<ClientOrderId>,
+}
+
+/// The price the gate values an intent at: its limit, else its stop, else
+/// the touch on its side.
+fn reference_price(o: &OrderIntent, cache: &MarketCache) -> Option<Price> {
+    o.kind
+        .limit()
+        .or(o.kind.stop())
+        .or_else(|| cache.touch(o.sym, o.side == Side::Buy).and_then(to_price))
+}
+
+pub(crate) fn check(input: &RiskInput<'_>, o: &OrderIntent) -> Result<(), RiskReject> {
+    let RiskInput {
+        limits,
+        caps,
+        halted,
+        instruments,
+        ledger,
+        book,
+        cache,
+        strategy,
+        replacing,
+    } = *input;
+    if let Some(why) = halted {
+        return Err(RiskReject::Halted(why.to_string()));
+    }
+    let inst = instruments
+        .get(o.sym)
+        .ok_or(RiskReject::UnknownInstrument)?;
+    capabilities::check(caps, inst, o).map_err(RiskReject::Capability)?;
+
+    let px = reference_price(o, cache).ok_or(RiskReject::NoReferencePrice)?;
+    let mult = inst.multiplier;
+    let order_notional = notional(o.qty, px, mult);
+    if let Some(max) = limits.max_order_notional
+        && order_notional > max
+    {
+        return Err(RiskReject::OrderNotional {
+            notional: order_notional,
+            max,
+        });
+    }
+
+    if let Some(band) = limits.price_band
+        && let Some(mark) = cache.mark(o.sym).and_then(to_price)
+    {
+        for p in [o.kind.limit(), o.kind.stop()].into_iter().flatten() {
+            if (p.0 - mark.0).abs() > mark.0 * band {
+                return Err(RiskReject::PriceBand { price: p, mark });
+            }
+        }
+    }
+
+    // Open orders, excluding the one being replaced.
+    let open = || book.open_orders().filter(|x| Some(x.cid) != replacing);
+
+    if let Some(x) = open().find(|x| x.intent.sym == o.sym && x.intent.side != o.side) {
+        return Err(RiskReject::OpposingOrder(x.cid));
+    }
+
+    if let Some(max) = limits.max_open_orders_per_strategy {
+        let n = open().filter(|x| x.strategy == strategy).count();
+        if n >= max {
+            return Err(RiskReject::TooManyOpenOrders { open: n, max });
+        }
+    }
+    if let Some(max) = limits.max_open_orders_total {
+        let n = open().count();
+        if n >= max {
+            return Err(RiskReject::TooManyOpenOrders { open: n, max });
+        }
+    }
+
+    // Where the position would be if every open order on this side filled.
+    let same_side: Decimal = open()
+        .filter(|x| x.intent.sym == o.sym && x.intent.side == o.side)
+        .map(|x| x.remaining().0)
+        .sum();
+    let projected = ledger.qty(o.sym).0 + o.side.sign() * (same_side + o.qty.0);
+
+    if projected < Decimal::ZERO {
+        let shorting = caps
+            .asset(inst.id.asset_class())
+            .is_some_and(|a| a.shorting);
+        if !shorting {
+            return Err(RiskReject::ShortingNotAllowed);
+        }
+    }
+
+    if let Some(max) = limits.max_position_notional {
+        let n = notional(Qty(projected.abs()), px, mult);
+        if n > max {
+            return Err(RiskReject::PositionNotional { notional: n, max });
+        }
+    }
+
+    if limits.require_cash_for_buys && o.side == Side::Buy {
+        let committed: Money = open()
+            .filter(|x| x.intent.side == Side::Buy)
+            .filter_map(|x| {
+                let p = reference_price(&x.intent, cache)?;
+                let m = instruments.get(x.intent.sym)?.multiplier;
+                Some(notional(x.remaining(), p, m))
+            })
+            .fold(Money::ZERO, |a, b| a + b);
+        let available = ledger.cash() - committed - limits.min_cash_buffer;
+        if order_notional > available {
+            return Err(RiskReject::InsufficientCash {
+                need: order_notional,
+                available,
+            });
+        }
+    }
+    Ok(())
+}

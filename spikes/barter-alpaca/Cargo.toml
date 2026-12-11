@@ -1,0 +1,19 @@
+[package]
+name = "barter-alpaca-spike"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Phase 0 spike: how much friction is there in plugging Alpaca into barter-rs?"
+
+[dependencies]
+barter = "0.14"
+barter-execution = "0.9"
+barter-instrument = "0.3"
+barter-integration = "0.12"
+barter-data = "0.13"
+alpacars = "=0.10.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+futures = "0.3"
+rust_decimal = "1"
+chrono = "0.4"

@@ -1,0 +1,13 @@
+[package]
+name = "venue-port-sketch"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Phase 0 spike: the venue port as a channel protocol, plus capability profiles"
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "sync", "macros"] }
+tokio-util = "0.7"
+rust_decimal = "1"
+rust_decimal_macros = "1"

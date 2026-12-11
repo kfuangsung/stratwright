@@ -1,0 +1,30 @@
+# The SMA(12/48) BTC/USD strategy of sma-btc-hourly.toml, unchanged, on
+# Kraken's data and Kraken's profile (spot only, GTC/IOC, 0.25 % maker /
+# 0.40 % taker). Kraken's public data needs no key:
+#
+#   stratwright download --venue kraken --symbols BTC/USD \
+#     --start 2026-11-12 --end 2026-12-10 --bars 3600 --adjustment raw
+#
+# Kraken's OHLC endpoint keeps the last 720 bars of each interval; an older
+# range is built from the public trade tape, about one request per 1000
+# trades, paced at one a second.
+title = "SMA 12/48 cross, BTC/USD hourly, Kraken, 4 weeks"
+venue = "kraken"
+start = "2026-11-12"
+end = "2026-12-10"
+initial_cash = 10000
+
+[bars]
+span_secs = 3600
+adjustment = "raw"
+
+[fill]
+model = "mid_plus_slippage"
+bps = 5
+
+[[strategy]]
+kind = "sma_cross"
+symbol = "BTC/USD"
+fast = 12
+slow = 48
+weight = 0.9

@@ -1,0 +1,22 @@
+[package]
+name = "stratwright-parity"
+description = "Shadow mode: a live journal's orders replayed through SimBroker, and the gap between the two"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+stratwright-core.workspace = true
+stratwright-sim.workspace = true
+stratwright-live.workspace = true
+rust_decimal.workspace = true
+
+[dev-dependencies]
+rust_decimal_macros.workspace = true
+stratwright-engine.workspace = true
+
+[lints]
+workspace = true

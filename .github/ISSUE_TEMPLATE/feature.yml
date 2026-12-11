@@ -1,0 +1,20 @@
+name: ✨ Feature request
+description: An idea for stratwright.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What you are trying to do, and what is missing.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: How it could work. Say how it keeps the engine deterministic if it touches core, engine, sim or strategies.
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered

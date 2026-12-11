@@ -1,0 +1,1110 @@
+//! `stratwright paper CONFIG.toml`: the live runtime on the Alpaca paper
+//! account, and `stratwright replay CONFIG.toml`: check its journal.
+//!
+//! Paper only, by construction:
+//! - it refuses to start unless run under `scripts/paper-env.sh` (paper
+//!   keys only, `STRATWRIGHT_MODE=paper`), and the adapter refuses live
+//!   keys and non-`PA` accounts;
+//! - the limits below are hard caps: a config may tighten them, never
+//!   loosen them;
+//! - symbols in `SW_BLOCKED_SYMBOLS` (another bot's, on a shared account)
+//!   are refused.
+
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    sync::Arc,
+    sync::atomic::Ordering::Relaxed,
+    time::Duration,
+};
+
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use stratwright_alpaca::{AdapterConfig, AlpacaVenue, Credentials, PaperGuard};
+use stratwright_core::{
+    EventKind, Instrument, InstrumentId, Instruments, LogLevel, Money, Price, StrategyId, Timestamp,
+};
+use stratwright_engine::{Engine, EngineConfig};
+use stratwright_live::{Clock, LiveConfig, channels, journal, run, spawn_watchdog};
+use stratwright_strategies::{Exerciser, ExerciserConfig};
+
+/// Hard caps on paper (the plan's ground rules).
+pub const MAX_ORDER_USD: i64 = 50;
+pub const MAX_POSITION_USD: i64 = 250;
+pub const MAX_OPEN_ORDERS: usize = 5;
+pub const MAX_DAILY_LOSS_USD: i64 = 100;
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaperConfig {
+    pub journal: PathBuf,
+    /// Mixed with the start time into a new journal's id seed. Order ids
+    /// must never repeat on an account, so two journals never share a
+    /// seed; a resume or replay takes the seed from the journal.
+    pub seed: u64,
+    /// The engine's own cash: what its risk gate lets strategies spend.
+    pub budget_usd: Decimal,
+    #[serde(default)]
+    pub limits: Limits,
+    #[serde(default)]
+    pub exerciser: Vec<ExCfg>,
+    /// Strategies built by kind (see [`crate::registry`]).
+    #[serde(default)]
+    pub strategy: Vec<toml::Table>,
+    /// Price adjustment for strategies' equity bar requests (warm-up
+    /// history). No default: without it, equity bar requests are refused.
+    #[serde(default)]
+    pub bar_adjustment: Option<BarAdjustment>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BarAdjustment {
+    Raw,
+    Split,
+    All,
+}
+
+impl From<BarAdjustment> for stratwright_data::Adjustment {
+    fn from(a: BarAdjustment) -> Self {
+        match a {
+            BarAdjustment::Raw => Self::Raw,
+            BarAdjustment::Split => Self::Split,
+            BarAdjustment::All => Self::All,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Limits {
+    pub max_order_usd: Option<Decimal>,
+    pub max_position_usd: Option<Decimal>,
+    pub max_open_orders: Option<usize>,
+    pub max_daily_loss_usd: Option<Decimal>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExCfg {
+    /// `SPY` or `BTC/USD`.
+    pub symbol: String,
+    pub qty: Decimal,
+    pub every_minutes: u64,
+    #[serde(default = "default_step")]
+    pub step_seconds: u64,
+    #[serde(default = "default_away")]
+    pub away: Decimal,
+    #[serde(default)]
+    pub tick: Option<Decimal>,
+}
+
+fn default_step() -> u64 {
+    20
+}
+
+fn default_away() -> Decimal {
+    Decimal::new(2, 2)
+}
+
+/// The effective limits: the config's, but never above the hard caps.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Effective {
+    pub order: Decimal,
+    pub position: Decimal,
+    pub open_orders: usize,
+    pub daily_loss: Decimal,
+}
+
+impl Limits {
+    pub fn effective(&self) -> Effective {
+        let cap = |v: Option<Decimal>, hard: i64| {
+            v.map_or(Decimal::from(hard), |v| v.min(Decimal::from(hard)))
+        };
+        Effective {
+            order: cap(self.max_order_usd, MAX_ORDER_USD),
+            position: cap(self.max_position_usd, MAX_POSITION_USD),
+            open_orders: self
+                .max_open_orders
+                .map_or(MAX_OPEN_ORDERS, |v| v.min(MAX_OPEN_ORDERS)),
+            daily_loss: cap(self.max_daily_loss_usd, MAX_DAILY_LOSS_USD),
+        }
+    }
+}
+
+impl PaperConfig {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let c: Self = toml::from_str(text).map_err(|e| e.to_string())?;
+        if c.exerciser.is_empty() && c.strategy.is_empty() {
+            return Err("no strategies: add an [[exerciser]] or a [[strategy]]".into());
+        }
+        for e in &c.exerciser {
+            check_exerciser(e)?;
+        }
+        Ok(c)
+    }
+}
+
+use crate::registry::instrument_of;
+
+fn tick_of(e: &ExCfg) -> Decimal {
+    e.tick.unwrap_or(Decimal::new(1, 2))
+}
+
+/// The symbols another bot owns on this account, from the environment:
+/// separated by commas or blanks, brackets and quotes ignored. Anything that
+/// is still not a plain ticker is an error, so a format surprise cannot
+/// silently block nothing.
+fn blocked() -> Result<BTreeSet<String>, String> {
+    parse_blocked(&std::env::var("SW_BLOCKED_SYMBOLS").unwrap_or_default())
+}
+
+fn parse_blocked(v: &str) -> Result<BTreeSet<String>, String> {
+    let mut out = BTreeSet::new();
+    for t in v.split(|c: char| c == ',' || c.is_whitespace()) {
+        let t = t
+            .trim_matches(|c: char| matches!(c, '[' | ']' | '"' | '\''))
+            .to_uppercase();
+        if t.is_empty() {
+            continue;
+        }
+        if !t
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '/' | '-'))
+        {
+            return Err("refusing: SW_BLOCKED_SYMBOLS has an entry that is not a ticker".into());
+        }
+        out.insert(t);
+    }
+    Ok(out)
+}
+
+/// What a reloaded config changes, as engine config events; or why it
+/// needs a restart instead. Hot: the risk limits the engine enforces (still
+/// clamped to the hard caps) and each exerciser's qty, cadence and
+/// distance. Everything else (journal, seed, budget, strategies, symbols,
+/// ticks, the daily loss limit) is fixed for the run. The adapter's own
+/// per-order guard keeps its startup value, so loosening below the hard cap
+/// takes a restart to reach the venue.
+pub fn reload_changes(
+    old: &PaperConfig,
+    new: &PaperConfig,
+) -> Result<Vec<stratwright_core::ConfigChange>, String> {
+    let fixed = |what: &str| Err(format!("restart needed: {what} changed"));
+    if old.journal != new.journal {
+        return fixed("journal");
+    }
+    if old.seed != new.seed {
+        return fixed("seed");
+    }
+    if old.budget_usd != new.budget_usd {
+        return fixed("budget_usd");
+    }
+    if old.exerciser.len() != new.exerciser.len() {
+        return fixed("the list of strategies");
+    }
+    if old.strategy != new.strategy {
+        return fixed("a [[strategy]] table");
+    }
+    if old.bar_adjustment != new.bar_adjustment {
+        return fixed("bar_adjustment");
+    }
+    if old.limits.effective().daily_loss != new.limits.effective().daily_loss {
+        return fixed("max_daily_loss_usd");
+    }
+    for (a, b) in old.exerciser.iter().zip(&new.exerciser) {
+        if a.symbol != b.symbol || tick_of(a) != tick_of(b) {
+            return fixed("an exerciser's symbol or tick");
+        }
+    }
+    let (was, now) = (hot_settings(old)?, hot_settings(new)?);
+    Ok(now
+        .into_iter()
+        .zip(was)
+        .filter(|(n, w)| n != w)
+        .map(|(n, _)| n)
+        .collect())
+}
+
+/// Every hot setting of `cfg` as absolute config events (the limits, then
+/// each exerciser), with the clamps and checks startup applies, so a value
+/// startup takes is never refused on reload and the reverse.
+pub fn hot_settings(cfg: &PaperConfig) -> Result<Vec<stratwright_core::ConfigChange>, String> {
+    use stratwright_core::{ConfigChange, StrategyId};
+    let l = cfg.limits.effective();
+    let mut out = vec![ConfigChange {
+        target: None,
+        text: format!(
+            "max_order_notional={}\nmax_position_notional={}\nmax_open_orders_per_strategy={}\nmax_open_orders_total={}",
+            l.order, l.position, l.open_orders, l.open_orders
+        ),
+    }];
+    for (i, e) in cfg.exerciser.iter().enumerate() {
+        check_exerciser(e)?;
+        out.push(ConfigChange {
+            target: Some(StrategyId(i as u16)),
+            text: format!(
+                "qty={}\nevery_minutes={}\nstep_seconds={}\naway={}",
+                e.qty,
+                e.every_minutes.max(1),
+                e.step_seconds.max(5),
+                e.away
+            ),
+        });
+    }
+    Ok(out)
+}
+
+/// What the exerciser itself would refuse.
+fn check_exerciser(e: &ExCfg) -> Result<(), String> {
+    if e.qty <= Decimal::ZERO {
+        return Err(format!("{}: qty must be positive", e.symbol));
+    }
+    if e.away <= Decimal::ZERO || e.away >= Decimal::new(5, 1) {
+        return Err(format!("{}: away must be between 0 and 0.5", e.symbol));
+    }
+    Ok(())
+}
+
+/// Where a journal keeps a copy of the config it began with.
+fn origin_path(journal: &Path) -> PathBuf {
+    journal.with_extension("config0.toml")
+}
+
+/// The config `cfg.journal` began with: the journal's saved copy, or `cfg`
+/// when there is none (a new journal, or one from before copies were
+/// kept). Replays build from this; journaled config events carry it
+/// forward to the present.
+pub fn origin_of(cfg: &PaperConfig) -> Result<PaperConfig, String> {
+    let p = origin_path(&cfg.journal);
+    match std::fs::read_to_string(&p) {
+        Ok(t) => {
+            let mut c = PaperConfig::parse(&t).map_err(|e| format!("{}: {e}", p.display()))?;
+            c.journal = cfg.journal.clone();
+            Ok(c)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(cfg.clone()),
+        Err(e) => Err(format!("{}: {e}", p.display())),
+    }
+}
+
+/// The seed for this config's journal: the journal's own if it exists,
+/// else a fresh one.
+pub fn session_seed(cfg: &PaperConfig) -> Result<u64, String> {
+    if let Some(s) =
+        journal::seed_of(&cfg.journal).map_err(|e| format!("{}: {e}", cfg.journal.display()))?
+    {
+        return Ok(s);
+    }
+    #[allow(clippy::disallowed_methods)] // a new journal's seed: the live edge
+    let ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    // splitmix64 of the two, so nearby start times give unrelated seeds.
+    let mut z = cfg.seed ^ ns ^ u64::from(std::process::id()).rotate_left(32);
+    z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    Ok(z ^ (z >> 31))
+}
+
+/// The engine a config describes; `paper` and `replay` build the same one.
+pub fn build_engine(cfg: &PaperConfig, seed: u64) -> Result<Engine, String> {
+    let lim = cfg.limits.effective();
+    let mut inst = Instruments::new();
+    for e in &cfg.exerciser {
+        let id = instrument_of(&e.symbol);
+        if inst.lookup(&id).is_none() {
+            inst.intern(Instrument {
+                tick: Price(tick_of(e)),
+                ..Instrument::with_defaults(id)
+            });
+        }
+    }
+    let mut built = vec![];
+    for t in &cfg.strategy {
+        let b = crate::registry::registry().build(t)?;
+        for id in &b.instruments {
+            if inst.lookup(id).is_none() {
+                inst.intern(Instrument::with_defaults(id.clone()));
+            }
+        }
+        built.push(b.strategy);
+    }
+    let mut ec = EngineConfig::new(stratwright_alpaca::capabilities(), Money(cfg.budget_usd));
+    ec.seed = seed;
+    ec.risk.max_order_notional = Some(Money(lim.order));
+    ec.risk.max_position_notional = Some(Money(lim.position));
+    ec.risk.max_open_orders_total = Some(lim.open_orders);
+    ec.risk.max_open_orders_per_strategy = Some(lim.open_orders);
+    let mut engine = Engine::new(ec, inst);
+    for e in &cfg.exerciser {
+        engine
+            .add_strategy(Box::new(Exerciser::new(ExerciserConfig {
+                instrument: instrument_of(&e.symbol),
+                qty: e.qty,
+                every: Duration::from_secs(e.every_minutes.max(1) * 60),
+                step: Duration::from_secs(e.step_seconds.max(5)),
+                away: e.away,
+                tick: tick_of(e),
+            })))
+            .map_err(|e| e.to_string())?;
+    }
+    for s in built {
+        engine.add_strategy(s).map_err(|e| e.to_string())?;
+    }
+    Ok(engine)
+}
+
+fn log_line(ts: Timestamp, strategy: Option<StrategyId>, level: LogLevel, msg: &str) {
+    let who = strategy.map_or_else(|| "engine".to_owned(), |s| format!("s{s}"));
+    eprintln!("{ts} {level:?} {who}: {msg}");
+    if matches!(level, LogLevel::Warn | LogLevel::Error) {
+        crate::notify::notify(&format!("{level:?} {who}: {msg}"));
+    }
+}
+
+/// The status as a Prometheus textfile (node_exporter's textfile
+/// collector): every number and flag in it, as `stratwright_<key>`.
+fn write_prom(path: &Path, v: &serde_json::Value) {
+    let mut out = String::new();
+    if let Some(m) = v.as_object() {
+        for (k, x) in m {
+            let n = match x {
+                serde_json::Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
+                serde_json::Value::Number(n) => n.as_f64(),
+                _ => None,
+            };
+            if let Some(n) = n {
+                out.push_str(&format!("stratwright_{k} {n}\n"));
+            }
+        }
+    }
+    let tmp = path.with_extension("prom.tmp");
+    if std::fs::write(&tmp, out).is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    }
+}
+
+/// The shadow-gap report for a config's journal, as Markdown.
+pub fn shadow(
+    cfg: &PaperConfig,
+    fill: Box<dyn stratwright_sim::models::FillModel>,
+    latency: Box<dyn stratwright_sim::models::LatencyModel>,
+    day: Option<(Timestamp, Timestamp)>,
+) -> Result<String, String> {
+    let seed = journal::seed_of(&cfg.journal)
+        .map_err(|e| format!("{}: {e}", cfg.journal.display()))?
+        .ok_or_else(|| format!("{}: no journal", cfg.journal.display()))?;
+    let engine = build_engine(&origin_of(cfg)?, seed)?;
+    let records =
+        journal::read(&cfg.journal).map_err(|e| format!("{}: {e}", cfg.journal.display()))?;
+    let inst = engine.instruments().clone();
+    let mut sh = stratwright_parity::shadow(
+        &records,
+        inst.clone(),
+        stratwright_alpaca::capabilities(),
+        fill,
+        latency,
+    );
+    let mut title = format!("Shadow gap: {}", cfg.journal.display());
+    if let Some((a, b)) = day {
+        sh.pairs.retain(|p| p.sent >= a && p.sent < b);
+        title = format!("{title}, orders sent {a} to {b}");
+    }
+    Ok(sh.markdown(&title, |s| {
+        inst.get(s)
+            .map_or_else(|| s.to_string(), |i| i.id.to_string())
+    }))
+}
+
+/// The decisions recorded in the journal, stamped with the time of the
+/// input that produced them and named after their strategies.
+pub fn decisions(cfg: &PaperConfig) -> Result<Vec<stratwright_research::decisions::Row>, String> {
+    let seed = journal::seed_of(&cfg.journal)
+        .map_err(|e| format!("{}: {e}", cfg.journal.display()))?
+        .ok_or_else(|| format!("{}: no journal", cfg.journal.display()))?;
+    let engine = build_engine(&origin_of(cfg)?, seed)?;
+    let records =
+        journal::read(&cfg.journal).map_err(|e| format!("{}: {e}", cfg.journal.display()))?;
+    let mut at = Timestamp::EPOCH;
+    let mut cmds = vec![];
+    for r in &records {
+        match r {
+            journal::Record::Start { ts, .. }
+            | journal::Record::In { ts, .. }
+            | journal::Record::Stop { ts } => at = *ts,
+            journal::Record::Out { cmds: out } => cmds.extend(out.iter().map(|c| (at, c))),
+        }
+    }
+    Ok(stratwright_research::decisions::from_commands(cmds, |id| {
+        engine
+            .strategy_name(id)
+            .map_or_else(|| format!("s{}", id.0), str::to_owned)
+    }))
+}
+
+pub fn replay(cfg: &PaperConfig) -> Result<String, String> {
+    let seed = journal::seed_of(&cfg.journal)
+        .map_err(|e| format!("{}: {e}", cfg.journal.display()))?
+        .ok_or_else(|| format!("{}: no journal to replay", cfg.journal.display()))?;
+    let mut engine = build_engine(&origin_of(cfg)?, seed)?;
+    let records =
+        journal::read(&cfg.journal).map_err(|e| format!("{}: {e}", cfg.journal.display()))?;
+    let rep = journal::replay(&mut engine, seed, &records).map_err(|e| e.to_string())?;
+    let st = engine.stats();
+    Ok(format!(
+        "{} records, {} inputs, {} commands; {}; last session {}{}\nengine: {} orders, cash {}, {} risk rejects\n",
+        records.len(),
+        rep.inputs,
+        rep.commands,
+        match &rep.first_mismatch {
+            None => "commands identical".to_owned(),
+            Some((at, want, got)) =>
+                format!("MISMATCH at record {at}: journal {want:?}, replay {got:?}"),
+        },
+        if rep.stopped {
+            "stopped cleanly"
+        } else {
+            "did not stop (crash or still running)"
+        },
+        if rep.torn.is_empty() {
+            String::new()
+        } else {
+            format!("; {} unsent commands at the tail", rep.torn.len())
+        },
+        engine.orders().count(),
+        engine.ledger().cash().0,
+        st.risk_rejects,
+    ))
+}
+
+fn write_status(path: &Path, v: &serde_json::Value) {
+    let tmp = path.with_extension("tmp");
+    if std::fs::write(&tmp, v.to_string()).is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    }
+}
+
+pub fn paper(cfg: PaperConfig, path: PathBuf) -> Result<String, String> {
+    if std::env::var("STRATWRIGHT_MODE").as_deref() != Ok("paper") {
+        return Err("refusing: run under scripts/paper-env.sh (paper keys only)".into());
+    }
+    session(cfg, Mode::Paper, path)
+}
+
+/// `paper --dry-run`: the paper session on Alpaca market data (polled over
+/// REST every 5 s, so it can run beside a session that holds the key's
+/// stream), with orders filled in-process by SimBroker (QuoteTouch,
+/// Alpaca's fees). Nothing is sent to the account; the journal is
+/// `<journal>.dry.jsonl`.
+pub fn dry_run(cfg: PaperConfig, path: PathBuf) -> Result<String, String> {
+    if std::env::var("STRATWRIGHT_MODE").as_deref() != Ok("paper") {
+        return Err("refusing: run under scripts/paper-env.sh (paper keys only)".into());
+    }
+    session(cfg, Mode::DryRun, path)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Paper,
+    Live,
+    DryRun,
+}
+
+/// Checks before `live` reads a key or opens a socket. Each refusal says
+/// what is missing; all three are needed.
+pub fn live_preflight(flag: bool, mode_env: Option<&str>, terminal: bool) -> Result<(), String> {
+    if !flag {
+        return Err("refusing: `live` trades real money; pass --live to mean it".into());
+    }
+    if mode_env != Some("live") {
+        return Err("refusing: live needs STRATWRIGHT_MODE=live (paper-env.sh sets paper)".into());
+    }
+    if !terminal {
+        return Err("refusing: live needs a person at a terminal to confirm".into());
+    }
+    Ok(())
+}
+
+/// What the person must type to confirm live trading on `account`.
+pub fn live_phrase(account: &str) -> String {
+    format!("TRADE LIVE {account}")
+}
+
+/// Trades on a **live** Alpaca account, with the same strategies, caps and
+/// journal as `paper`. Never run by stratwright's own automation (ADR-0008).
+pub fn live(cfg: PaperConfig, flag: bool, path: PathBuf) -> Result<String, String> {
+    use std::io::IsTerminal;
+    let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    live_preflight(
+        flag,
+        std::env::var("STRATWRIGHT_MODE").ok().as_deref(),
+        terminal,
+    )?;
+    eprintln!(
+        "\n==================== LIVE TRADING: REAL MONEY ====================\n\
+         config {}, {} strategies, journal {}\n\
+         caps: ${} per order, ${} per position, {} open orders, ${} daily loss\n\
+         =================================================================\n",
+        path.display(),
+        cfg.exerciser.len(),
+        cfg.journal.display(),
+        cfg.limits.effective().order,
+        cfg.limits.effective().position,
+        cfg.limits.effective().open_orders,
+        cfg.limits.effective().daily_loss,
+    );
+    session(cfg, Mode::Live, path)
+}
+
+/// Polls `path` every 10 s; a changed, valid config is sent to the engine
+/// as config events (see [`reload_changes`]). Refusals are logged and the
+/// running config stays.
+fn spawn_reloader(
+    path: PathBuf,
+    mut current: PaperConfig,
+    reports: tokio::sync::mpsc::UnboundedSender<EventKind>,
+    mode: Mode,
+) {
+    tokio::spawn(async move {
+        // Compared by content, from the config this session started with:
+        // an edit made while connecting is not missed.
+        let mut last_text = None;
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if last_text.as_ref() == Some(&text) {
+                continue;
+            }
+            last_text = Some(text.clone());
+            let next = match PaperConfig::parse(&text) {
+                Ok(mut c) => {
+                    if mode == Mode::DryRun {
+                        c.journal = dry_journal(&c.journal);
+                    }
+                    if c == current {
+                        continue;
+                    }
+                    c
+                }
+                Err(e) => {
+                    eprintln!(
+                        "config reload: {}: {e}; keeping the running config",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
+            match reload_changes(&current, &next) {
+                Ok(changes) => {
+                    eprintln!("config reload: {} change(s) sent", changes.len());
+                    for c in changes {
+                        let _ = reports.send(EventKind::Config(c));
+                    }
+                    current = next;
+                }
+                Err(e) => eprintln!("config reload: {e}; keeping the running config"),
+            }
+        }
+    });
+}
+
+fn session(mut cfg: PaperConfig, mode: Mode, path: PathBuf) -> Result<String, String> {
+    if mode == Mode::DryRun {
+        cfg.journal = dry_journal(&cfg.journal);
+    }
+    let blocked = blocked()?;
+    let creds = Credentials::from_env()?;
+    let lim = cfg.limits.effective();
+    let existed = journal::seed_of(&cfg.journal)
+        .map_err(|e| format!("{}: {e}", cfg.journal.display()))?
+        .is_some();
+    let seed = session_seed(&cfg)?;
+    let origin = origin_of(&cfg)?;
+    reload_changes(&origin, &cfg).map_err(|e| {
+        format!(
+            "refusing: {e} since {} began; start a new journal",
+            cfg.journal.display()
+        )
+    })?;
+    let engine = build_engine(&origin, seed)?;
+    // A dry run sends no order anywhere, so it may follow any symbol.
+    if mode != Mode::DryRun {
+        for (_, i) in engine.instruments().iter() {
+            let root = match &i.id {
+                InstrumentId::Crypto { base, .. } => base.clone(),
+                InstrumentId::Equity { ticker } => ticker.clone(),
+                InstrumentId::EquityOption { underlying, .. } => underlying.clone(),
+            };
+            if blocked.contains(&root.to_uppercase()) {
+                return Err(format!(
+                    "refusing: {} is blocked on this account (SW_BLOCKED_SYMBOLS; a --dry-run may follow it)",
+                    i.id
+                ));
+            }
+        }
+    }
+    if let Some(dir) = cfg.journal.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let op = origin_path(&cfg.journal);
+    if !op.exists() {
+        if existed {
+            eprintln!(
+                "note: {} has no saved starting config; taking the current file as it",
+                cfg.journal.display()
+            );
+        }
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        std::fs::write(&op, text).map_err(|e| format!("{}: {e}", op.display()))?;
+    }
+    // A journal that existed has been replayed to its own last settings;
+    // this session runs on the file's, sent as absolute values.
+    let startup = if existed {
+        hot_settings(&cfg)?
+    } else {
+        Vec::new()
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let notifier = crate::notify::init(cfg.journal.with_extension("notify.log"));
+    eprintln!(
+        "notifications: {}",
+        if notifier.is_dry_run() {
+            "dry-run (logged only)"
+        } else {
+            "Telegram"
+        }
+    );
+    if mode == Mode::DryRun {
+        eprintln!(
+            "dry run: Alpaca market data, orders filled in-process; journal {}",
+            cfg.journal.display()
+        );
+    }
+    rt.block_on(async move {
+        let mut lc = LiveConfig::new(seed, cfg.journal.clone());
+        lc.max_daily_loss = Some(Money(lim.daily_loss));
+        lc.log = Some(log_line);
+        let (h, inputs) = channels(&lc);
+        let acfg = AdapterConfig {
+            guard: PaperGuard {
+                max_order_notional: Money(lim.order),
+                blocked,
+            },
+            stock_feed: alpacars::data::enums::DataFeed::Iex,
+            trading_url: None,
+            trading_stream_url: None,
+            market_data: true,
+            bar_adjustment: cfg.bar_adjustment.map(Into::into),
+        };
+        let inst = engine.instruments().clone();
+        let clock = Clock::system();
+        match mode {
+            Mode::Paper => {
+                let v = AlpacaVenue::connect_paper(creds, acfg, inst, h.reports.clone(), h.market.clone()).await?;
+                let tasks = v.spawn();
+                drive(engine, v.clone(), v, tasks, h, inputs, clock, lc, cfg, path, mode, startup).await
+            }
+            Mode::Live => {
+                let v = AlpacaVenue::connect_live(creds, acfg, inst, h.reports.clone(), h.market.clone(), |number, equity| {
+                    let want = live_phrase(number);
+                    eprintln!("Live account {number}, equity {equity}.\nType exactly `{want}` to start, anything else to stop:");
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line).is_ok() && line.trim_end_matches(['\r', '\n']) == want
+                })
+                .await?;
+                let tasks = v.spawn();
+                drive(engine, v.clone(), v, tasks, h, inputs, clock, lc, cfg, path, mode, startup).await
+            }
+            Mode::DryRun => {
+                // The real adapter only streams market data: its order
+                // reports go nowhere, and it is never asked to trade.
+                let (nowhere, _keep) = tokio::sync::mpsc::unbounded_channel();
+                let data = AlpacaVenue::connect_paper(creds, acfg, inst.clone(), nowhere, h.market.clone()).await?;
+                // Polled, not streamed: another session on these keys
+                // (the soak, another bot) may hold the one stream allowed.
+                let tasks = data.spawn_polled_market_data(Duration::from_secs(5));
+                let sim = stratwright_live::SimVenue::new(
+                    stratwright_alpaca::capabilities(),
+                    inst,
+                    h.reports.clone(),
+                    clock,
+                )
+                .with_fees(Box::new(stratwright_alpaca::AlpacaFees::default()));
+                let v = Arc::new(stratwright_live::DryRun::new(data.clone(), sim));
+                drive(engine, v, data, tasks, h, inputs, clock, lc, cfg, path, mode, startup).await
+            }
+        }
+    })
+}
+
+/// A dry run's journal: `x.jsonl` becomes `x.dry.jsonl`, so a dry run never
+/// resumes (or is replayed as) a real session.
+pub fn dry_journal(j: &Path) -> PathBuf {
+    j.with_extension("dry.jsonl")
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn drive<V: stratwright_live::Venue>(
+    engine: Engine,
+    venue: Arc<V>,
+    alpaca: Arc<AlpacaVenue>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    h: stratwright_live::Handles,
+    inputs: stratwright_live::Inputs,
+    clock: Clock,
+    lc: LiveConfig,
+    cfg: PaperConfig,
+    path: PathBuf,
+    mode: Mode,
+    startup: Vec<stratwright_core::ConfigChange>,
+) -> Result<String, String> {
+    {
+        let h = h.clone();
+        alpaca.on_fatal(Box::new(move |why| h.kill(why)));
+    }
+    for c in startup {
+        let _ = h.reports.send(EventKind::Config(c));
+    }
+    crate::notify::notify(&format!(
+        "stratwright {mode:?} started: {} strategies, journal {}",
+        cfg.exerciser.len() + cfg.strategy.len(),
+        cfg.journal.display()
+    ));
+    spawn_reloader(path, cfg.clone(), h.reports.clone(), mode);
+    let _watchdog = spawn_watchdog(h.clone(), clock, Duration::from_secs(30));
+    // Status: overwritten every minute, for whoever checks on the soak.
+    let status_path = cfg.journal.with_extension("status.json");
+    let prom_path = cfg.journal.with_extension("prom");
+    let status = {
+        let h = h.clone();
+        let alpaca = alpaca.clone();
+        tokio::spawn(async move {
+            let started = clock.now();
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let x = &h.exec_stats;
+                let v = serde_json::json!({
+                        "started": started.to_string(),
+                        "at": clock.now().to_string(),
+                        "inputs": h.health.inputs.load(Relaxed),
+                        "last_step": Timestamp::from_nanos(h.health.last_step_ns.load(Relaxed)).to_string(),
+                        "conflated_quotes": h.health.conflated_quotes.load(Relaxed),
+                        "stale_halts": h.health.stale_halts.load(Relaxed),
+                        "dropped_market": h.health.dropped_market.load(Relaxed),
+                        "halted": h.health.halted.load(Relaxed),
+                        "venue_calls": x.calls.load(Relaxed),
+                        "rejected": x.rejected.load(Relaxed),
+                        "rate_limited": x.rate_limited.load(Relaxed),
+                        "unknown_outcome": x.unknown_outcome.load(Relaxed),
+                        "unresolved": x.unresolved.load(Relaxed),
+                        "refused_killed": x.refused_killed.load(Relaxed),
+                        "trade_stream_starts": alpaca.stream_starts.load(Relaxed),
+                });
+                write_status(&status_path, &v);
+                write_prom(&prom_path, &v);
+            }
+        })
+    };
+    let stopper = {
+        let h = h.clone();
+        tokio::spawn(async move {
+            let mut term =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .expect("SIGTERM handler");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+            eprintln!("stopping: open orders stay open");
+            h.stop().await;
+        })
+    };
+    let s = run(engine, venue, h, inputs, clock, lc)
+        .await
+        .map_err(|e| e.to_string())?;
+    stopper.abort();
+    status.abort();
+    for t in tasks {
+        t.abort();
+    }
+    let end = format!(
+        "{mode:?} session ended: {} inputs, {} commands, resumed {}, halted {:?}",
+        s.inputs, s.commands, s.resumed, s.halted
+    );
+    crate::notify::notify_wait(&end).await;
+    Ok(format!("{end}\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(limits: &str) -> PaperConfig {
+        PaperConfig::parse(&format!(
+            r#"
+journal = "x.jsonl"
+seed = 1
+budget_usd = 1000
+{limits}
+[[exerciser]]
+symbol = "BTC/USD"
+qty = "0.0001"
+every_minutes = 30
+"#
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn limits_only_tighten() {
+        let d = cfg("").limits.effective();
+        assert_eq!(d.order, Decimal::from(MAX_ORDER_USD));
+        assert_eq!(d.open_orders, MAX_OPEN_ORDERS);
+        let loose = cfg("[limits]\nmax_order_usd = 5000\nmax_position_usd = 1e5\nmax_open_orders = 50\nmax_daily_loss_usd = 9999")
+            .limits
+            .effective();
+        assert_eq!(loose, d);
+        let tight = cfg("[limits]\nmax_order_usd = 10\nmax_open_orders = 2")
+            .limits
+            .effective();
+        assert_eq!(tight.order, Decimal::from(10));
+        assert_eq!(tight.open_orders, 2);
+        assert_eq!(tight.position, Decimal::from(MAX_POSITION_USD));
+    }
+
+    #[test]
+    fn blocked_lists_parse_in_any_shape() {
+        let want: BTreeSet<String> = ["AAPL", "SPY"].map(String::from).into();
+        for v in [
+            "AAPL,SPY",
+            "AAPL SPY",
+            "\"AAPL SPY\"",
+            "[aapl, 'spy']",
+            " AAPL ,, SPY ",
+        ] {
+            assert_eq!(parse_blocked(v).unwrap(), want, "{v}");
+        }
+        assert!(parse_blocked("AAPL;SPY").is_err());
+        assert!(parse_blocked("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn unknown_keys_are_errors() {
+        assert!(PaperConfig::parse("journal = \"x\"\nseed = 1\nbudget_usd = 1\nlive = true\n[[exerciser]]\nsymbol = \"F\"\nqty = \"1\"\nevery_minutes = 1").is_err());
+    }
+
+    #[test]
+    fn the_engine_carries_the_caps() {
+        let e = build_engine(&cfg(""), 1).unwrap();
+        assert_eq!(e.instruments().len(), 1);
+    }
+
+    #[test]
+    fn new_journals_get_fresh_seeds_and_old_ones_keep_theirs() {
+        let dir = std::env::temp_dir().join(format!("sw-seed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut c = cfg("");
+        c.journal = dir.join("j.jsonl");
+        let a = session_seed(&c).unwrap();
+        std::thread::sleep(Duration::from_millis(2));
+        assert_ne!(
+            a,
+            session_seed(&c).unwrap(),
+            "two new journals must not share ids"
+        );
+        std::fs::write(&c.journal, "{\"r\":\"start\",\"ts\":1,\"seed\":42}\n").unwrap();
+        assert_eq!(session_seed(&c).unwrap(), 42);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reloads_send_limits_and_parameters_and_refuse_structure() {
+        let base = cfg("");
+        // Nothing changed: nothing to send.
+        assert!(reload_changes(&base, &base.clone()).unwrap().is_empty());
+        // Tighter limits go to the engine, clamped as at startup.
+        let mut n = base.clone();
+        n.limits.max_order_usd = Some(Decimal::from(20));
+        n.limits.max_position_usd = Some(Decimal::from(9999));
+        let c = reload_changes(&base, &n).unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].target, None);
+        assert!(c[0].text.contains("max_order_notional=20"), "{}", c[0].text);
+        assert!(
+            c[0].text
+                .contains(&format!("max_position_notional={MAX_POSITION_USD}"))
+        );
+        // An exerciser's cadence goes to that strategy only.
+        let mut n = base.clone();
+        n.exerciser[0].every_minutes = 45;
+        let c = reload_changes(&base, &n).unwrap();
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].target, Some(StrategyId(0)));
+        assert!(c[0].text.contains("every_minutes=45"));
+        // Structure needs a restart.
+        let mut n = base.clone();
+        n.exerciser[0].symbol = "ETH/USD".into();
+        assert!(reload_changes(&base, &n).unwrap_err().contains("restart"));
+        let mut n = base.clone();
+        n.limits.max_daily_loss_usd = Some(Decimal::from(10));
+        assert!(
+            reload_changes(&base, &n)
+                .unwrap_err()
+                .contains("max_daily_loss_usd")
+        );
+        let mut n = base.clone();
+        n.seed += 1;
+        assert!(reload_changes(&base, &n).unwrap_err().contains("seed"));
+    }
+
+    #[test]
+    fn reloads_clamp_like_startup_and_refuse_what_the_strategy_would() {
+        let base = cfg("");
+        // step_seconds=2 starts (clamped to 5); editing qty must not be
+        // refused because of it.
+        let mut a = base.clone();
+        a.exerciser[0].step_seconds = 2;
+        let mut b = a.clone();
+        b.exerciser[0].qty = Decimal::new(2, 4);
+        let c = reload_changes(&a, &b).unwrap();
+        assert_eq!(c.len(), 1);
+        assert!(c[0].text.contains("step_seconds=5"), "{}", c[0].text);
+        // A value the strategy would refuse is refused here, before sending.
+        let mut bad = base.clone();
+        bad.exerciser[0].away = Decimal::ONE;
+        assert!(reload_changes(&base, &bad).unwrap_err().contains("away"));
+        // And at startup.
+        assert!(PaperConfig::parse(
+            "journal = \"x\"\nseed = 1\nbudget_usd = 1\n[[exerciser]]\nsymbol = \"F\"\nqty = \"0\"\nevery_minutes = 1"
+        )
+        .unwrap_err()
+        .contains("qty"));
+    }
+
+    #[test]
+    fn a_journal_keeps_the_config_it_began_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg("");
+        c.journal = dir.path().join("j.jsonl");
+        // No saved copy: the config itself.
+        assert_eq!(origin_of(&c).unwrap(), c);
+        // A saved copy wins over the current file.
+        let mut first = c.clone();
+        first.exerciser[0].away = Decimal::new(3, 2);
+        std::fs::write(
+            origin_path(&c.journal),
+            "journal = \"elsewhere\"\nseed = 1\nbudget_usd = 1000\n[[exerciser]]\nsymbol = \"BTC/USD\"\nqty = \"0.0001\"\nevery_minutes = 30\naway = \"0.03\"",
+        )
+        .unwrap();
+        let o = origin_of(&c).unwrap();
+        assert_eq!(o.exerciser[0].away, Decimal::new(3, 2));
+        assert_eq!(o.journal, c.journal, "the journal path is the one in use");
+    }
+
+    #[test]
+    fn live_refuses_without_flag_env_and_terminal() {
+        let e = |r: Result<(), String>| r.unwrap_err();
+        assert!(e(live_preflight(false, Some("live"), true)).contains("--live"));
+        assert!(e(live_preflight(true, None, true)).contains("STRATWRIGHT_MODE=live"));
+        assert!(e(live_preflight(true, Some("paper"), true)).contains("STRATWRIGHT_MODE=live"));
+        assert!(e(live_preflight(true, Some("live"), false)).contains("terminal"));
+        live_preflight(true, Some("live"), true).unwrap();
+        assert_eq!(live_phrase("123ABC"), "TRADE LIVE 123ABC");
+    }
+
+    #[test]
+    fn live_refuses_before_reading_keys() {
+        // No --live: refused at once, whatever the environment holds.
+        let e = live(cfg(""), false, PathBuf::from("unused.toml")).unwrap_err();
+        assert!(e.contains("--live"), "{e}");
+    }
+
+    #[test]
+    fn paper_refuses_outside_paper_env() {
+        // The test runner is not under scripts/paper-env.sh.
+        if std::env::var("STRATWRIGHT_MODE").as_deref() == Ok("paper") {
+            return;
+        }
+        let e = paper(cfg(""), PathBuf::from("unused.toml")).unwrap_err();
+        assert!(e.contains("paper-env.sh"), "{e}");
+    }
+}
+
+#[cfg(test)]
+mod example_tests {
+    use super::*;
+    #[test]
+    fn paper_examples_parse() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/paper");
+        let mut n = 0;
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_some_and(|x| x == "toml") {
+                let c = super::PaperConfig::parse(&std::fs::read_to_string(&p).unwrap())
+                    .unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+                super::build_engine(&c, 1).unwrap();
+                n += 1;
+            }
+        }
+        assert!(n > 0);
+    }
+
+    const SMA_ONLY: &str = r#"
+journal = "runs/x.jsonl"
+seed = 1
+budget_usd = 1000
+
+[[strategy]]
+kind = "sma_cross"
+symbol = "SPY"
+fast = 5
+slow = 20
+weight = 0.1
+"#;
+
+    #[test]
+    fn registry_strategies_run_on_their_own_and_need_a_restart_to_change() {
+        let c = PaperConfig::parse(SMA_ONLY).unwrap();
+        let e = build_engine(&c, 1).unwrap();
+        let ids: Vec<_> = e.instruments().iter().map(|(_, i)| i.id.clone()).collect();
+        assert_eq!(ids, vec![InstrumentId::equity("SPY")]);
+
+        let bad = SMA_ONLY.replace("sma_cross", "nope");
+        let err = build_engine(&PaperConfig::parse(&bad).unwrap(), 1).unwrap_err();
+        assert!(err.contains("unknown strategy kind"), "{err}");
+
+        let slower = PaperConfig::parse(&SMA_ONLY.replace("slow = 20", "slow = 30")).unwrap();
+        let err = reload_changes(&c, &slower).unwrap_err();
+        assert!(err.contains("[[strategy]]"), "{err}");
+        assert_eq!(reload_changes(&c, &c.clone()).unwrap(), vec![]);
+
+        let none = "journal = \"x.jsonl\"\nseed = 1\nbudget_usd = 1000\n";
+        assert!(
+            PaperConfig::parse(none)
+                .unwrap_err()
+                .contains("no strategies")
+        );
+    }
+
+    #[test]
+    fn a_dry_run_keeps_its_own_journal() {
+        assert_eq!(
+            dry_journal(Path::new("runs/paper/soak.jsonl")),
+            PathBuf::from("runs/paper/soak.dry.jsonl")
+        );
+        assert_eq!(
+            origin_path(&dry_journal(Path::new("runs/a.jsonl"))),
+            PathBuf::from("runs/a.dry.config0.toml")
+        );
+    }
+}

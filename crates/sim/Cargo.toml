@@ -1,0 +1,25 @@
+[package]
+name = "stratwright-sim"
+description = "SimBroker, fill/fee/latency models, the backtest driver, metrics and the no-lookahead harness"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+stratwright-core.workspace = true
+stratwright-engine.workspace = true
+stratwright-options.workspace = true
+rust_decimal.workspace = true
+jiff.workspace = true
+indexmap.workspace = true
+rand_chacha.workspace = true
+rand_core.workspace = true
+
+[dev-dependencies]
+rust_decimal_macros.workspace = true
+
+[lints]
+workspace = true

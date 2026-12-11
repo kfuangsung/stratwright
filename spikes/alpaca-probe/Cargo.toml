@@ -1,0 +1,19 @@
+[package]
+name = "alpaca-probe"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.89"
+publish = false
+description = "Phase 0 spike: measure Alpaca data availability and live feed message rates"
+
+[dependencies]
+alpacars = "=0.11.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signal"] }
+# Same feature set as alpacars' reqwest, so the tree holds one reqwest and one TLS stack.
+reqwest = { version = "0.13", default-features = false, features = ["json", "query", "native-tls", "charset", "http2", "system-proxy"] }
+serde_json = "1"
+jiff = { version = "1", default-features = false, features = ["std"] }
+# ws-diag only: same versions alpacars 0.10 already pulls in.
+tokio-tungstenite = { version = "0.30", features = ["native-tls"] }
+futures-util = "0.3"
+rmp-serde = "1"

@@ -1,0 +1,36 @@
+[package]
+name = "stratwright-alpaca"
+description = "Alpaca venue adapter over alpacars: capability profile, fee model, historical source; the live adapter lands in phase 4"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+stratwright-core.workspace = true
+stratwright-data.workspace = true
+stratwright-sim.workspace = true
+stratwright-live.workspace = true
+rust_decimal.workspace = true
+alpacars = "=0.11.0"
+# Alpaca order ids; same major as alpacars.
+uuid = "1"
+# Account activities come back as raw JSON.
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+# Session times are Eastern: the tz database is bundled so results do not
+# depend on the host's zoneinfo.
+jiff = { workspace = true, features = ["tzdb-bundle-always"] }
+
+[dev-dependencies]
+rust_decimal_macros.workspace = true
+serde_json = "1"
+stratwright-venue-tests.workspace = true
+# A stateful mock of Alpaca's REST API and trade-update stream for the kit.
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"] }
+
+[lints]
+workspace = true

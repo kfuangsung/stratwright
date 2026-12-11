@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+# Phase 0 spikes are standalone projects, never workspace members.
+exclude = ["spikes"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/kfuangsung/stratwright"
+publish = false
+
+[workspace.dependencies]
+stratwright-core = { path = "crates/core" }
+stratwright-engine = { path = "crates/engine" }
+stratwright-sim = { path = "crates/sim" }
+stratwright-data = { path = "crates/data" }
+stratwright-strategies = { path = "crates/strategies" }
+stratwright-alpaca = { path = "crates/alpaca" }
+stratwright-options = { path = "crates/options" }
+stratwright-live = { path = "crates/live" }
+stratwright-venue-tests = { path = "crates/venue-tests" }
+stratwright-parity = { path = "crates/parity" }
+stratwright-research = { path = "crates/research" }
+stratwright-py = { path = "crates/py" }
+stratwright-quant = { path = "crates/quant" }
+stratwright-kraken = { path = "crates/kraken" }
+
+# Money, quantities and order prices are decimal; market data and signals are f64.
+rust_decimal = { version = "1", default-features = false, features = ["std"] }
+rust_decimal_macros = "1"
+# Same feature set alpacars enables, so the tree holds one jiff.
+jiff = { version = "1", default-features = false, features = ["std"] }
+# Seeded, platform-independent RNG: the determinism contract's only randomness.
+rand_chacha = "0.9"
+rand_core = "0.9"
+indexmap = "2"
+proptest = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"

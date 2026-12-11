@@ -1,0 +1,17 @@
+[package]
+name = "stratwright-options"
+description = "Black-Scholes-Merton prices, Greeks and implied vol; US listing calendars"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+stratwright-core.workspace = true
+jiff.workspace = true
+rust_decimal.workspace = true
+
+[lints]
+workspace = true

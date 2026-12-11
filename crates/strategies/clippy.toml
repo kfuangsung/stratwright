@@ -1,0 +1,12 @@
+# The determinism contract (design, "Core idea"), enforced by clippy for the
+# crates that run inside Engine::step. HashMap/HashSet iteration order is
+# randomised per process; wall-clock reads make replay impossible.
+disallowed-types = [
+    { path = "std::collections::HashMap", reason = "iteration order is random: use BTreeMap or IndexMap" },
+    { path = "std::collections::HashSet", reason = "iteration order is random: use BTreeSet or IndexSet" },
+]
+disallowed-methods = [
+    { path = "std::time::SystemTime::now", reason = "no wall clock in the core: time arrives in events" },
+    { path = "std::time::Instant::now", reason = "no wall clock in the core: time arrives in events" },
+    { path = "jiff::Timestamp::now", reason = "no wall clock in the core: time arrives in events" },
+]

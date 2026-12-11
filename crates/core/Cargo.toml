@@ -1,0 +1,26 @@
+[package]
+name = "stratwright-core"
+description = "Domain types for stratwright: ids, instruments, events, commands, the order state machine and the decimal ledger. No I/O, no async."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+rust_decimal.workspace = true
+jiff.workspace = true
+serde = { version = "1", features = ["derive", "rc"], optional = true }
+
+[features]
+# Serialization of the types a live journal records (market data, order
+# reports, account events). Decimals serialize as strings: exact.
+serde = ["dep:serde", "rust_decimal/serde-str", "jiff/serde"]
+
+[dev-dependencies]
+rust_decimal_macros.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

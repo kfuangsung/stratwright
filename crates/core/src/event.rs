@@ -1,0 +1,231 @@
+//! Events: the only thing a strategy ever sees. Every input arrives as one,
+//! stamped with its time, so a run is a pure function of its event sequence.
+
+use std::{any::Any, fmt, sync::Arc};
+
+use crate::{
+    Bar, ClientOrderId, OrderUpdate, Quote, RequestId, StrategyId, Timer, Timestamp, Trade,
+};
+
+#[derive(Debug, Clone)]
+pub struct Event {
+    pub ts: crate::Timestamp,
+    pub kind: EventKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum EventKind {
+    Session(SessionEvent),
+    /// A split or dividend, from a data feed. Informational: the ledger
+    /// changes only on the venue's [`EventKind::Account`] booking of it.
+    Corporate(crate::CorporateAction),
+    /// The venue booked something on the account that is not an order fill.
+    Account(crate::AccountEvent),
+    Order(OrderEvent),
+    Quote(Quote),
+    Trade(Trade),
+    Bar(Bar),
+    Timer(TimerEvent),
+    /// The reply to a `Ctx::request`.
+    Data(DataEvent),
+    /// Published by a strategy on the engine's internal bus.
+    Custom(CustomEvent),
+    /// New settings while running (a config hot reload). Journaled like any
+    /// input, so a replay sees the same change at the same time.
+    Config(ConfigChange),
+}
+
+/// A settings change, as `key=value` lines. `target: Some` goes to that
+/// strategy only, which parses it (and should log what it took and what it
+/// refused); `None` is for the engine (risk limits).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ConfigChange {
+    pub target: Option<StrategyId>,
+    pub text: String,
+}
+
+impl ConfigChange {
+    /// The `key=value` lines, trimmed; blank lines and `#` comments skipped.
+    /// A line without `=` is an error naming it.
+    pub fn pairs(&self) -> Result<Vec<(&str, &str)>, String> {
+        let mut out = Vec::new();
+        for line in self.text.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (k, v) = line
+                .split_once('=')
+                .ok_or_else(|| format!("not key=value: {line}"))?;
+            out.push((k.trim(), v.trim()));
+        }
+        Ok(out)
+    }
+}
+
+impl Event {
+    pub fn new(ts: crate::Timestamp, kind: EventKind) -> Self {
+        Self { ts, kind }
+    }
+
+    /// Tie-break among events with the same timestamp, lowest first:
+    /// `Session = Config < Corporate = Account < Order = Data < Quote < Trade < Bar < Timer < Custom`.
+    /// Order reports precede market data so a strategy sees its fill before
+    /// the print that caused it; timers fire after everything at their
+    /// instant. Corporate actions take effect before anything trades at
+    /// their instant.
+    pub fn priority(&self) -> u8 {
+        match self.kind {
+            EventKind::Session(_) | EventKind::Config(_) => 0,
+            EventKind::Corporate(_) | EventKind::Account(_) => 1,
+            EventKind::Order(_) | EventKind::Data(_) => 2,
+            EventKind::Quote(_) => 3,
+            EventKind::Trade(_) => 4,
+            EventKind::Bar(_) => 5,
+            EventKind::Timer(_) => 6,
+            EventKind::Custom(_) => 7,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum SessionPhase {
+    PreOpen,
+    Open,
+    Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SessionEvent {
+    pub phase: SessionPhase,
+    /// When this session is scheduled to close, from the exchange calendar
+    /// (16:00 ET, or 13:00 on half-days). Set on `Open`; `None` for venues
+    /// that never close.
+    pub closes_at: Option<Timestamp>,
+}
+
+impl SessionEvent {
+    pub fn new(phase: SessionPhase) -> Self {
+        Self {
+            phase,
+            closes_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct OrderEvent {
+    pub cid: ClientOrderId,
+    pub update: OrderUpdate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimerEvent {
+    pub timer: Timer,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DataEvent {
+    pub req: RequestId,
+    pub payload: Arc<DataPayload>,
+}
+
+/// Replies to data requests.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum DataPayload {
+    /// Bars with their completion times, oldest first.
+    Bars(Vec<(crate::Timestamp, Bar)>),
+    /// Quotes as of the request time, in request order; a symbol without a
+    /// quote is left out.
+    Quotes(Vec<crate::Quote>),
+    /// An option chain, ordered by expiry, right (puts first) and strike.
+    /// The contracts are not registered: register the ones you trade.
+    OptionChain(Vec<ChainQuote>),
+    Error(String),
+}
+
+/// One contract of an option chain with its latest quote. A side with no
+/// quote is 0.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ChainQuote {
+    pub id: crate::InstrumentId,
+    pub bid: f64,
+    pub ask: f64,
+    pub bid_size: f64,
+    pub ask_size: f64,
+}
+
+/// A message on the internal bus between strategies. In-process
+/// only: custom events are regenerated on replay, never journaled.
+#[derive(Clone)]
+pub struct CustomEvent {
+    pub from: StrategyId,
+    pub topic: u32,
+    pub payload: Arc<dyn Any + Send + Sync>,
+}
+
+impl fmt::Debug for CustomEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CustomEvent")
+            .field("from", &self.from)
+            .field("topic", &self.topic)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{SymbolId, TimerId, Timestamp};
+
+    #[test]
+    fn priorities_follow_the_design_order() {
+        let t = Timestamp::EPOCH;
+        let q = Quote {
+            sym: SymbolId(0),
+            bid: 1.0,
+            ask: 1.0,
+            bid_size: 1.0,
+            ask_size: 1.0,
+        };
+        let kinds = [
+            EventKind::Session(SessionEvent::new(SessionPhase::Open)),
+            EventKind::Order(OrderEvent {
+                cid: ClientOrderId::from_random_bits(0),
+                update: OrderUpdate::Accepted,
+            }),
+            EventKind::Quote(q),
+            EventKind::Trade(Trade {
+                sym: SymbolId(0),
+                price: 1.0,
+                size: 1.0,
+            }),
+            EventKind::Bar(Bar {
+                span_secs: 60,
+                sym: SymbolId(0),
+                open: 1.0,
+                high: 1.0,
+                low: 1.0,
+                close: 1.0,
+                volume: 1.0,
+            }),
+            EventKind::Timer(TimerEvent {
+                timer: Timer {
+                    id: TimerId(0),
+                    strategy: StrategyId(0),
+                    tag: 0,
+                },
+            }),
+        ];
+        let p: Vec<u8> = kinds
+            .into_iter()
+            .map(|k| Event::new(t, k).priority())
+            .collect();
+        assert!(p.windows(2).all(|w| w[0] < w[1]), "{p:?}");
+    }
+}

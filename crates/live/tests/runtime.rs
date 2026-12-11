@@ -1,0 +1,672 @@
+//! The live runtime against a scripted venue, on tokio's paused clock: a
+//! recorded session replays to identical commands, and the failure paths
+//! (rejects, 429s, timeouts, lost responses, crashes, the kill switch, the
+//! daily loss limit, reconciliation) end with the engine knowing the truth.
+
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use rust_decimal::Decimal;
+use rust_decimal_macros::dec;
+use stratwright_core::{
+    ClientOrderId, Command, DataPayload, DataRequest, Event, EventKind, Instrument, InstrumentId,
+    Instruments, Money, OrderEvent, OrderIntent, OrderKind, OrderStatus, OrderUpdate, Price, Qty,
+    Quote, RejectReason, SessionEvent, SessionPhase, Side, SymbolId, TimeInForce, Timestamp,
+    VenueCapabilities,
+};
+use stratwright_engine::{Ctx, Engine, EngineConfig, Strategy};
+use stratwright_live::{
+    Clock, Control, LiveConfig, OrderState, Snapshot, Venue, VenueError, VenueOrder, channels,
+    journal, render_cid, run,
+};
+
+const SPY: SymbolId = SymbolId(0);
+const SEED: u64 = 7;
+
+/// Buys `qty` SPY at market every second, up to `max` orders.
+struct Pinger {
+    sent: usize,
+    max: usize,
+    qty: Decimal,
+}
+
+impl Strategy for Pinger {
+    fn name(&self) -> &str {
+        "pinger"
+    }
+    fn on_start(&mut self, ctx: &mut Ctx<'_>) {
+        ctx.subscribe(SPY);
+        ctx.schedule(ctx.now().saturating_add(Duration::from_secs(1)), 0);
+    }
+    fn on_event(&mut self, ev: &Event, ctx: &mut Ctx<'_>) {
+        if let EventKind::Timer(_) = ev.kind {
+            if self.sent < self.max {
+                self.sent += 1;
+                ctx.submit(OrderIntent {
+                    sym: SPY,
+                    side: Side::Buy,
+                    qty: Qty(self.qty),
+                    kind: OrderKind::Market,
+                    tif: TimeInForce::Day,
+                    extended_hours: false,
+                });
+                ctx.request(DataRequest::Quotes { syms: vec![SPY] });
+            }
+            ctx.schedule(ctx.now().saturating_add(Duration::from_secs(1)), 0);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Mode {
+    Ok,
+    Reject,
+    RateLimit,
+    /// Never answers.
+    Hang,
+    /// Takes the order, but the response is lost (and so are its stream
+    /// reports): only a resync finds out.
+    Lost,
+}
+
+#[derive(Debug, Default)]
+struct Book {
+    script: VecDeque<Mode>,
+    /// cid → (qty, filled)
+    orders: BTreeMap<ClientOrderId, (Decimal, bool)>,
+    submits: usize,
+    subscribes: usize,
+    position: Decimal,
+    foreign: Decimal,
+}
+
+struct MockVenue {
+    reports: tokio::sync::mpsc::UnboundedSender<EventKind>,
+    px: f64,
+    book: Mutex<Book>,
+}
+
+impl MockVenue {
+    fn fill_updates(&self, qty: Decimal) -> Vec<OrderUpdate> {
+        vec![
+            OrderUpdate::Accepted,
+            OrderUpdate::Fill {
+                cum_qty: Qty(qty),
+                avg_px: Price::from_f64(self.px).unwrap(),
+                cum_fee: Money::ZERO,
+            },
+        ]
+    }
+}
+
+impl Venue for MockVenue {
+    async fn execute(&self, cmd: &Command) -> Result<(), VenueError> {
+        if let Command::Subscribe { .. } = cmd {
+            self.book.lock().unwrap().subscribes += 1;
+        }
+        let Command::Submit { cid, intent, .. } = cmd else {
+            return Ok(());
+        };
+        let mode = {
+            let mut b = self.book.lock().unwrap();
+            b.submits += 1;
+            b.script.pop_front().unwrap_or(Mode::Ok)
+        };
+        match mode {
+            Mode::Ok | Mode::Lost => {
+                {
+                    let mut b = self.book.lock().unwrap();
+                    b.orders.insert(*cid, (intent.qty.0, true));
+                    b.position += intent.qty.0;
+                }
+                if mode == Mode::Lost {
+                    return Err(VenueError::Transient("connection reset".into()));
+                }
+                for u in self.fill_updates(intent.qty.0) {
+                    let _ = self.reports.send(EventKind::Order(OrderEvent {
+                        cid: *cid,
+                        update: u,
+                    }));
+                }
+                Ok(())
+            }
+            Mode::Reject => Err(VenueError::Rejected(RejectReason::InsufficientBuyingPower)),
+            Mode::RateLimit => Err(VenueError::RateLimited),
+            Mode::Hang => {
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                Ok(())
+            }
+        }
+    }
+
+    async fn answer(&self, req: &DataRequest) -> DataPayload {
+        match req {
+            DataRequest::Quotes { syms } => DataPayload::Quotes(
+                syms.iter()
+                    .map(|s| Quote {
+                        sym: *s,
+                        bid: self.px - 0.01,
+                        ask: self.px + 0.01,
+                        bid_size: 1.0,
+                        ask_size: 1.0,
+                    })
+                    .collect(),
+            ),
+            DataRequest::Bars { .. } => DataPayload::Error("no bars".into()),
+            DataRequest::OptionChain(_) => DataPayload::Error("no option chains".into()),
+        }
+    }
+
+    async fn snapshot(&self) -> Result<Snapshot, VenueError> {
+        let b = self.book.lock().unwrap();
+        Ok(Snapshot {
+            positions: vec![(InstrumentId::equity("SPY"), b.position + b.foreign)],
+            open_orders: vec![VenueOrder {
+                client_id: "other-bot-abc".into(),
+                instrument: InstrumentId::equity("SPY"),
+                filled: Decimal::ZERO,
+            }],
+            ..Snapshot::default()
+        })
+    }
+
+    async fn order_state(&self, cid: ClientOrderId) -> Result<Option<OrderState>, VenueError> {
+        let b = self.book.lock().unwrap();
+        Ok(b.orders.get(&cid).map(|(q, _)| OrderState {
+            updates: self.fill_updates(*q),
+            open: false,
+        }))
+    }
+}
+
+fn engine(max: usize, qty: Decimal) -> Engine {
+    let mut inst = Instruments::new();
+    inst.intern(Instrument::with_defaults(InstrumentId::equity("SPY")));
+    let mut cfg = EngineConfig::new(VenueCapabilities::permissive(), Money(dec!(10000)));
+    cfg.seed = SEED;
+    let mut e = Engine::new(cfg, inst);
+    e.add_strategy(Box::new(Pinger { sent: 0, max, qty }))
+        .unwrap();
+    e
+}
+
+fn t0() -> Timestamp {
+    Timestamp::from_secs(1_780_000_000)
+}
+
+fn quote(px: f64) -> Quote {
+    Quote {
+        sym: SPY,
+        bid: px - 0.01,
+        ask: px + 0.01,
+        bid_size: 1.0,
+        ask_size: 1.0,
+    }
+}
+
+struct Session {
+    summary: stratwright_live::Summary,
+    venue: Arc<MockVenue>,
+}
+
+/// Runs a session for `secs` of (paused) time with a quote every 250 ms.
+async fn session(
+    path: &Path,
+    eng: Engine,
+    script: Vec<Mode>,
+    cfg: impl FnOnce(&mut LiveConfig),
+    during: impl FnOnce(&stratwright_live::Handles),
+    secs: u64,
+) -> Session {
+    session_with(path, eng, script, cfg, during, secs, u64::MAX).await
+}
+
+/// `session`, with the market feed going quiet after `quotes_for` seconds.
+async fn session_with(
+    path: &Path,
+    eng: Engine,
+    script: Vec<Mode>,
+    cfg: impl FnOnce(&mut LiveConfig),
+    during: impl FnOnce(&stratwright_live::Handles),
+    secs: u64,
+    quotes_for: u64,
+) -> Session {
+    let mut lc = LiveConfig::new(SEED, path.to_path_buf());
+    lc.reconcile_every = None;
+    cfg(&mut lc);
+    let (h, inputs) = channels(&lc);
+    let venue = Arc::new(MockVenue {
+        reports: h.reports.clone(),
+        px: 500.0,
+        book: Mutex::new(Book {
+            script: script.into(),
+            ..Book::default()
+        }),
+    });
+    // Real time moves on between sessions: start after the journal's end.
+    let last = journal::read(path).ok().and_then(|r| {
+        r.iter()
+            .filter_map(|r| match r {
+                journal::Record::Start { ts, .. }
+                | journal::Record::In { ts, .. }
+                | journal::Record::Stop { ts } => Some(*ts),
+                journal::Record::Out { .. } => None,
+            })
+            .max()
+    });
+    let clock =
+        Clock::starting_at(last.map_or(t0(), |t| t.saturating_add(Duration::from_secs(60))));
+    let task = tokio::spawn(run(eng, venue.clone(), h.clone(), inputs, clock, lc));
+    let feeder = {
+        let h = h.clone();
+        tokio::spawn(async move {
+            let mut px = 500.0;
+            let quiet_at = tokio::time::Instant::now()
+                .checked_add(Duration::from_secs(quotes_for))
+                .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(86400 * 365));
+            while tokio::time::Instant::now() < quiet_at {
+                h.market.quote(quote(px));
+                px += 0.05;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        })
+    };
+    during(&h);
+    tokio::time::sleep(Duration::from_secs(secs)).await;
+    feeder.abort();
+    h.stop().await;
+    let summary = task.await.unwrap().unwrap();
+    Session { summary, venue }
+}
+
+fn statuses(e: &Engine) -> Vec<OrderStatus> {
+    e.orders().map(|o| o.status()).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recorded_session_replays_to_identical_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    let s = session(&path, engine(5, dec!(1)), vec![], |_| {}, |_| {}, 10).await;
+    assert_eq!(s.summary.halted, None);
+    assert_eq!(
+        statuses(&s.summary.final_engine),
+        vec![OrderStatus::Filled; 5]
+    );
+    assert_eq!(s.summary.final_engine.ledger().qty(SPY), Qty(dec!(5)));
+    assert!(s.summary.inputs > 40, "{}", s.summary.inputs);
+
+    let records = journal::read(&path).unwrap();
+    let mut fresh = engine(5, dec!(1));
+    let rep = journal::replay(&mut fresh, SEED, &records).unwrap();
+    assert_eq!(rep.first_mismatch, None);
+    assert!(rep.stopped && rep.torn.is_empty());
+    assert_eq!(rep.inputs, s.summary.inputs);
+    assert_eq!(rep.commands, s.summary.commands);
+    assert_eq!(fresh.ledger().qty(SPY), Qty(dec!(5)));
+    assert_eq!(
+        fresh.ledger().cash(),
+        s.summary.final_engine.ledger().cash()
+    );
+
+    // A different strategy does not replay: the runtime refuses to resume.
+    let mut other = engine(4, dec!(1));
+    let rep = journal::replay(&mut other, SEED, &records).unwrap();
+    assert!(rep.first_mismatch.is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn rejects_429s_hangs_and_lost_responses_all_settle() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    let script = vec![
+        Mode::Reject,
+        Mode::RateLimit,
+        Mode::RateLimit,
+        Mode::Ok,
+        Mode::Hang,
+        Mode::Lost,
+    ];
+    let s = session(&path, engine(5, dec!(1)), script, |_| {}, |_| {}, 60).await;
+    let e = &s.summary.final_engine;
+    let st = statuses(e);
+    // 1: refused by the venue. 2: two 429s, then through. 3: hung, timed
+    // out, never booked: rejected after resync. 4: lost response,
+    // found by resync. 5: plain.
+    assert_eq!(
+        st,
+        vec![
+            OrderStatus::Rejected,
+            OrderStatus::Filled,
+            OrderStatus::Rejected,
+            OrderStatus::Filled,
+            OrderStatus::Filled
+        ]
+    );
+    assert_eq!(e.ledger().qty(SPY), Qty(dec!(3)));
+    assert_eq!(s.venue.book.lock().unwrap().position, dec!(3));
+    // Replays.
+    let mut fresh = engine(5, dec!(1));
+    let rep = journal::replay(&mut fresh, SEED, &journal::read(&path).unwrap()).unwrap();
+    assert_eq!(rep.first_mismatch, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_kill_switch_stops_new_orders_and_is_journaled() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    let s = session(
+        &path,
+        engine(10, dec!(1)),
+        vec![],
+        |_| {},
+        |h| {
+            let h = h.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(3500)).await;
+                h.kill("operator");
+            });
+        },
+        10,
+    )
+    .await;
+    assert_eq!(s.summary.halted.as_deref(), Some("operator"));
+    // Orders at 1, 2, 3 s went out; the rest were refused by the engine.
+    assert_eq!(s.venue.book.lock().unwrap().submits, 3);
+    let records = journal::read(&path).unwrap();
+    assert!(records.iter().any(|r| matches!(r, journal::Record::In { input: journal::Input::Halt(w), .. } if w == "operator")));
+    let mut fresh = engine(10, dec!(1));
+    let rep = journal::replay(&mut fresh, SEED, &records).unwrap();
+    assert_eq!(rep.first_mismatch, None);
+    assert_eq!(fresh.halted(), Some("operator"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_daily_loss_limit_halts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    // Buys 10 shares at 500; the venue then quotes falling prices.
+    let mut lc = LiveConfig::new(SEED, path.clone());
+    lc.reconcile_every = None;
+    lc.max_daily_loss = Some(Money(dec!(30)));
+    let (h, inputs) = channels(&lc);
+    let venue = Arc::new(MockVenue {
+        reports: h.reports.clone(),
+        px: 500.0,
+        book: Mutex::new(Book::default()),
+    });
+    let task = tokio::spawn(run(
+        engine(1, dec!(10)),
+        venue.clone(),
+        h.clone(),
+        inputs,
+        Clock::starting_at(t0()),
+        lc,
+    ));
+    let mut px = 500.0;
+    for _ in 0..40 {
+        h.market.quote(quote(px));
+        px -= 0.25;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    h.stop().await;
+    let s = task.await.unwrap().unwrap();
+    let why = s.halted.expect("halted");
+    assert!(why.starts_with("daily loss"), "{why}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_crash_between_decision_and_journal_resumes_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    // Session 1: three fills, then "crash": cut the journal right after the
+    // input that produced the fourth order, before its commands.
+    let s = session(&path, engine(4, dec!(1)), vec![], |_| {}, |_| {}, 6).await;
+    assert_eq!(statuses(&s.summary.final_engine).len(), 4);
+    let records = journal::read(&path).unwrap();
+    let last_submit = records
+        .iter()
+        .rposition(|r| matches!(r, journal::Record::Out { cmds } if journal::touches_orders(cmds)))
+        .unwrap();
+    let lines: Vec<String> = std::fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    // Keep through the input; tear the `Out` line in half.
+    let mut cut = lines[..last_submit].join("\n");
+    cut.push('\n');
+    cut.push_str(&lines[last_submit][..20]);
+    std::fs::write(&path, cut).unwrap();
+
+    // Session 2 resumes: the torn order was never sent, so the venue has
+    // never seen it, and resync rejects it. Strategy state continues.
+    // Long enough for resync to give up on the never-sent order (~15 s).
+    let s = session(&path, engine(4, dec!(1)), vec![], |_| {}, |_| {}, 20).await;
+    assert!(s.summary.resumed);
+    // A new process: it must subscribe again, though the replayed engine
+    // emits nothing.
+    assert_eq!(
+        s.venue.book.lock().unwrap().subscribes,
+        1,
+        "no market data after a crash"
+    );
+    let e = &s.summary.final_engine;
+    assert_eq!(
+        statuses(e),
+        vec![
+            OrderStatus::Filled,
+            OrderStatus::Filled,
+            OrderStatus::Filled,
+            OrderStatus::Rejected
+        ]
+    );
+    // Session 2 sent nothing new: the strategy already used its 4 orders.
+    assert_eq!(s.venue.book.lock().unwrap().submits, 0);
+    // The torn tail's data request was asked again: every request has its
+    // reply in the journal.
+    let replies = journal::read(&path)
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            matches!(
+                r,
+                journal::Record::In {
+                    input: journal::Input::Data { .. },
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(replies, 4);
+    // The whole journal still replays.
+    let mut fresh = engine(4, dec!(1));
+    let rep = journal::replay(&mut fresh, SEED, &journal::read(&path).unwrap()).unwrap();
+    assert_eq!(rep.first_mismatch, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn reconciliation_ignores_foreign_state_and_halts_on_a_real_gap() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    let mut lc = LiveConfig::new(SEED, path.clone());
+    lc.reconcile_every = None;
+    let (h, inputs) = channels(&lc);
+    let venue = Arc::new(MockVenue {
+        reports: h.reports.clone(),
+        px: 500.0,
+        book: Mutex::new(Book {
+            foreign: dec!(100),
+            ..Book::default()
+        }),
+    });
+    let task = tokio::spawn(run(
+        engine(2, dec!(1)),
+        venue.clone(),
+        h.clone(),
+        inputs,
+        Clock::starting_at(t0()),
+        lc,
+    ));
+    h.market.quote(quote(500.0));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // Ours 2 + foreign 100, and a foreign open order: all fine, twice.
+    for _ in 0..2 {
+        h.control(Control::Reconcile(venue.snapshot().await.unwrap()))
+            .await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Now the account holds less than we think (someone sold ours).
+    venue.book.lock().unwrap().foreign = dec!(-1);
+    h.control(Control::Reconcile(venue.snapshot().await.unwrap()))
+        .await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    h.control(Control::Reconcile(venue.snapshot().await.unwrap()))
+        .await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    h.stop().await;
+    let s = task.await.unwrap().unwrap();
+    assert_eq!(s.reconcile.foreign_positions, 2);
+    assert_eq!(s.reconcile.orphans, 0, "the other bot's order is not ours");
+    let why = s.halted.expect("halted");
+    assert!(why.contains("engine 2, venue 1"), "{why}");
+}
+
+#[test]
+fn client_ids_carry_the_prefix() {
+    let cid = ClientOrderId::from_random_bits(42);
+    let s = render_cid(cid);
+    assert!(s.starts_with("sw-"));
+    assert_eq!(stratwright_live::parse_cid(&s), Some(cid));
+    assert_eq!(stratwright_live::parse_cid(&cid.to_string()), None);
+    assert_eq!(stratwright_live::parse_cid("other-bot-abc"), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_new_session_after_a_clean_stop_is_unhalted_with_one_timer_chain() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    // Session 1: two orders, then halted, then stopped with a timer pending.
+    let s = session(
+        &path,
+        engine(100, dec!(1)),
+        vec![],
+        |_| {},
+        |h| {
+            let h = h.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                h.kill("operator");
+            });
+        },
+        4,
+    )
+    .await;
+    assert_eq!(s.summary.halted.as_deref(), Some("operator"));
+    assert_eq!(s.venue.book.lock().unwrap().submits, 2);
+    // Session 2 on the same journal: trading again, one order a second.
+    let s = session(&path, engine(100, dec!(1)), vec![], |_| {}, |_| {}, 5).await;
+    assert!(!s.summary.resumed);
+    assert_eq!(s.summary.halted, None);
+    // A new process holds no venue subscriptions: the new session asks again.
+    assert_eq!(
+        s.venue.book.lock().unwrap().subscribes,
+        1,
+        "no market data after a restart"
+    );
+    let n = s.venue.book.lock().unwrap().submits;
+    assert!(
+        (4..=5).contains(&n),
+        "{n} orders in 5 s: the old session's timer survived"
+    );
+    let mut fresh = engine(100, dec!(1));
+    let rep = journal::replay(&mut fresh, SEED, &journal::read(&path).unwrap()).unwrap();
+    assert_eq!(rep.first_mismatch, None);
+}
+
+fn open_session(h: &stratwright_live::Handles) {
+    h.market.event(EventKind::Session(SessionEvent {
+        phase: SessionPhase::Open,
+        closes_at: None,
+    }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_feed_halts_while_data_is_expected() {
+    let dir = tempfile::tempdir().unwrap();
+    // Quotes for 3 s, then silence for 10 s, with the market open: halt.
+    let s = session_with(
+        &dir.path().join("a.jsonl"),
+        engine(0, dec!(1)),
+        vec![],
+        |c| c.stale_after = Some(Duration::from_secs(5)),
+        open_session,
+        13,
+        3,
+    )
+    .await;
+    let why = s.summary.halted.expect("a silent feed must halt");
+    assert!(why.contains("market data stale"), "{why}");
+    // The same silence with the market closed is expected: no halt.
+    let s = session_with(
+        &dir.path().join("b.jsonl"),
+        engine(0, dec!(1)),
+        vec![],
+        |c| c.stale_after = Some(Duration::from_secs(5)),
+        |_| {},
+        13,
+        3,
+    )
+    .await;
+    assert_eq!(s.summary.halted, None);
+    // And a live feed with the market open does not halt either.
+    let s = session(
+        &dir.path().join("c.jsonl"),
+        engine(0, dec!(1)),
+        vec![],
+        |c| c.stale_after = Some(Duration::from_secs(5)),
+        open_session,
+        13,
+    )
+    .await;
+    assert_eq!(s.summary.halted, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_config_change_is_journaled_and_replays() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    let s = session(
+        &path,
+        engine(3, dec!(1)),
+        vec![],
+        |_| {},
+        |h| {
+            let h = h.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                let _ = h
+                    .reports
+                    .send(EventKind::Config(stratwright_core::ConfigChange {
+                        target: None,
+                        text: "max_open_orders_total=1".into(),
+                    }));
+            });
+        },
+        5,
+    )
+    .await;
+    let records = journal::read(&path).unwrap();
+    assert!(records.iter().any(|r| matches!(
+        r,
+        journal::Record::In { input: journal::Input::Config(c), .. } if c.text == "max_open_orders_total=1"
+    )));
+    assert!(s.summary.inputs > 0);
+    let mut fresh = engine(3, dec!(1));
+    let rep = journal::replay(&mut fresh, SEED, &records).unwrap();
+    assert_eq!(rep.first_mismatch, None);
+}

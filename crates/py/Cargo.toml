@@ -1,0 +1,44 @@
+[package]
+name = "stratwright-py"
+description = "Python bindings: backtests, sweeps and walk-forward with polars results; strategies written in Python"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+name = "stratwright_py"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+stratwright-core.workspace = true
+stratwright-engine.workspace = true
+stratwright-sim.workspace = true
+stratwright-data.workspace = true
+stratwright-research.workspace = true
+rust_decimal.workspace = true
+# maturin adds pyo3/extension-module for the wheel (pyproject.toml); cargo
+# builds without it, so tests can embed an interpreter.
+pyo3 = { version = "0.30", features = ["rust_decimal"] }
+jiff.workspace = true
+
+[dev-dependencies]
+pyo3 = { version = "0.30", features = ["rust_decimal", "auto-initialize"] }
+stratwright-strategies.workspace = true
+rust_decimal_macros.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rand_chacha.workspace = true
+rand_core.workspace = true
+
+# The workspace forbids unsafe code. Here it is denied instead, so that the
+# one scoped pointer in `ctx.rs` can opt in (with its safety argument).
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"

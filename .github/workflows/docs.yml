@@ -1,0 +1,87 @@
+name: Docs
+
+# The API docs site on GitHub Pages: Rust (rustdoc) under /rust/, Python
+# (pdoc) under /python/.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Rust API
+        run: cargo doc --workspace --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: Python API
+        run: |
+          python -m venv .venv
+          . .venv/bin/activate
+          pip install "maturin>=1.7,<2" "polars>=1" pdoc
+          maturin develop --release -m crates/py/Cargo.toml
+          pdoc stratwright stratwright.strategies --docformat google -o site/python
+      - name: Assemble the site
+        run: |
+          cp -r target/doc site/rust
+          links=""
+          for d in site/rust/stratwright_*/; do
+            c=$(basename "$d")
+            links="$links<li><a href=\"rust/$c/index.html\"><code>$c</code></a></li>"
+          done
+          cat > site/index.html <<EOF
+          <!doctype html>
+          <html lang="en"><head><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>stratwright docs</title>
+          <style>
+            body{font-family:system-ui,sans-serif;max-width:46rem;margin:3rem auto;padding:0 1rem;line-height:1.5;color:#1f2328}
+            a{color:#0969da} code{background:#f6f8fa;padding:0 .3em;border-radius:4px}
+            .warn{border-left:4px solid #cf222e;background:#fff5f5;padding:.6rem 1rem;margin:1.5rem 0}
+          </style></head><body>
+          <h1>⚙️ stratwright docs</h1>
+          <p>A broker-neutral, deterministic trading engine in Rust, with Python bindings.
+          Source, guide and releases: <a href="https://github.com/kfuangsung/stratwright">github.com/kfuangsung/stratwright</a>.</p>
+          <div class="warn"><strong>Not financial advice. No warranty.</strong> Experimental software; the live path
+          has never traded real money. Read the
+          <a href="https://github.com/kfuangsung/stratwright/blob/main/DISCLAIMER.md">disclaimer</a>.</div>
+          <h2>🐍 Python</h2>
+          <ul><li><a href="python/stratwright.html"><code>stratwright</code></a>: backtests, sweeps, walk-forward, <code>Ctx</code> and <code>Event</code></li>
+          <li><a href="python/stratwright/strategies.html"><code>stratwright.strategies</code></a>: reference strategies</li></ul>
+          <h2>🦀 Rust crates</h2>
+          <ul>$links</ul>
+          </body></html>
+          EOF
+      - uses: actions/configure-pages@v6
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+
+  deploy:
+    name: deploy
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

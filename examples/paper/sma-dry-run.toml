@@ -1,0 +1,17 @@
+# A registry strategy run as a dry run: Alpaca market data, orders filled
+# in-process, nothing sent to the account.
+#
+#   scripts/paper-env.sh stratwright paper --dry-run examples/paper/sma-dry-run.toml
+#   stratwright decisions export examples/paper/sma-dry-run.toml --dry-run --out sma.jsonl
+#
+# The journal becomes runs/dry/sma.dry.jsonl.
+journal = "runs/dry/sma.jsonl"
+seed = 11
+budget_usd = 1000
+
+[[strategy]]
+kind = "sma_cross"
+symbol = "SPY"
+fast = 20
+slow = 50
+weight = 0.05

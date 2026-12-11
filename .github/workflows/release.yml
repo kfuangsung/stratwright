@@ -1,0 +1,135 @@
+name: Release
+
+# On a version tag: the CLI for Linux x86_64 and macOS arm64, Python wheels
+# and an sdist, and a GitHub release with that version's CHANGELOG section.
+# Nothing is published to crates.io or PyPI.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cli:
+    name: cli (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release --locked -p stratwright-cli --target ${{ matrix.target }}
+      - name: Package
+        shell: bash
+        run: |
+          name=stratwright-${GITHUB_REF_NAME}-${{ matrix.target }}
+          mkdir -p "$name" dist
+          cp target/${{ matrix.target }}/release/stratwright "$name/"
+          cp README.md CHANGELOG.md DISCLAIMER.md LICENSE-MIT LICENSE-APACHE "$name/"
+          tar czf "dist/$name.tar.gz" "$name"
+          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist/*
+
+  wheels:
+    name: wheels (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-latest, target: x86_64 }
+          - { name: macos-arm64, os: macos-latest, target: aarch64 }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: |
+            3.10
+            3.11
+            3.12
+            3.13
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: build
+          target: ${{ matrix.target }}
+          manylinux: "2_28"
+          # The market-data downloader links OpenSSL on Linux; maturin
+          # bundles it into the wheel.
+          before-script-linux: dnf install -y openssl-devel perl-IPC-Cmd
+          args: --release --locked --out dist --find-interpreter -m crates/py/Cargo.toml
+      - uses: actions/upload-artifact@v7
+        with:
+          name: wheels-${{ matrix.name }}
+          path: dist/*
+
+  sdist:
+    name: sdist
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist -m crates/py/Cargo.toml
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sdist
+          path: dist/*
+
+  publish:
+    name: GitHub release
+    needs: [cli, wheels, sdist]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Release notes from CHANGELOG
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          awk -v v="$v" '
+            $0 ~ "^## \\[" v "\\]" { on = 1; next }
+            on && /^## \[/ { exit }
+            on && /^\[[^]]+\]: / { next }
+            on { print }
+          ' CHANGELOG.md \
+            | sed "s#(DISCLAIMER.md)#(https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/DISCLAIMER.md)#g" > notes.md
+          test -s notes.md || { echo "no CHANGELOG section for $v"; exit 1; }
+          {
+            echo
+            echo "---"
+            echo "> [!CAUTION]"
+            echo "> Experimental software. Not financial advice, no warranty. The \`live\` path has never traded real money."
+            echo "> Read [DISCLAIMER.md](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/DISCLAIMER.md) before use."
+            echo
+            echo "**Assets:** \`stratwright\` CLI for Linux x86_64 (needs OpenSSL 3) and macOS arm64, each with a \`.sha256\`;"
+            echo "Python wheels (\`pip install <wheel>\`) for CPython 3.10–3.13; and the sdist."
+          } >> notes.md
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "stratwright $GITHUB_REF_NAME" \
+            --notes-file notes.md \
+            --verify-tag

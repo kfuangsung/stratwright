@@ -1,0 +1,18 @@
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "stratwright"
+description = "stratwright from Python: backtests, sweeps and walk-forward as polars frames; strategies in Python"
+requires-python = ">=3.10"
+dependencies = ["polars>=1"]
+dynamic = ["version"]
+
+[project.optional-dependencies]
+test = ["pytest>=8"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "stratwright._native"
+features = ["pyo3/extension-module"]

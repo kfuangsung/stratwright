@@ -1,0 +1,33 @@
+[package]
+name = "stratwright-strategies"
+description = "Reference strategies (an SMA cross, the paper exerciser), the no-lookahead tests and the throughput floor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+stratwright-core.workspace = true
+stratwright-engine.workspace = true
+rust_decimal.workspace = true
+stratwright-options.workspace = true
+jiff.workspace = true
+
+[dev-dependencies]
+stratwright-sim.workspace = true
+rust_decimal_macros.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+jiff = { version = "1" }
+rand_chacha.workspace = true
+rand_core.workspace = true
+criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
+
+[lints]
+workspace = true
+
+[[bench]]
+name = "throughput"
+harness = false

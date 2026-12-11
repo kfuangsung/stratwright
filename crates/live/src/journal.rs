@@ -1,0 +1,388 @@
+//! The write-ahead journal: every input the engine saw, with its stamp, and
+//! every command it produced, one JSON object per line.
+//!
+//! - An input is written before the engine sees it.
+//! - The commands it caused are written, and synced to disk when they
+//!   include orders, before any of them leaves the process.
+//!
+//! So after a crash the journal holds everything the venue may have been
+//! told. Replaying the inputs through a fresh engine with the same strategies
+//! and seed reproduces the commands exactly ([`replay`]), which both checks
+//! determinism and rebuilds the engine's state on restart.
+
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, BufRead, BufReader, BufWriter, Write},
+    path::Path,
+    sync::Arc,
+};
+
+use serde::{Deserialize, Serialize};
+use stratwright_core::{
+    AccountEvent, Bar, Command, ConfigChange, CorporateAction, DataEvent, DataPayload, Event,
+    EventKind, OrderEvent, Quote, RequestId, SessionEvent, Timestamp, Trade,
+};
+use stratwright_engine::{Engine, EngineError};
+
+/// One thing from outside that the engine acted on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "k", content = "v", rename_all = "snake_case")]
+pub enum Input {
+    Session(SessionEvent),
+    Corporate(CorporateAction),
+    Account(AccountEvent),
+    Order(OrderEvent),
+    Quote(Quote),
+    Trade(Trade),
+    Bar(Bar),
+    Data {
+        req: RequestId,
+        payload: DataPayload,
+    },
+    /// A config hot reload (see `ConfigChange`).
+    Config(ConfigChange),
+    /// Fire every timer due up to and including the stamp.
+    Advance,
+    /// The kill switch, the daily loss limit or an operator: no new orders.
+    Halt(String),
+}
+
+impl Input {
+    /// The event this input is, if it is one.
+    pub fn from_event(ev: &Event) -> Option<Self> {
+        Some(match &ev.kind {
+            EventKind::Session(s) => Self::Session(*s),
+            EventKind::Corporate(c) => Self::Corporate(*c),
+            EventKind::Account(a) => Self::Account(a.clone()),
+            EventKind::Order(o) => Self::Order(o.clone()),
+            EventKind::Quote(q) => Self::Quote(*q),
+            EventKind::Trade(t) => Self::Trade(*t),
+            EventKind::Bar(b) => Self::Bar(*b),
+            EventKind::Data(d) => Self::Data {
+                req: d.req,
+                payload: (*d.payload).clone(),
+            },
+            EventKind::Config(c) => Self::Config(c.clone()),
+            EventKind::Timer(_) | EventKind::Custom(_) => return None,
+        })
+    }
+
+    /// The engine event this input delivers; `None` for `Advance` and `Halt`.
+    pub fn event_kind(&self) -> Option<EventKind> {
+        Some(match self {
+            Self::Session(s) => EventKind::Session(*s),
+            Self::Corporate(c) => EventKind::Corporate(*c),
+            Self::Account(a) => EventKind::Account(a.clone()),
+            Self::Order(o) => EventKind::Order(o.clone()),
+            Self::Quote(q) => EventKind::Quote(*q),
+            Self::Trade(t) => EventKind::Trade(*t),
+            Self::Bar(b) => EventKind::Bar(*b),
+            Self::Config(c) => EventKind::Config(c.clone()),
+            Self::Data { req, payload } => EventKind::Data(DataEvent {
+                req: *req,
+                payload: Arc::new(payload.clone()),
+            }),
+            Self::Advance | Self::Halt(_) => return None,
+        })
+    }
+}
+
+/// A journal line.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "r", rename_all = "snake_case")]
+pub enum Record {
+    /// The engine started at `ts`. `seed` is the engine's id seed; a replay
+    /// must use the same one.
+    Start {
+        ts: Timestamp,
+        seed: u64,
+    },
+    In {
+        ts: Timestamp,
+        input: Input,
+    },
+    /// The commands the preceding `Start`, `In` or `Stop` produced; left
+    /// out when there were none.
+    Out {
+        cmds: Vec<Command>,
+    },
+    Stop {
+        ts: Timestamp,
+    },
+}
+
+/// Applies one input to the engine, the same way live and in replay: fire
+/// the timers due before `ts`, then the input itself.
+pub fn apply(
+    engine: &mut Engine,
+    ts: Timestamp,
+    input: &Input,
+) -> Result<Vec<Command>, EngineError> {
+    match input {
+        Input::Advance => Ok(engine
+            .advance_to(ts.saturating_add(std::time::Duration::from_nanos(1)))?
+            .to_vec()),
+        Input::Halt(reason) => {
+            let cmds = engine.advance_to(ts)?.to_vec();
+            engine.halt(reason.clone());
+            Ok(cmds)
+        }
+        _ => {
+            let mut cmds = engine.advance_to(ts)?.to_vec();
+            let kind = input.event_kind().expect("every other input is an event");
+            cmds.extend_from_slice(engine.step(&Event::new(ts, kind))?);
+            Ok(cmds)
+        }
+    }
+}
+
+/// Whether a batch of commands asks the venue to change anything. Those
+/// are synced to disk before they are sent.
+pub fn touches_orders(cmds: &[Command]) -> bool {
+    cmds.iter().any(|c| {
+        matches!(
+            c,
+            Command::Submit { .. }
+                | Command::SubmitCombo { .. }
+                | Command::Cancel { .. }
+                | Command::Replace { .. }
+        )
+    })
+}
+
+#[derive(Debug)]
+pub struct Journal {
+    w: BufWriter<File>,
+    records: u64,
+}
+
+impl Journal {
+    /// Opens `path` for appending, creating it if needed. `valid_len`
+    /// (from [`read_valid`]) cuts off a torn tail first.
+    pub fn open(path: &Path, valid_len: Option<u64>) -> io::Result<Self> {
+        if let Some(len) = valid_len {
+            OpenOptions::new().write(true).open(path)?.set_len(len)?;
+        }
+        let f = OpenOptions::new().create(true).append(true).open(path)?;
+        Ok(Self {
+            w: BufWriter::new(f),
+            records: 0,
+        })
+    }
+
+    pub fn write(&mut self, r: &Record) -> io::Result<()> {
+        serde_json::to_writer(&mut self.w, r)?;
+        self.w.write_all(b"\n")?;
+        self.records += 1;
+        Ok(())
+    }
+
+    /// Hands everything written so far to the OS.
+    pub fn flush(&mut self) -> io::Result<()> {
+        self.w.flush()
+    }
+
+    /// Flushes and waits for the disk.
+    pub fn sync(&mut self) -> io::Result<()> {
+        self.w.flush()?;
+        self.w.get_ref().sync_data()
+    }
+
+    pub fn records(&self) -> u64 {
+        self.records
+    }
+}
+
+/// Reads a journal. A torn last line (a crash mid-write) is dropped; any
+/// other bad line is an error.
+pub fn read(path: &Path) -> io::Result<Vec<Record>> {
+    read_valid(path).map(|(r, _)| r)
+}
+
+/// [`read`], plus the length in bytes of the part that holds whole
+/// records: where appending must resume.
+pub fn read_valid(path: &Path) -> io::Result<(Vec<Record>, u64)> {
+    let mut out = vec![];
+    let mut r = BufReader::new(File::open(path)?);
+    let mut buf = String::new();
+    let (mut n, mut good) = (0, 0u64);
+    loop {
+        buf.clear();
+        let len = r.read_line(&mut buf)?;
+        if len == 0 {
+            break;
+        }
+        n += 1;
+        let complete = buf.ends_with('\n');
+        match serde_json::from_str(buf.trim_end_matches('\n')) {
+            Ok(rec) if complete => {
+                out.push(rec);
+                good += len as u64;
+            }
+            // Only the last line can be torn.
+            _ if !complete => break,
+            Ok(_) => unreachable!("complete is true here"),
+            Err(e) => {
+                let at_end = r.fill_buf()?.is_empty();
+                if at_end {
+                    break;
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("journal line {n}: {e}"),
+                ));
+            }
+        }
+    }
+    Ok((out, good))
+}
+
+/// The id seed a journal was started with: what a resume or replay must
+/// use. `None` for a missing or empty journal.
+pub fn seed_of(path: &Path) -> io::Result<Option<u64>> {
+    match read_valid(path) {
+        Ok((r, _)) => Ok(r.into_iter().find_map(|r| match r {
+            Record::Start { seed, .. } => Some(seed),
+            _ => None,
+        })),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct ReplayReport {
+    pub inputs: u64,
+    pub commands: u64,
+    /// The first place the replayed commands differ from the journal's:
+    /// (record index, journaled, replayed).
+    pub first_mismatch: Option<(usize, Vec<Command>, Vec<Command>)>,
+    /// The journal ends after an input whose commands were never written
+    /// (a crash between the two): those commands, which were never sent.
+    pub torn: Vec<Command>,
+    /// The last session ended with `Stop` (or there was none).
+    pub stopped: bool,
+}
+
+#[derive(Debug)]
+pub enum ReplayError {
+    Engine(EngineError),
+    /// The journal does not start with `Start`, or the seed differs.
+    Header(String),
+}
+
+impl std::fmt::Display for ReplayError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Engine(e) => write!(f, "replay: {e}"),
+            Self::Header(s) => write!(f, "replay: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for ReplayError {}
+
+/// Feeds a journal's inputs through `engine` (built like the recorded one,
+/// not started) and compares every batch of commands with the recorded
+/// batch. Afterwards the engine holds the recorded session's state.
+pub fn replay(
+    engine: &mut Engine,
+    seed: u64,
+    records: &[Record],
+) -> Result<ReplayReport, ReplayError> {
+    let mut rep = ReplayReport {
+        stopped: true,
+        ..ReplayReport::default()
+    };
+    let mut pending: Option<(usize, Vec<Command>)> = None;
+    let check = |rep: &mut ReplayReport, at: usize, got: Vec<Command>, want: &[Command]| {
+        rep.commands += want.len() as u64;
+        if rep.first_mismatch.is_none() && got != want {
+            rep.first_mismatch = Some((at, want.to_vec(), got));
+        }
+    };
+    match records.first() {
+        Some(Record::Start { seed: s, .. }) if *s == seed => {}
+        Some(Record::Start { seed: s, .. }) => {
+            return Err(ReplayError::Header(format!(
+                "journal seed {s}, engine seed {seed}"
+            )));
+        }
+        _ => {
+            return Err(ReplayError::Header(
+                "journal does not begin with start".into(),
+            ));
+        }
+    }
+    for (i, r) in records.iter().enumerate() {
+        // A batch with no `Out` after it produced no commands.
+        if !matches!(r, Record::Out { .. })
+            && let Some((at, got)) = pending.take()
+        {
+            check(&mut rep, at, got, &[]);
+        }
+        match r {
+            Record::Start { ts, seed: s } => {
+                if *s != seed {
+                    return Err(ReplayError::Header(format!(
+                        "journal seed {s}, engine seed {seed}"
+                    )));
+                }
+                // A later session restarts the same engine after its `Stop`.
+                pending = Some((i, engine.start(*ts).map_err(ReplayError::Engine)?.to_vec()));
+                rep.stopped = false;
+            }
+            Record::In { ts, input } => {
+                rep.inputs += 1;
+                pending = Some((i, apply(engine, *ts, input).map_err(ReplayError::Engine)?));
+            }
+            Record::Stop { ts } => {
+                pending = Some((i, engine.stop(*ts).map_err(ReplayError::Engine)?.to_vec()));
+                rep.stopped = true;
+            }
+            Record::Out { cmds } => {
+                let Some((at, got)) = pending.take() else {
+                    return Err(ReplayError::Header(format!(
+                        "output at record {i} without input"
+                    )));
+                };
+                check(&mut rep, at, got, cmds);
+            }
+        }
+    }
+    // The last batch's commands were computed but never written, so never
+    // sent (orders are synced before they leave).
+    rep.torn = pending.map(|(_, got)| got).unwrap_or_default();
+    Ok(rep)
+}
+
+#[cfg(test)]
+mod tests {
+    use stratwright_core::{Decision, Field, StrategyId};
+
+    use super::*;
+
+    #[test]
+    fn decisions_round_trip_through_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let rec = Record::Out {
+            cmds: vec![Command::Decision {
+                strategy: StrategyId(3),
+                decision: Decision {
+                    key: "entry/SPY".into(),
+                    outcome: "taken".into(),
+                    fields: vec![
+                        ("iv".into(), Field::num(0.31)),
+                        ("rv".into(), Field::num(f64::NAN)),
+                        ("ok".into(), Field::Flag(true)),
+                    ],
+                },
+            }],
+        };
+        let mut j = Journal::open(&path, None).unwrap();
+        j.write(&rec).unwrap();
+        drop(j);
+        assert_eq!(read(&path).unwrap(), vec![rec]);
+    }
+}

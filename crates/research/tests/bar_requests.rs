@@ -1,0 +1,156 @@
+//! Bar requests in a backtest are answered from the store with the live
+//! rule: completed bars in `[start, end)`, none completed after the time of
+//! asking. History before the backtest's start is there for warm-up.
+
+use std::sync::{Arc, Mutex};
+
+use jiff::civil::Date;
+use stratwright_core::{DataPayload, DataRequest, Event, EventKind, SymbolId, Timestamp};
+use stratwright_data::{Adjustment, BarRow, Store, utc_date};
+use stratwright_engine::{Ctx, Strategy};
+use stratwright_research::{Config, load, simulate_with, sweep::midnight};
+
+type Seen = Arc<Mutex<Vec<(Timestamp, Result<Vec<Timestamp>, String>)>>>;
+
+/// Asks for everything since `from` at start, and for a window running
+/// into the future on every bar; keeps what came back and when.
+#[derive(Debug)]
+struct Asker {
+    from: Timestamp,
+    seen: Seen,
+}
+
+impl Strategy for Asker {
+    fn name(&self) -> &str {
+        "asker"
+    }
+    fn on_start(&mut self, ctx: &mut Ctx<'_>) {
+        ctx.subscribe(SymbolId(0));
+        ctx.request(DataRequest::Bars {
+            sym: SymbolId(0),
+            timeframe_secs: 3600,
+            start: self.from,
+            end: Timestamp::from_secs(4_000_000_000),
+        });
+    }
+    fn on_event(&mut self, ev: &Event, ctx: &mut Ctx<'_>) {
+        match &ev.kind {
+            EventKind::Bar(_) => {
+                ctx.request(DataRequest::Bars {
+                    sym: SymbolId(0),
+                    timeframe_secs: 3600,
+                    start: ev
+                        .ts
+                        .saturating_sub(std::time::Duration::from_secs(5 * 3600)),
+                    end: Timestamp::from_secs(4_000_000_000),
+                });
+            }
+            EventKind::Data(d) => {
+                let got = match &*d.payload {
+                    DataPayload::Bars(b) => Ok(b.iter().map(|(t, _)| *t).collect()),
+                    DataPayload::Error(e) => Err(e.clone()),
+                    other => Err(format!("{other:?}")),
+                };
+                self.seen.lock().unwrap().push((ctx.now(), got));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn store_with_three_days(dir: &std::path::Path) -> Store {
+    let store = Store::new(dir);
+    let t0 = midnight(Date::constant(2025, 1, 1)).as_nanos() / 1_000_000_000;
+    let mut by_day: std::collections::BTreeMap<Date, Vec<BarRow>> = Default::default();
+    for h in 1..=72i64 {
+        let ts = Timestamp::from_secs(t0 + h * 3600);
+        let px = 100.0 + h as f64;
+        by_day.entry(utc_date(ts)).or_default().push(BarRow {
+            ts,
+            span_secs: 3600,
+            open: px,
+            high: px,
+            low: px,
+            close: px,
+            volume: 1.0,
+        });
+    }
+    for (d, rows) in by_day {
+        store
+            .write_bars("alpaca", "BTC/USD", 3600, Adjustment::Raw, d, &rows)
+            .unwrap();
+    }
+    store
+}
+
+fn run(from: Timestamp) -> Vec<(Timestamp, Result<Vec<Timestamp>, String>)> {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_with_three_days(dir.path());
+    let cfg = Config::parse(
+        r#"
+start = "2025-01-03"
+end = "2025-01-04"
+initial_cash = 1000
+[bars]
+span_secs = 3600
+adjustment = "raw"
+[[strategy]]
+kind = "sma_cross"
+symbol = "BTC/USD"
+fast = 2
+slow = 3
+weight = 0.1
+"#,
+    )
+    .unwrap();
+    let data = load(&cfg, &store).unwrap();
+    let seen: Seen = Arc::default();
+    let s: Box<dyn Strategy> = Box::new(Asker {
+        from,
+        seen: seen.clone(),
+    });
+    simulate_with(&cfg, &data, None, Some(vec![s])).unwrap();
+    seen.lock().unwrap().clone()
+}
+
+#[test]
+fn warm_up_comes_from_before_the_start_and_never_from_the_future() {
+    let jan1 = midnight(Date::constant(2025, 1, 1));
+    let seen = run(jan1);
+    assert!(seen.len() > 20, "{}", seen.len());
+    // The first answer is the warm-up: two full days before the backtest.
+    let (now0, first) = &seen[0];
+    let first = first.as_ref().unwrap();
+    assert!(first.len() >= 47, "warm-up of {} bars", first.len());
+    assert!(first.iter().all(|t| t <= now0));
+    assert_eq!(
+        *first.last().unwrap(),
+        *now0,
+        "up to and including the bar just completed"
+    );
+    for (now, got) in &seen {
+        let got = got.as_ref().unwrap();
+        assert!(
+            got.iter().all(|t| t <= now),
+            "a bar from after {now}: {got:?}"
+        );
+        assert!(got.windows(2).all(|w| w[0] < w[1]));
+    }
+    // Every on-bar request saw exactly the last five hours up to now.
+    assert!(
+        seen[1..]
+            .iter()
+            .all(|(_, g)| g.as_ref().unwrap().len() == 5 || g.as_ref().unwrap().len() == 6)
+    );
+}
+
+#[test]
+fn a_day_never_downloaded_is_an_error_not_a_gap() {
+    let dec31 = midnight(Date::constant(2024, 12, 31));
+    let seen = run(dec31);
+    let e = seen[0].1.as_ref().unwrap_err();
+    assert!(
+        e.contains("2024-12-31") && e.contains("stratwright download"),
+        "{e}"
+    );
+}

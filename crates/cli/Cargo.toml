@@ -1,0 +1,47 @@
+[package]
+name = "stratwright-cli"
+description = "The stratwright command line: backtest, sweep, paper, live, replay, download"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "stratwright"
+path = "src/main.rs"
+
+[dependencies]
+stratwright-core.workspace = true
+stratwright-engine.workspace = true
+stratwright-sim.workspace = true
+stratwright-data.workspace = true
+stratwright-strategies.workspace = true
+stratwright-alpaca.workspace = true
+stratwright-kraken.workspace = true
+stratwright-live.workspace = true
+stratwright-parity.workspace = true
+stratwright-research.workspace = true
+rayon = "1"
+alpacars = "=0.11.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
+serde_json = "1"
+# Operator notifications (Telegram, only when configured). alpacars' stack.
+reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
+rust_decimal.workspace = true
+jiff = { workspace = true, features = ["tzdb-bundle-always", "serde"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+
+[dev-dependencies]
+tempfile = "3"
+axum = "0.8"
+tokio = { version = "1", features = ["net"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,1547 @@
+//! The live Alpaca adapter, on the **paper** account only.
+//!
+//! - [`AlpacaVenue::connect_paper`] refuses live keys and any account whose
+//!   number does not start with `PA`.
+//! - Orders: REST, with our `sw-` client ids. Cancels and replaces only
+//!   ever name our own orders; there is no cancel-all or close-all here.
+//! - Order reports: the trading stream, rebuilt after every disconnect and
+//!   followed by a REST gap-fill of every order still open.
+//! - Market data: the stock, crypto and option streams with alpacars'
+//!   reconnect policy. Quotes go to the conflation slots; bars (stamped at
+//!   their close), trades and session events to the market queue.
+//! - [`PaperGuard`]: a last check on every new order (notional cap and the
+//!   symbols this account leaves to other bots), behind the engine's own
+//!   risk gate.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use alpacars::{
+    data::{
+        enums::{DataFeed, OptionsFeed},
+        historical::{
+            CryptoHistoricalDataClient, OptionHistoricalDataClient, StockHistoricalDataClient,
+            crypto::{CryptoBarsRequest, CryptoLatestRequest},
+            option::{OptionChainRequest, OptionLatestRequest},
+            stock::{StockBarsRequest, StockLatestRequest},
+        },
+        live::{
+            crypto::CryptoDataStream, option::OptionDataStream, stock::StockDataStream,
+            websocket::ReconnectPolicy,
+        },
+    },
+    error::AlpacaError,
+    trading::{
+        TradingClient,
+        enums::{ContractType, QueryOrderStatus},
+        models::Order,
+        requests::{GetOrderByIdRequest, GetOrdersRequest, ReplaceOrderRequest},
+        stream::TradingStream,
+    },
+};
+use rust_decimal::Decimal;
+use stratwright_core::{
+    AssetClass, ClientOrderId, Command, DataPayload, DataRequest, EventKind, Instrument,
+    InstrumentId, Instruments, Money, OrderEvent, OrderIntent, Quote, RejectReason, SessionEvent,
+    SessionPhase, SymbolId, Timestamp,
+};
+use stratwright_live::{
+    MarketTx, OrderState, Snapshot, Venue, VenueError, VenueOrder, parse_cid, render_cid,
+};
+use tokio::{sync::watch, task::JoinHandle};
+
+use crate::{
+    Credentials,
+    map::{self, Class},
+};
+
+/// The last check before an order leaves for the paper account.
+#[derive(Debug, Clone)]
+pub struct PaperGuard {
+    pub max_order_notional: Money,
+    /// Tickers (and option underlyings) this process must not trade:
+    /// another bot's, on a shared paper account.
+    pub blocked: BTreeSet<String>,
+}
+
+impl PaperGuard {
+    /// `px`: the limit price, else the latest quote's far touch.
+    pub fn check(
+        &self,
+        inst: &Instrument,
+        intent: &OrderIntent,
+        px: Option<Decimal>,
+    ) -> Result<(), RejectReason> {
+        let root = match &inst.id {
+            InstrumentId::Equity { ticker } => ticker.as_str(),
+            InstrumentId::EquityOption { underlying, .. } => underlying.as_str(),
+            InstrumentId::Crypto { base, .. } => base.as_str(),
+        };
+        if self.blocked.contains(root) {
+            return Err(RejectReason::Risk(format!(
+                "paper guard: {root} is left to another bot"
+            )));
+        }
+        let Some(px) = intent.kind.limit().map(|p| p.0).or(px) else {
+            return Err(RejectReason::Risk(
+                "paper guard: no price to size the order against".into(),
+            ));
+        };
+        let notional = intent.qty.0 * px * Decimal::from(inst.multiplier);
+        if notional > self.max_order_notional.0 {
+            return Err(RejectReason::Risk(format!(
+                "paper guard: notional {} over {}",
+                notional.round_dp(2),
+                self.max_order_notional.0
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AdapterConfig {
+    pub guard: PaperGuard,
+    pub stock_feed: DataFeed,
+    /// Overrides for tests: REST base URL and trading stream URL.
+    pub trading_url: Option<String>,
+    pub trading_stream_url: Option<String>,
+    /// Market data streams and session events. Off in tests.
+    pub market_data: bool,
+    /// Price adjustment for equity bar requests (`Ctx::request(Bars)`).
+    /// Never defaulted (ADR-0005): `None` refuses equity bar requests.
+    /// Crypto bars have no adjustment.
+    pub bar_adjustment: Option<stratwright_data::Adjustment>,
+}
+
+#[derive(Debug, Default)]
+struct State {
+    instruments: Instruments,
+    by_symbol: BTreeMap<String, SymbolId>,
+    /// cid ↔ Alpaca order id, for every order this process placed or saw.
+    uuid: BTreeMap<ClientOrderId, uuid::Uuid>,
+    cid: BTreeMap<uuid::Uuid, ClientOrderId>,
+    /// Ours, not known to be closed: what a gap-fill asks about.
+    open: BTreeSet<ClientOrderId>,
+    /// Latest (bid, ask) per symbol, for the guard.
+    touch: BTreeMap<SymbolId, (f64, f64)>,
+    /// What each of our orders asked for, for replaces.
+    intents: BTreeMap<ClientOrderId, OrderIntent>,
+    /// Cumulative filled quantity last seen per order.
+    cum: BTreeMap<ClientOrderId, Decimal>,
+    /// Crypto positions as the venue last showed them (net of fees kept in
+    /// the asset), per symbol.
+    base: BTreeMap<SymbolId, Decimal>,
+    /// Fill quantity since `base` (signed: buys add), and the buys alone.
+    since: BTreeMap<SymbolId, (Decimal, Decimal)>,
+    /// Combo leg → its multi-leg order at Alpaca.
+    combo_parent: BTreeMap<ClientOrderId, uuid::Uuid>,
+    /// Combo legs with a cancel in flight: a refusal answers only these.
+    canceling: BTreeSet<ClientOrderId>,
+}
+
+/// Called when the adapter cannot go on (refused credentials).
+pub type OnFatal = Box<dyn Fn(String) + Send + Sync>;
+
+pub struct AlpacaVenue {
+    /// This adapter, for tasks spawned from `&self` methods.
+    me: std::sync::Weak<AlpacaVenue>,
+    /// Paper or live: which Alpaca hosts the defaults point at.
+    paper: bool,
+    trading: TradingClient,
+    stocks: Option<StockHistoricalDataClient>,
+    crypto: Option<CryptoHistoricalDataClient>,
+    options: Option<OptionHistoricalDataClient>,
+    creds: Credentials,
+    cfg: AdapterConfig,
+    reports: tokio::sync::mpsc::UnboundedSender<EventKind>,
+    market: MarketTx,
+    st: Mutex<State>,
+    subs: watch::Sender<BTreeSet<SymbolId>>,
+    fatal: Mutex<Option<OnFatal>>,
+    /// Serializes fee checks (the stream consumer and gap-fills both run them).
+    fee_lock: tokio::sync::Mutex<()>,
+    /// Times the trade-update stream was (re)connected.
+    pub stream_starts: std::sync::atomic::AtomicU64,
+}
+
+impl std::fmt::Debug for AlpacaVenue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AlpacaVenue").finish_non_exhaustive()
+    }
+}
+
+fn now_ts() -> Timestamp {
+    #[allow(clippy::disallowed_methods)] // the adapter is the live edge
+    let t = jiff::Timestamp::now();
+    Timestamp::from_jiff(t).unwrap_or(Timestamp::EPOCH)
+}
+
+impl AlpacaVenue {
+    /// Connects to the paper account, or refuses. Live keys (`AK…`) and any
+    /// account number not starting with `PA` are errors.
+    pub async fn connect_paper(
+        creds: Credentials,
+        cfg: AdapterConfig,
+        instruments: Instruments,
+        reports: tokio::sync::mpsc::UnboundedSender<EventKind>,
+        market: MarketTx,
+    ) -> Result<Arc<Self>, String> {
+        if !creds.is_paper_key() {
+            return Err("refusing: not a paper key (paper keys start with PK)".into());
+        }
+        let trading = Self::client(&creds, &cfg, true)?;
+        let acct = trading
+            .get_account()
+            .await
+            .map_err(|e| format!("account: {e}"))?;
+        let number = acct.account_number.unwrap_or_default();
+        if !number.starts_with("PA") {
+            return Err("refusing: the account is not a paper account".into());
+        }
+        Self::finish(trading, creds, cfg, instruments, reports, market, true).await
+    }
+
+    /// Connects to a **live, real-money** account, or refuses:
+    /// - paper keys (`PK…`), and anything else that is not a live key (`AK…`);
+    /// - a paper host as the trading URL, and any paper (`PA…`) account;
+    /// - unless `confirm`, shown the account number and equity, says yes.
+    ///   The CLI's `confirm` is a typed confirmation at a terminal.
+    ///
+    /// stratwright's own runs never call this (ADR-0008): it is built and
+    /// tested against a mock only.
+    pub async fn connect_live(
+        creds: Credentials,
+        cfg: AdapterConfig,
+        instruments: Instruments,
+        reports: tokio::sync::mpsc::UnboundedSender<EventKind>,
+        market: MarketTx,
+        confirm: impl FnOnce(&str, &str) -> bool,
+    ) -> Result<Arc<Self>, String> {
+        if creds.is_paper_key() || !creds.key_id.starts_with("AK") {
+            return Err("refusing: not a live key (live keys start with AK)".into());
+        }
+        if cfg
+            .trading_url
+            .as_deref()
+            .is_some_and(|u| u.contains(crate::PAPER_TRADING_HOST))
+        {
+            return Err("refusing: live mode with the paper trading URL".into());
+        }
+        let trading = Self::client(&creds, &cfg, false)?;
+        let acct = trading
+            .get_account()
+            .await
+            .map_err(|e| format!("account: {e}"))?;
+        let number = acct.account_number.unwrap_or_default();
+        if number.is_empty() || number.starts_with("PA") {
+            return Err("refusing: live mode on a paper account".into());
+        }
+        let equity = acct.equity.unwrap_or_default();
+        if !confirm(&number, &equity) {
+            return Err("refusing: live trading was not confirmed".into());
+        }
+        Self::finish(trading, creds, cfg, instruments, reports, market, false).await
+    }
+
+    fn client(
+        creds: &Credentials,
+        cfg: &AdapterConfig,
+        paper: bool,
+    ) -> Result<TradingClient, String> {
+        match &cfg.trading_url {
+            Some(url) => TradingClient::new_with_url(&creds.key_id, &creds.secret, url),
+            None => TradingClient::new(&creds.key_id, &creds.secret, paper),
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    async fn finish(
+        trading: TradingClient,
+        creds: Credentials,
+        cfg: AdapterConfig,
+        instruments: Instruments,
+        reports: tokio::sync::mpsc::UnboundedSender<EventKind>,
+        market: MarketTx,
+        paper: bool,
+    ) -> Result<Arc<Self>, String> {
+        let k = (Some(creds.key_id.as_str()), Some(creds.secret.as_str()));
+        let (stocks, crypto, options) = if cfg.market_data {
+            (
+                Some(StockHistoricalDataClient::new(k.0, k.1, false).map_err(|e| e.to_string())?),
+                Some(CryptoHistoricalDataClient::new(k.0, k.1).map_err(|e| e.to_string())?),
+                Some(OptionHistoricalDataClient::new(k.0, k.1).map_err(|e| e.to_string())?),
+            )
+        } else {
+            (None, None, None)
+        };
+        let mut st = State::default();
+        for (sym, inst) in instruments.iter() {
+            if let Some(s) = map::symbol(&inst.id) {
+                st.by_symbol.insert(s, sym);
+            }
+        }
+        if let Ok(ps) = trading.get_all_positions().await {
+            for p in ps {
+                let Some(id) =
+                    Class::of(&p.asset_class).and_then(|c| map::instrument(&p.symbol, c))
+                else {
+                    continue;
+                };
+                if let (Some(sym), Ok(q)) = (instruments.lookup(&id), p.qty.parse::<Decimal>()) {
+                    st.base.insert(sym, q);
+                }
+            }
+        }
+        st.instruments = instruments;
+        let (subs, _) = watch::channel(BTreeSet::new());
+        Ok(Arc::new_cyclic(|me| Self {
+            me: me.clone(),
+            paper,
+            trading,
+            stocks,
+            crypto,
+            options,
+            creds,
+            cfg,
+            reports,
+            market,
+            st: Mutex::new(st),
+            subs,
+            fatal: Mutex::new(None),
+            fee_lock: tokio::sync::Mutex::new(()),
+            stream_starts: std::sync::atomic::AtomicU64::new(0),
+        }))
+    }
+
+    /// Where to report a failure the adapter cannot recover from; the CLI
+    /// wires this to the kill switch.
+    pub fn on_fatal(&self, f: OnFatal) {
+        *self.fatal.lock().expect("fatal lock") = Some(f);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.st.lock().expect("adapter state lock")
+    }
+
+    fn send(&self, cid: ClientOrderId, updates: Vec<stratwright_core::OrderUpdate>) {
+        if updates.iter().any(|u| {
+            matches!(
+                u,
+                stratwright_core::OrderUpdate::Canceled
+                    | stratwright_core::OrderUpdate::Expired
+                    | stratwright_core::OrderUpdate::Rejected(_)
+                    | stratwright_core::OrderUpdate::Replaced { .. }
+            )
+        }) {
+            self.lock().open.remove(&cid);
+        }
+        for update in updates {
+            let _ = self
+                .reports
+                .send(EventKind::Order(OrderEvent { cid, update }));
+        }
+    }
+
+    /// Our client id for an Alpaca order id, asking Alpaca if we never saw it.
+    async fn cid_of(&self, id: uuid::Uuid) -> Option<ClientOrderId> {
+        if let Some(c) = self.lock().cid.get(&id) {
+            return Some(*c);
+        }
+        let o = self.trading.get_order_by_id(&id, None).await.ok()?;
+        let c = parse_cid(&o.client_order_id)?;
+        self.remember(c, id);
+        Some(c)
+    }
+
+    fn remember(&self, cid: ClientOrderId, id: uuid::Uuid) {
+        let mut st = self.lock();
+        st.uuid.insert(cid, id);
+        st.cid.insert(id, cid);
+    }
+
+    async fn uuid_of(&self, cid: ClientOrderId) -> Result<uuid::Uuid, VenueError> {
+        {
+            let st = self.lock();
+            if let Some(u) = st.combo_parent.get(&cid).or_else(|| st.uuid.get(&cid)) {
+                return Ok(*u);
+            }
+        }
+        match self.trading.get_order_by_client_id(&render_cid(cid)).await {
+            Ok(o) => {
+                self.remember(cid, o.id);
+                Ok(o.id)
+            }
+            Err(e) if map::is_not_found(&e) => match self.combo_order(cid).await? {
+                Some(o) => Ok(o.id),
+                None => Err(VenueError::Rejected(RejectReason::Other(
+                    "unknown order".into(),
+                ))),
+            },
+            Err(e) => Err(map::venue_error(&e)),
+        }
+    }
+
+    /// The multi-leg order a combo leg belongs to, legs nested: by the id
+    /// we know, or (after a restart) by its leg ids among recent orders.
+    async fn combo_order(&self, cid: ClientOrderId) -> Result<Option<Order>, VenueError> {
+        let known = self.lock().combo_parent.get(&cid).copied();
+        if let Some(id) = known {
+            let nested = GetOrderByIdRequest { nested: Some(true) };
+            return match self.trading.get_order_by_id(&id, Some(&nested)).await {
+                Ok(o) => Ok(Some(o)),
+                Err(e) if map::is_not_found(&e) => Ok(None),
+                Err(e) => Err(map::venue_error(&e)),
+            };
+        }
+        let req = GetOrdersRequest {
+            status: Some(QueryOrderStatus::All),
+            limit: Some(500),
+            nested: Some(true),
+            ..GetOrdersRequest::default()
+        };
+        let found = self
+            .trading
+            .get_orders(Some(&req))
+            .await
+            .map_err(|e| map::venue_error(&e))?
+            .into_iter()
+            .find(|o| map::parse_combo(&o.client_order_id).is_some_and(|c| c.contains(&cid)));
+        if let Some(o) = &found {
+            self.remember_combo(o);
+        }
+        Ok(found)
+    }
+
+    fn remember_combo(&self, o: &Order) {
+        if let Some(cids) = map::parse_combo(&o.client_order_id) {
+            let mut st = self.lock();
+            for c in cids {
+                st.combo_parent.insert(c, o.id);
+            }
+        }
+    }
+
+    /// Reports what a multi-leg order says about each leg (`only_open`:
+    /// only legs not already closed by a newer report).
+    fn send_combo(&self, o: &Order, cancel_refused: bool, only_open: bool) {
+        let Some(states) = map::combo_states(o) else {
+            eprintln!("multi-leg order {} came without its legs", o.id);
+            return;
+        };
+        for (cid, s) in states {
+            let mut updates = s.updates;
+            {
+                let mut st = self.lock();
+                if only_open && !st.open.contains(&cid) {
+                    continue;
+                }
+                if cancel_refused && s.open && st.canceling.remove(&cid) {
+                    updates.push(stratwright_core::OrderUpdate::CancelRejected);
+                }
+                if !s.open {
+                    st.open.remove(&cid);
+                    st.canceling.remove(&cid);
+                }
+            }
+            self.send(cid, updates);
+        }
+    }
+
+    /// A trade update on one of our combos: legs nested, or asked for.
+    async fn on_combo(&self, tu: &alpacars::trading::models::TradeUpdate) {
+        self.remember_combo(&tu.order);
+        let refused = matches!(
+            tu.event,
+            alpacars::trading::enums::TradeEvent::OrderCancelRejected
+        );
+        if tu.order.legs.is_some() {
+            return self.send_combo(&tu.order, refused, false);
+        }
+        let nested = GetOrderByIdRequest { nested: Some(true) };
+        match self
+            .trading
+            .get_order_by_id(&tu.order.id, Some(&nested))
+            .await
+        {
+            Ok(o) => self.send_combo(&o, refused, false),
+            Err(e) => eprintln!("multi-leg order {}: {e}", tu.order.id),
+        }
+    }
+
+    async fn submit_combo(
+        &self,
+        legs: &[(ClientOrderId, OrderIntent)],
+        units: stratwright_core::Qty,
+        net_limit: Option<stratwright_core::Price>,
+        tif: stratwright_core::TimeInForce,
+    ) -> Result<(), VenueError> {
+        let mut full = Vec::with_capacity(legs.len());
+        for (cid, intent) in legs {
+            let inst =
+                self.lock()
+                    .instruments
+                    .get(intent.sym)
+                    .cloned()
+                    .ok_or(VenueError::Rejected(RejectReason::Other(
+                        "unknown instrument".into(),
+                    )))?;
+            // Every leg on its own, at its far touch: the gross, not the net.
+            let buy = intent.side == stratwright_core::Side::Buy;
+            self.cfg
+                .guard
+                .check(&inst, intent, self.far_touch(intent.sym, buy))
+                .map_err(VenueError::Rejected)?;
+            full.push((*cid, *intent, inst.id));
+        }
+        let (req, _) =
+            map::combo_request(&full, units, net_limit, tif).map_err(VenueError::Rejected)?;
+        self.lock().open.extend(legs.iter().map(|(c, _)| *c));
+        match self.trading.submit_order(&req).await {
+            Ok(o) => {
+                let mut st = self.lock();
+                for (c, _) in legs {
+                    st.combo_parent.insert(*c, o.id);
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let v = map::venue_error(&e);
+                if matches!(v, VenueError::Rejected(_) | VenueError::RateLimited) {
+                    let mut st = self.lock();
+                    for (c, _) in legs {
+                        st.open.remove(c);
+                    }
+                }
+                Err(v)
+            }
+        }
+    }
+
+    fn far_touch(&self, sym: SymbolId, buy: bool) -> Option<Decimal> {
+        let (b, a) = *self.lock().touch.get(&sym)?;
+        let px = if buy { a } else { b };
+        stratwright_core::Price::from_f64(px).map(|p| p.0)
+    }
+
+    /// Starts the order-report stream (and, if configured, market data,
+    /// session events and option expiry polling). Runs until aborted.
+    pub fn spawn(self: &Arc<Self>) -> Vec<JoinHandle<()>> {
+        let mut tasks = vec![tokio::spawn(self.clone().trade_updates())];
+        if self.cfg.market_data {
+            tasks.push(tokio::spawn(self.clone().market_streams()));
+            tasks.push(tokio::spawn(self.clone().sessions()));
+            tasks.push(tokio::spawn(self.clone().option_activities()));
+        }
+        tasks
+    }
+
+    /// Order reports only: no market data streams (which another session
+    /// on the same keys may hold), no sessions, no account activities.
+    pub fn spawn_order_reports(self: &Arc<Self>) -> Vec<JoinHandle<()>> {
+        vec![tokio::spawn(self.clone().trade_updates())]
+    }
+
+    /// Market data and session events only: no order reports, no account
+    /// activities. For a dry run, whose orders never reach Alpaca.
+    pub fn spawn_market_data(self: &Arc<Self>) -> Vec<JoinHandle<()>> {
+        vec![
+            tokio::spawn(self.clone().market_streams()),
+            tokio::spawn(self.clone().sessions()),
+        ]
+    }
+
+    /// Market data by REST polling instead of streams, every `every`:
+    /// latest quotes for the subscribed symbols, and each new minute bar
+    /// (equities and crypto) once; plus session events. For a dry run
+    /// beside another session on the same keys: Alpaca allows one
+    /// market-data stream per key (a second gets `406 connection limit
+    /// exceeded`).
+    pub fn spawn_polled_market_data(self: &Arc<Self>, every: Duration) -> Vec<JoinHandle<()>> {
+        vec![
+            tokio::spawn(self.clone().poll_market(every)),
+            tokio::spawn(self.clone().sessions()),
+        ]
+    }
+
+    async fn poll_market(self: Arc<Self>, every: Duration) {
+        // The first bar seen per symbol only sets the mark: it may be old.
+        let mut last_bar: BTreeMap<String, jiff::Timestamp> = BTreeMap::new();
+        loop {
+            tokio::time::sleep(every).await;
+            let set: Vec<SymbolId> = self.subs.borrow().iter().copied().collect();
+            if set.is_empty() {
+                continue;
+            }
+            if let DataPayload::Quotes(qs) = self
+                .answer(&DataRequest::Quotes { syms: set.clone() })
+                .await
+            {
+                for q in qs {
+                    if q.bid > 0.0 && q.ask >= q.bid {
+                        self.note_touch(q.sym, q.bid, q.ask);
+                        self.market.quote(q);
+                    }
+                }
+            }
+            let (mut eq, mut cr) = (vec![], vec![]);
+            {
+                let st = self.lock();
+                for sym in &set {
+                    let Some(inst) = st.instruments.get(*sym) else {
+                        continue;
+                    };
+                    let Some(name) = map::symbol(&inst.id) else {
+                        continue;
+                    };
+                    match inst.id.asset_class() {
+                        AssetClass::Equity => eq.push(name),
+                        AssetClass::Crypto => cr.push(name),
+                        AssetClass::EquityOption => {}
+                    }
+                }
+            }
+            let mut bars = vec![];
+            if let (Some(c), false) = (&self.stocks, eq.is_empty()) {
+                let r = StockLatestRequest {
+                    symbols: eq,
+                    feed: Some(self.cfg.stock_feed.clone()),
+                    currency: None,
+                };
+                if let Ok(m) = c.get_stock_latest_bar(&r).await {
+                    bars.extend(m);
+                }
+            }
+            if let (Some(c), false) = (&self.crypto, cr.is_empty()) {
+                let r = CryptoLatestRequest {
+                    symbols: cr,
+                    loc: None,
+                };
+                if let Ok(m) = c.get_crypto_latest_bar(&r).await {
+                    bars.extend(m);
+                }
+            }
+            bars.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, b) in bars {
+                let seen = last_bar.insert(name.clone(), b.timestamp);
+                if seen.is_some_and(|t| t != b.timestamp) {
+                    self.on_bar(&name, b.open, b.high, b.low, b.close, b.volume);
+                }
+            }
+        }
+    }
+
+    /// Every 10 minutes, reports the option expiries, assignments and
+    /// exercises of the last 7 days on our contracts (see
+    /// [`map::option_events`]). Alpaca books them overnight as account
+    /// activities; nothing streams them. Each is sent once per process;
+    /// after a restart the engine skips the ones it already applied, by
+    /// their activity id.
+    async fn option_activities(self: Arc<Self>) {
+        use alpacars::trading::{enums::ActivityType, requests::GetAccountActivitiesRequest};
+        let mut sent: BTreeSet<String> = BTreeSet::new();
+        loop {
+            let after = now_ts()
+                .saturating_sub(Duration::from_secs(7 * 86_400))
+                .to_jiff()
+                .ok();
+            let req = GetAccountActivitiesRequest {
+                activity_types: Some(vec![
+                    ActivityType::Opexp,
+                    ActivityType::Opasn,
+                    ActivityType::Opexc,
+                ]),
+                after,
+                page_size: Some(100),
+                ..Default::default()
+            };
+            if let Ok(acts) = self.trading.get_account_activities(Some(&req)).await {
+                let (events, skipped) = {
+                    let st = self.lock();
+                    map::option_events(&acts, &st.instruments, &self.cfg.guard.blocked)
+                };
+                for e in events {
+                    if let stratwright_core::AccountEvent::OptionExpiry {
+                        venue_ref: Some(r), ..
+                    } = &e
+                        && sent.insert(r.clone())
+                    {
+                        let _ = self.reports.send(EventKind::Account(e));
+                    }
+                }
+                for s in skipped {
+                    if sent.insert(s.clone()) {
+                        eprintln!("option activity not booked: {s}");
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(600)).await;
+        }
+    }
+
+    async fn trade_updates(self: Arc<Self>) {
+        // One consumer, in arrival order: a fill must never overtake its
+        // order's acknowledgement.
+        let (tx, mut rx) =
+            tokio::sync::mpsc::unbounded_channel::<alpacars::trading::models::TradeUpdate>();
+        let me = self.clone();
+        tokio::spawn(async move {
+            while let Some(tu) = rx.recv().await {
+                if map::parse_combo(&tu.order.client_order_id).is_some() {
+                    me.on_combo(&tu).await;
+                    continue;
+                }
+                // Replaced needs the new order's client id, which may need
+                // a REST lookup.
+                let by = match tu.order.replaced_by {
+                    Some(id) => me.cid_of(id).await,
+                    None => None,
+                };
+                if let Some((cid, u)) = map::trade_update(&tu, by) {
+                    me.remember(cid, tu.order.id);
+                    me.send(cid, u);
+                    me.after_fill(cid, &tu.order).await;
+                }
+            }
+        });
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            let mut s = match &self.cfg.trading_stream_url {
+                Some(u) => TradingStream::new_with_url(&self.creds.key_id, &self.creds.secret, u),
+                None => TradingStream::new(&self.creds.key_id, &self.creds.secret, self.paper),
+            };
+            let tx = tx.clone();
+            s.subscribe_trade_updates(move |tu| {
+                let _ = tx.send(tu);
+            });
+            self.stream_starts
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let stream = Arc::new(s);
+            let run = tokio::spawn({
+                let s = stream.clone();
+                async move { s.run().await }
+            });
+            // Whatever happened while we were not listening: ask about every
+            // order still open.
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            self.gap_fill().await;
+            match run.await {
+                Ok(Err(AlpacaError::InvalidCredentials(_))) => {
+                    // Nothing will work: stop new orders and say why.
+                    if let Some(f) = &*self.fatal.lock().expect("fatal lock") {
+                        f("trading stream refused the credentials".into());
+                    }
+                    return;
+                }
+                Ok(Ok(())) => backoff = Duration::from_secs(1),
+                _ => {}
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_secs(60));
+        }
+    }
+
+    /// Reports the state of every order we believe open.
+    pub async fn gap_fill(&self) {
+        let (open, combos): (Vec<ClientOrderId>, BTreeSet<uuid::Uuid>) = {
+            let st = self.lock();
+            let combos = st
+                .open
+                .iter()
+                .filter_map(|c| st.combo_parent.get(c).copied())
+                .collect();
+            let single = st
+                .open
+                .iter()
+                .filter(|c| !st.combo_parent.contains_key(c))
+                .copied()
+                .collect();
+            (single, combos)
+        };
+        let nested = GetOrderByIdRequest { nested: Some(true) };
+        for id in combos {
+            if let Ok(o) = self.trading.get_order_by_id(&id, Some(&nested)).await {
+                self.send_combo(&o, false, true);
+            }
+        }
+        for cid in open {
+            let Ok(o) = self.trading.get_order_by_client_id(&render_cid(cid)).await else {
+                continue;
+            };
+            let by = match o.replaced_by {
+                Some(id) => self.cid_of(id).await,
+                None => None,
+            };
+            let s = map::order_state(&o, by);
+            self.learn(cid, &o, s.open);
+            // The stream may have closed it meanwhile; its reports came
+            // first and are newer than this snapshot.
+            if !self.lock().open.contains(&cid) {
+                continue;
+            }
+            self.send(cid, s.updates);
+            if !s.open {
+                self.lock().open.remove(&cid);
+            }
+            self.after_fill(cid, &o).await;
+        }
+    }
+
+    /// Learns an order of ours from the venue's copy: after a restart this
+    /// process knows nothing of orders the last one placed.
+    fn learn(&self, cid: ClientOrderId, o: &alpacars::trading::models::Order, open: bool) {
+        let mut st = self.lock();
+        st.uuid.insert(cid, o.id);
+        st.cid.insert(o.id, cid);
+        if open {
+            st.open.insert(cid);
+        }
+        if st.intents.contains_key(&cid) {
+            return;
+        }
+        let sym = o.symbol.as_deref().and_then(|s| {
+            let c = o.asset_class.as_ref().and_then(Class::of)?;
+            st.instruments.lookup(&map::instrument(s, c)?)
+        });
+        if let Some(i) = sym.and_then(|sym| map::intent_of(o, sym)) {
+            st.intents.insert(cid, i);
+            // Fills before now were the last process's to account for.
+            let cum: Decimal = o
+                .filled_qty
+                .as_deref()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_default();
+            st.cum.insert(cid, cum);
+        }
+    }
+
+    /// After a report on one of our orders: adds what it filled since the
+    /// last report to its symbol's running total; for crypto buys, compares
+    /// the venue's position with the total and books the shortfall as the
+    /// fee Alpaca kept in the asset.
+    ///
+    /// - A lookup that fails is retried, then left for the next fill: the
+    ///   running total carries over, so nothing is lost.
+    /// - A position above the total holds fills not reported yet: wait.
+    /// - A shortfall over 1% of the buys is not a fee: re-base, book nothing,
+    ///   and leave it to the reconciler.
+    async fn after_fill(&self, cid: ClientOrderId, o: &alpacars::trading::models::Order) {
+        let _serial = self.fee_lock.lock().await;
+        let cum: Decimal = o
+            .filled_qty
+            .as_deref()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_default();
+        let (sym, venue_sym) = {
+            let mut st = self.lock();
+            let Some(intent) = st.intents.get(&cid).copied() else {
+                return;
+            };
+            let prev = st.cum.get(&cid).copied().unwrap_or_default();
+            if cum <= prev {
+                return;
+            }
+            st.cum.insert(cid, cum);
+            let Some(inst) = st.instruments.get(intent.sym) else {
+                return;
+            };
+            let InstrumentId::Crypto { base, quote } = &inst.id else {
+                return;
+            };
+            let venue_sym = format!("{base}{quote}");
+            let delta = cum - prev;
+            let e = st.since.entry(intent.sym).or_default();
+            if intent.side == stratwright_core::Side::Buy {
+                e.0 += delta;
+                e.1 += delta;
+            } else {
+                e.0 -= delta;
+                return;
+            }
+            (intent.sym, venue_sym)
+        };
+        let mut actual = None;
+        for i in 0..3 {
+            match self.trading.get_open_position(&venue_sym).await {
+                Ok(p) => {
+                    actual = p.qty.parse::<Decimal>().ok();
+                    break;
+                }
+                Err(e) if map::is_not_found(&e) => {
+                    actual = Some(Decimal::ZERO);
+                    break;
+                }
+                Err(_) => tokio::time::sleep(Duration::from_secs(1 << i)).await,
+            }
+        }
+        let Some(actual) = actual else { return };
+        let fee = {
+            let mut st = self.lock();
+            let base = st.base.get(&sym).copied().unwrap_or_default();
+            let (net, buys) = st.since.get(&sym).copied().unwrap_or_default();
+            let fee = base + net - actual;
+            if fee < Decimal::ZERO {
+                // The venue shows fills we have not heard of yet.
+                return;
+            }
+            st.base.insert(sym, actual);
+            st.since.remove(&sym);
+            (fee > Decimal::ZERO && fee <= buys / Decimal::from(100)).then_some(fee)
+        };
+        if let Some(fee) = fee {
+            let _ = self.reports.send(EventKind::Account(
+                stratwright_core::AccountEvent::AssetFee {
+                    sym,
+                    qty: stratwright_core::Qty(fee),
+                },
+            ));
+        }
+    }
+
+    async fn market_streams(self: Arc<Self>) {
+        let mut rx = self.subs.subscribe();
+        let mut running: Vec<JoinHandle<()>> = vec![];
+        loop {
+            // Debounce: on_start subscribes everything at once.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let set = rx.borrow_and_update().clone();
+            for t in running.drain(..) {
+                t.abort();
+            }
+            let (mut eq, mut cr, mut op) = (vec![], vec![], vec![]);
+            {
+                let st = self.lock();
+                for sym in &set {
+                    let Some(inst) = st.instruments.get(*sym) else {
+                        continue;
+                    };
+                    let Some(s) = map::symbol(&inst.id) else {
+                        continue;
+                    };
+                    match inst.id.asset_class() {
+                        AssetClass::Equity => eq.push(s),
+                        AssetClass::Crypto => cr.push(s),
+                        AssetClass::EquityOption => op.push(s),
+                    }
+                }
+            }
+            let policy = ReconnectPolicy::default();
+            let (k, sct) = (self.creds.key_id.clone(), self.creds.secret.clone());
+            if !eq.is_empty() {
+                let mut s = StockDataStream::new(&k, &sct, self.cfg.stock_feed.clone())
+                    .with_reconnect(policy.clone());
+                let (q, t, b) = (self.clone(), self.clone(), self.clone());
+                s.subscribe_quotes(eq.clone(), move |x| {
+                    q.on_quote(&x.symbol, x.bid_price, x.ask_price, x.bid_size, x.ask_size)
+                });
+                s.subscribe_trades(eq.clone(), move |x| t.on_trade(&x.symbol, x.price, x.size));
+                s.subscribe_bars(eq, move |x| {
+                    b.on_bar(&x.symbol, x.open, x.high, x.low, x.close, x.volume)
+                });
+                running.push(tokio::spawn(async move {
+                    // Seen by whoever reads the process's log: a stream that
+                    // ends this way leaves its symbols without data until
+                    // the stale-feed halt.
+                    if let Err(e) = s.run().await {
+                        eprintln!("stock data stream ended: {e}");
+                    }
+                }));
+            }
+            if !cr.is_empty() {
+                let mut s = CryptoDataStream::new(&k, &sct).with_reconnect(policy.clone());
+                let (q, t, b) = (self.clone(), self.clone(), self.clone());
+                s.subscribe_quotes(cr.clone(), move |x| {
+                    q.on_quote(&x.symbol, x.bid_price, x.ask_price, x.bid_size, x.ask_size)
+                });
+                s.subscribe_trades(cr.clone(), move |x| t.on_trade(&x.symbol, x.price, x.size));
+                s.subscribe_bars(cr, move |x| {
+                    b.on_bar(&x.symbol, x.open, x.high, x.low, x.close, x.volume)
+                });
+                running.push(tokio::spawn(async move {
+                    // Seen by whoever reads the process's log: a stream that
+                    // ends this way leaves its symbols without data until
+                    // the stale-feed halt.
+                    if let Err(e) = s.run().await {
+                        eprintln!("crypto data stream ended: {e}");
+                    }
+                }));
+            }
+            if !op.is_empty() {
+                let mut s = OptionDataStream::new(&k, &sct)
+                    .with_feed(OptionsFeed::Indicative)
+                    .with_reconnect(policy.clone());
+                let (q, t) = (self.clone(), self.clone());
+                s.subscribe_quotes(op.clone(), move |x| {
+                    q.on_quote(&x.symbol, x.bid_price, x.ask_price, x.bid_size, x.ask_size)
+                });
+                s.subscribe_trades(op, move |x| t.on_trade(&x.symbol, x.price, x.size));
+                running.push(tokio::spawn(async move {
+                    // Seen by whoever reads the process's log: a stream that
+                    // ends this way leaves its symbols without data until
+                    // the stale-feed halt.
+                    if let Err(e) = s.run().await {
+                        eprintln!("option data stream ended: {e}");
+                    }
+                }));
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Completed bars over REST, by the rule backtests use
+    /// ([`stratwright_data::completed_bars`]): completion in `[start, end)`
+    /// and not after now, so a bar still forming is never returned.
+    async fn bars(
+        &self,
+        sym: SymbolId,
+        span_secs: u32,
+        start: Timestamp,
+        end: Timestamp,
+    ) -> DataPayload {
+        let Some(inst) = self.lock().instruments.get(sym).cloned() else {
+            return DataPayload::Error("unknown instrument".into());
+        };
+        let Some(now) = Timestamp::from_jiff(jiff::Timestamp::now()) else {
+            return DataPayload::Error("clock out of range".into());
+        };
+        let last = end.min(now);
+        if last <= start {
+            return DataPayload::Bars(vec![]);
+        }
+        let tf = match crate::historical::timeframe(span_secs) {
+            Ok(t) => t,
+            Err(e) => return DataPayload::Error(e.to_string()),
+        };
+        // Alpaca selects bars by label (completion − span).
+        let span = Duration::from_secs(u64::from(span_secs));
+        let (Ok(from), Ok(to)) = (start.saturating_sub(span).to_jiff(), last.to_jiff()) else {
+            return DataPayload::Error("time out of range".into());
+        };
+        let Some(name) = map::symbol(&inst.id) else {
+            return DataPayload::Error(format!("no Alpaca symbol for {}", inst.id));
+        };
+        let got = match inst.id.asset_class() {
+            AssetClass::Crypto => {
+                let Some(c) = &self.crypto else {
+                    return DataPayload::Error("market data is off".into());
+                };
+                c.get_crypto_bars(&CryptoBarsRequest {
+                    symbols: vec![name.clone()],
+                    timeframe: Some(tf),
+                    start: Some(from),
+                    end: Some(to),
+                    loc: Some(alpacars::data::CryptoFeed::Us),
+                    ..Default::default()
+                })
+                .await
+            }
+            AssetClass::Equity => {
+                let Some(c) = &self.stocks else {
+                    return DataPayload::Error("market data is off".into());
+                };
+                let Some(adj) = self.cfg.bar_adjustment else {
+                    return DataPayload::Error(
+                        "equity bar requests need bar_adjustment in the config (raw, split or all)"
+                            .into(),
+                    );
+                };
+                let adj = match adj {
+                    stratwright_data::Adjustment::Raw => alpacars::data::Adjustment::Raw,
+                    stratwright_data::Adjustment::Split => alpacars::data::Adjustment::Split,
+                    stratwright_data::Adjustment::All => alpacars::data::Adjustment::All,
+                };
+                c.get_stock_bars(&StockBarsRequest {
+                    symbols: vec![name.clone()],
+                    timeframe: Some(tf),
+                    start: Some(from),
+                    end: Some(to),
+                    adjustment: Some(vec![adj]),
+                    feed: Some(self.cfg.stock_feed.clone()),
+                    ..Default::default()
+                })
+                .await
+            }
+            AssetClass::EquityOption => {
+                return DataPayload::Error("option bars are not served".into());
+            }
+        };
+        let set = match got {
+            Ok(s) => s,
+            Err(e) => return DataPayload::Error(e.to_string()),
+        };
+        let rows = set.get(&name).into_iter().flatten().filter_map(|b| {
+            Some(stratwright_data::BarRow {
+                ts: Timestamp::from_jiff(b.timestamp)?.saturating_add(span),
+                span_secs,
+                open: b.open,
+                high: b.high,
+                low: b.low,
+                close: b.close,
+                volume: b.volume,
+            })
+        });
+        DataPayload::Bars(stratwright_data::completed_bars(rows, sym, start, end, now))
+    }
+
+    fn sym(&self, s: &str) -> Option<SymbolId> {
+        self.lock().by_symbol.get(s).copied()
+    }
+
+    /// Records the touch the paper guard prices market orders against.
+    /// The quote stream calls this; so can a harness without market data.
+    pub fn note_touch(&self, sym: SymbolId, bid: f64, ask: f64) {
+        self.lock().touch.insert(sym, (bid, ask));
+    }
+
+    fn on_quote(&self, s: &str, bid: f64, ask: f64, bid_size: f64, ask_size: f64) {
+        let Some(sym) = self.sym(s) else { return };
+        self.note_touch(sym, bid, ask);
+        self.market.quote(Quote {
+            sym,
+            bid,
+            ask,
+            bid_size,
+            ask_size,
+        });
+    }
+
+    fn on_trade(&self, s: &str, price: f64, size: f64) {
+        let Some(sym) = self.sym(s) else { return };
+        self.market.event(EventKind::Trade(stratwright_core::Trade {
+            sym,
+            price,
+            size,
+        }));
+    }
+
+    /// Minute bars; delivered after they close, so stamping on receipt
+    /// never shows a bar early.
+    fn on_bar(&self, s: &str, open: f64, high: f64, low: f64, close: f64, volume: f64) {
+        let Some(sym) = self.sym(s) else { return };
+        self.market.event(EventKind::Bar(stratwright_core::Bar {
+            sym,
+            span_secs: 60,
+            open,
+            high,
+            low,
+            close,
+            volume,
+        }));
+    }
+
+    /// US equity session events from Alpaca's clock: PreOpen 30 minutes
+    /// before the open, Open (with the scheduled close), Close.
+    async fn sessions(self: Arc<Self>) {
+        let mut announced_open = false;
+        let mut announced_pre: Option<Timestamp> = None;
+        loop {
+            // An Open is announced once per session, also when the process
+            // starts mid-session.
+            let Ok(c) = self.trading.get_clock().await else {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                continue;
+            };
+            let ts = |t: jiff::Timestamp| Timestamp::from_jiff(t).unwrap_or(Timestamp::EPOCH);
+            let until = |t: Timestamp| t.since(now_ts()).unwrap_or_default();
+            if c.is_open {
+                if !announced_open {
+                    self.market.event(EventKind::Session(SessionEvent {
+                        phase: SessionPhase::Open,
+                        closes_at: Some(ts(c.next_close)),
+                    }));
+                    announced_open = true;
+                }
+                if until(ts(c.next_close)) > Duration::from_secs(3600) {
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    continue;
+                }
+                tokio::time::sleep(until(ts(c.next_close))).await;
+                self.market
+                    .event(EventKind::Session(SessionEvent::new(SessionPhase::Close)));
+                announced_open = false;
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            } else {
+                let open = ts(c.next_open);
+                let pre = open.saturating_sub(Duration::from_secs(1800));
+                let wait = until(pre);
+                if wait > Duration::from_secs(3600) {
+                    // Re-read the clock hourly rather than trust one long sleep.
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                    continue;
+                }
+                tokio::time::sleep(wait).await;
+                // Once per open, however often the clock is read around it.
+                if announced_pre != Some(open) {
+                    self.market
+                        .event(EventKind::Session(SessionEvent::new(SessionPhase::PreOpen)));
+                    announced_pre = Some(open);
+                }
+                // Never a zero sleep: our clock may run ahead of Alpaca's.
+                tokio::time::sleep(until(open).max(Duration::from_secs(1))).await;
+            }
+        }
+    }
+
+    async fn submit(&self, cid: ClientOrderId, intent: &OrderIntent) -> Result<(), VenueError> {
+        let inst = self
+            .lock()
+            .instruments
+            .get(intent.sym)
+            .cloned()
+            .ok_or(VenueError::Rejected(RejectReason::Other(
+                "unknown instrument".into(),
+            )))?;
+        let buy = intent.side == stratwright_core::Side::Buy;
+        self.cfg
+            .guard
+            .check(&inst, intent, self.far_touch(intent.sym, buy))
+            .map_err(VenueError::Rejected)?;
+        let req = map::order_request(cid, intent, &inst.id).map_err(VenueError::Rejected)?;
+        {
+            let mut st = self.lock();
+            st.open.insert(cid);
+            st.intents.insert(cid, *intent);
+        }
+        match self.trading.submit_order(&req).await {
+            Ok(o) => {
+                self.remember(cid, o.id);
+                Ok(())
+            }
+            Err(e) => {
+                let v = map::venue_error(&e);
+                if matches!(v, VenueError::Rejected(_) | VenueError::RateLimited) {
+                    self.lock().open.remove(&cid);
+                }
+                Err(v)
+            }
+        }
+    }
+}
+
+impl Venue for AlpacaVenue {
+    async fn execute(&self, cmd: &Command) -> Result<(), VenueError> {
+        match cmd {
+            Command::Register { sym, instrument } => {
+                let mut st = self.lock();
+                let got = st.instruments.intern(instrument.clone());
+                if got != *sym {
+                    return Err(VenueError::Rejected(RejectReason::Other(
+                        "instrument ids diverged".into(),
+                    )));
+                }
+                if let Some(s) = map::symbol(&instrument.id) {
+                    st.by_symbol.insert(s, got);
+                }
+                Ok(())
+            }
+            Command::Subscribe { sym } => {
+                self.subs.send_modify(|s| {
+                    s.insert(*sym);
+                });
+                Ok(())
+            }
+            Command::Submit { cid, intent, .. } => self.submit(*cid, intent).await,
+            Command::Cancel { cid, .. } => {
+                let id = self.uuid_of(*cid).await?;
+                {
+                    let mut st = self.lock();
+                    if st.combo_parent.contains_key(cid) {
+                        st.canceling.insert(*cid);
+                    }
+                }
+                self.trading
+                    .cancel_order_by_id(&id)
+                    .await
+                    .map_err(|e| map::venue_error(&e))
+            }
+            Command::Replace {
+                cid,
+                new_cid,
+                qty,
+                kind,
+                ..
+            } => {
+                if self.lock().combo_parent.contains_key(cid) {
+                    return Err(VenueError::Rejected(RejectReason::Unsupported(
+                        "a multi-leg order is not replaced at Alpaca: cancel and resubmit".into(),
+                    )));
+                }
+                let id = self.uuid_of(*cid).await?;
+                let (inst, intent) = {
+                    let st = self.lock();
+                    let Some(old) = st.intents.get(cid) else {
+                        return Err(VenueError::Rejected(RejectReason::Other(
+                            "replace of an order this process did not place".into(),
+                        )));
+                    };
+                    let intent = OrderIntent {
+                        qty: *qty,
+                        kind: *kind,
+                        ..*old
+                    };
+                    (st.instruments.get(intent.sym).cloned(), intent)
+                };
+                let inst = inst.ok_or(VenueError::Rejected(RejectReason::Other(
+                    "unknown instrument".into(),
+                )))?;
+                let buy = intent.side == stratwright_core::Side::Buy;
+                self.cfg
+                    .guard
+                    .check(&inst, &intent, self.far_touch(intent.sym, buy))
+                    .map_err(VenueError::Rejected)?;
+                let req = ReplaceOrderRequest {
+                    qty: Some(qty.0.normalize().to_string()),
+                    limit_price: kind.limit().map(|p| p.0.normalize().to_string()),
+                    stop_price: kind.stop().map(|p| p.0.normalize().to_string()),
+                    client_order_id: Some(render_cid(*new_cid)),
+                    ..ReplaceOrderRequest::default()
+                };
+                {
+                    let mut st = self.lock();
+                    st.open.insert(*new_cid);
+                    st.intents.insert(*new_cid, intent);
+                }
+                match self.trading.replace_order_by_id(&id, &req).await {
+                    Ok(o) => {
+                        self.remember(*new_cid, o.id);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        let v = map::venue_error(&e);
+                        // An unknown outcome keeps tracking the new id: the
+                        // replace may have gone through.
+                        if matches!(v, VenueError::Rejected(_) | VenueError::RateLimited) {
+                            self.lock().open.remove(new_cid);
+                        }
+                        Err(v)
+                    }
+                }
+            }
+            Command::SubmitCombo {
+                legs,
+                units,
+                net_limit,
+                tif,
+                ..
+            } => self.submit_combo(legs, *units, *net_limit, *tif).await,
+            _ => Ok(()),
+        }
+    }
+
+    async fn answer(&self, req: &DataRequest) -> DataPayload {
+        if let DataRequest::OptionChain(r) = req {
+            let Some(c) = &self.options else {
+                return DataPayload::Error("market data is off".into());
+            };
+            let bound = |k: Option<stratwright_core::Price>| {
+                k.and_then(|k| rust_decimal::prelude::ToPrimitive::to_f64(&k.0))
+            };
+            let q = OptionChainRequest {
+                underlying_symbol: r.underlying.clone(),
+                feed: Some(OptionsFeed::Indicative),
+                r#type: r.right.map(|x| match x {
+                    stratwright_core::Right::Call => ContractType::Call,
+                    stratwright_core::Right::Put => ContractType::Put,
+                }),
+                strike_price_gte: bound(r.strike_min),
+                strike_price_lte: bound(r.strike_max),
+                expiration_date_gte: Some(r.expiry_from),
+                expiration_date_lte: Some(r.expiry_to),
+                ..Default::default()
+            };
+            return match c.get_option_chain(&q).await {
+                Ok(m) => DataPayload::OptionChain(map::chain_quotes(r, m.values())),
+                Err(e) => DataPayload::Error(e.to_string()),
+            };
+        }
+        if let DataRequest::Bars {
+            sym,
+            timeframe_secs,
+            start,
+            end,
+        } = req
+        {
+            return self.bars(*sym, *timeframe_secs, *start, *end).await;
+        }
+        let DataRequest::Quotes { syms } = req else {
+            return DataPayload::Error("unsupported request".into());
+        };
+        let wanted: Vec<(SymbolId, InstrumentId)> = {
+            let st = self.lock();
+            syms.iter()
+                .filter_map(|s| st.instruments.get(*s).map(|i| (*s, i.id.clone())))
+                .collect()
+        };
+        let names = |c: AssetClass| -> Vec<String> {
+            wanted
+                .iter()
+                .filter(|(_, id)| id.asset_class() == c)
+                .filter_map(|(_, id)| map::symbol(id))
+                .collect()
+        };
+        let mut got = BTreeMap::new();
+        let (eq, cr, op) = (
+            names(AssetClass::Equity),
+            names(AssetClass::Crypto),
+            names(AssetClass::EquityOption),
+        );
+        if let (Some(c), false) = (&self.stocks, eq.is_empty()) {
+            let r = StockLatestRequest {
+                symbols: eq,
+                feed: Some(self.cfg.stock_feed.clone()),
+                currency: None,
+            };
+            match c.get_stock_latest_quote(&r).await {
+                Ok(m) => got.extend(m),
+                Err(e) => return DataPayload::Error(e.to_string()),
+            }
+        }
+        if let (Some(c), false) = (&self.crypto, cr.is_empty()) {
+            let r = CryptoLatestRequest {
+                symbols: cr,
+                loc: None,
+            };
+            match c.get_crypto_latest_quote(&r).await {
+                Ok(m) => got.extend(m),
+                Err(e) => return DataPayload::Error(e.to_string()),
+            }
+        }
+        if let (Some(c), false) = (&self.options, op.is_empty()) {
+            let r = OptionLatestRequest {
+                symbols: op,
+                feed: Some(OptionsFeed::Indicative),
+                currency: None,
+            };
+            match c.get_option_latest_quote(&r).await {
+                Ok(m) => got.extend(m),
+                Err(e) => return DataPayload::Error(e.to_string()),
+            }
+        }
+        DataPayload::Quotes(
+            wanted
+                .iter()
+                .filter_map(|(sym, id)| {
+                    let q = got.get(&map::symbol(id)?)?;
+                    Some(Quote {
+                        sym: *sym,
+                        bid: q.bid_price,
+                        ask: q.ask_price,
+                        bid_size: q.bid_size,
+                        ask_size: q.ask_size,
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    async fn snapshot(&self) -> Result<Snapshot, VenueError> {
+        let e = |e: AlpacaError| map::venue_error(&e);
+        let acct = self.trading.get_account().await.map_err(e)?;
+        let money = |s: Option<String>| Money(s.and_then(|s| s.parse().ok()).unwrap_or_default());
+        let positions = self
+            .trading
+            .get_all_positions()
+            .await
+            .map_err(e)?
+            .into_iter()
+            .filter_map(|p| {
+                let id = map::instrument(&p.symbol, Class::of(&p.asset_class)?)?;
+                Some((id, p.qty.parse::<Decimal>().ok()?))
+            })
+            .collect();
+        let req = GetOrdersRequest {
+            status: Some(QueryOrderStatus::Open),
+            limit: Some(500),
+            nested: Some(true),
+            ..GetOrdersRequest::default()
+        };
+        let orders = self.trading.get_orders(Some(&req)).await.map_err(e)?;
+        // A combo of ours is listed as its legs, each under its own id.
+        let legs: Vec<(String, Order)> = orders
+            .iter()
+            .filter_map(map::combo_legs)
+            .flatten()
+            .map(|(c, o)| (render_cid(c), o.clone()))
+            .collect();
+        let open_orders = orders
+            .into_iter()
+            .filter(|o| map::parse_combo(&o.client_order_id).is_none())
+            .chain(legs.into_iter().map(|(c, mut o)| {
+                o.client_order_id = c;
+                o
+            }))
+            .filter_map(|o| {
+                let class = Class::of(o.asset_class.as_ref()?)?;
+                Some(VenueOrder {
+                    instrument: map::instrument(o.symbol.as_deref()?, class)?,
+                    filled: o
+                        .filled_qty
+                        .as_deref()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or_default(),
+                    client_id: o.client_order_id,
+                })
+            })
+            .collect();
+        Ok(Snapshot {
+            cash: money(acct.cash),
+            equity: money(acct.equity),
+            positions,
+            open_orders,
+        })
+    }
+
+    async fn order_state(&self, cid: ClientOrderId) -> Result<Option<OrderState>, VenueError> {
+        let known_leg = self.lock().combo_parent.contains_key(&cid);
+        let o = if known_leg {
+            None
+        } else {
+            match self.trading.get_order_by_client_id(&render_cid(cid)).await {
+                Ok(o) => Some(o),
+                Err(e) if map::is_not_found(&e) => None,
+                Err(e) => return Err(map::venue_error(&e)),
+            }
+        };
+        let Some(o) = o else {
+            // A combo leg (or nothing at all).
+            let Some(parent) = self.combo_order(cid).await? else {
+                return Ok(None);
+            };
+            let s = map::combo_states(&parent)
+                .and_then(|v| v.into_iter().find(|(c, _)| *c == cid))
+                .map(|(_, s)| s)
+                .ok_or_else(|| VenueError::Transient("multi-leg order without its legs".into()))?;
+            let mut st = self.lock();
+            if s.open {
+                st.open.insert(cid);
+            } else {
+                st.open.remove(&cid);
+                st.canceling.remove(&cid);
+            }
+            return Ok(Some(s));
+        };
+        let by = match o.replaced_by {
+            Some(id) => self.cid_of(id).await,
+            None => None,
+        };
+        let s = map::order_state(&o, by);
+        self.learn(cid, &o, s.open);
+        if !s.open {
+            self.lock().open.remove(&cid);
+        }
+        // Fills learned here skip the stream: check them for an asset fee
+        // once the caller has delivered them (the fee must follow its fill).
+        if let Some(me) = self.me.upgrade() {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                me.after_fill(cid, &o).await;
+            });
+        }
+        Ok(Some(s))
+    }
+}

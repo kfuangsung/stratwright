@@ -1,0 +1,13 @@
+# SMA cross on SPY minute bars: a 4×4 grid, then walk-forward folds.
+# Needs the data for examples/sma-spy-minute.toml (see its header).
+#   stratwright sweep examples/sweeps/sma-spy.toml
+base = "../sma-spy-minute.toml"
+metric = "sharpe"
+
+[grid]
+"strategy.0.fast" = [5, 10, 20, 40]
+"strategy.0.slow" = [50, 100, 200, 400]
+
+[walk_forward]
+train_days = 28
+test_days = 14

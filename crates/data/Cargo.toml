@@ -1,0 +1,22 @@
+[package]
+name = "stratwright-data"
+description = "Parquet cache partitioned by venue/kind/symbol/date, the HistoricalSource port, and feeds over the cache"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+stratwright-core.workspace = true
+jiff.workspace = true
+arrow-array = "57"
+arrow-schema = "57"
+parquet = { version = "57", default-features = false, features = ["arrow", "zstd"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

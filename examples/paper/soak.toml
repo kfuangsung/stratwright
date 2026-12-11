@@ -1,0 +1,28 @@
+# The phase 4 paper soak: the exerciser walks every order path on a 24/7
+# crypto pair and, during the session, a low-priced stock. Tiny sizes; the
+# hard caps in crates/cli/src/paper.rs apply whatever this file says.
+#
+#   scripts/paper-env.sh target/release/stratwright paper examples/paper/soak.toml
+#   target/release/stratwright replay examples/paper/soak.toml
+
+journal = "runs/paper/soak.jsonl"
+seed = 20261210
+budget_usd = 1000
+
+[limits]
+max_order_usd = 50
+max_position_usd = 250
+max_open_orders = 5
+max_daily_loss_usd = 100
+
+[[exerciser]]
+symbol = "BTC/USD"
+# Alpaca's crypto minimum is $10 of notional.
+qty = "0.0003"
+every_minutes = 30
+tick = "1"
+
+[[exerciser]]
+symbol = "F"
+qty = "2"
+every_minutes = 30

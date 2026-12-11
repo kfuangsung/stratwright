@@ -1,0 +1,24 @@
+[package]
+name = "stratwright-engine"
+description = "The Strategy trait, Ctx, Engine::step, the risk gate and incremental indicators. Single-threaded, deterministic, no I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+stratwright-core.workspace = true
+rust_decimal.workspace = true
+rand_chacha.workspace = true
+rand_core.workspace = true
+indexmap.workspace = true
+
+[dev-dependencies]
+rust_decimal_macros.workspace = true
+jiff.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

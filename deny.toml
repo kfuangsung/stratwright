@@ -1,0 +1,39 @@
+# cargo-deny: licences, bans, advisories and sources for the workspace.
+# Spikes are excluded from the workspace, so they are not checked here.
+
+[graph]
+all-features = true
+
+[advisories]
+# Unmaintained crates are reported for workspace dependencies only.
+unmaintained = "workspace"
+
+[licenses]
+# Permissive licences compatible with shipping stratwright under MIT.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+# The list anticipates later crates (tokio, TLS); unused entries are fine.
+unused-allowed-license = "allow"
+# Public-domain dedication, pulled in by arrow (const hashing). Allowed for
+# this crate only, so a new CC0 dependency still gets a look.
+exceptions = [{ crate = "tiny-keccak", allow = ["CC0-1.0"] }]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Workspace path dependencies have no version; that is not a wildcard.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

@@ -1,0 +1,24 @@
+# SMA(12/48) cross on BTC/USD hourly bars; crypto trades around the clock,
+# so there are no sessions and the equity curve is sampled per UTC day.
+# First: scripts/paper-env.sh stratwright download --symbols BTC/USD \
+#   --start 2024-01-01 --end 2025-01-01 --bars 3600 --adjustment raw
+title = "SMA 12/48 cross, BTC/USD hourly, 2024"
+venue = "alpaca"
+start = "2024-01-01"
+end = "2025-01-01"
+initial_cash = 10000
+
+[bars]
+span_secs = 3600
+adjustment = "raw"
+
+[fill]
+model = "mid_plus_slippage"
+bps = 5
+
+[[strategy]]
+kind = "sma_cross"
+symbol = "BTC/USD"
+fast = 12
+slow = 48
+weight = 0.9

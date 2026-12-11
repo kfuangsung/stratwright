@@ -1,0 +1,795 @@
+//! The engine task.
+//!
+//! One task owns the [`Engine`]. It selects, biased in this order, over:
+//! 1. control (stop, halt, reconcile results);
+//! 2. venue reports (order updates, account events, data replies);
+//! 3. the earliest engine timer;
+//! 4. market events (bars, trades, sessions; a bounded queue, dropped and
+//!    counted when full);
+//! 5. quotes, conflated per symbol (the latest wins).
+//!
+//! Each input is stamped `max(clock, engine time)`, journaled, applied, and
+//! its commands journaled (synced when they touch orders) before they go to
+//! the execution actor.
+
+use std::{
+    collections::BTreeMap,
+    io,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+
+use stratwright_core::{
+    ClientOrderId, Command, DataEvent, DataPayload, EventKind, LogLevel, Money, Price, Quote,
+    StrategyId, SymbolId, Timestamp,
+};
+use stratwright_engine::{Engine, EngineError, Stats};
+use tokio::{
+    sync::{Notify, mpsc},
+    task::JoinHandle,
+    time::{sleep_until, timeout},
+};
+
+use crate::{
+    clock::Clock,
+    exec::{self, ExecConfig, ExecMsg, ExecStats, Pending},
+    journal::{self, Input, Journal, Record, ReplayError, ReplayReport},
+    recon::{self, Reconciler},
+    venue::{Snapshot, Venue},
+};
+
+/// Receives each `Log` command: (stamp, strategy, level, message).
+pub type LogSink = fn(Timestamp, Option<StrategyId>, LogLevel, &str);
+
+#[derive(Debug, Clone)]
+pub struct LiveConfig {
+    /// The engine's id seed. A journal replays only with the same seed.
+    pub seed: u64,
+    pub journal: PathBuf,
+    pub exec: ExecConfig,
+    /// Halt when equity falls this far below the UTC day's first reading.
+    pub max_daily_loss: Option<Money>,
+    /// Bars, trades and sessions buffered before new ones are dropped.
+    pub market_buffer: usize,
+    pub data_timeout: Duration,
+    /// Halt when a subscribed symbol that should be trading (crypto always,
+    /// anything else while the session is open) has had no quote, trade or
+    /// bar for this long: strategies must not act on a dead feed.
+    pub stale_after: Option<Duration>,
+    /// How often to compare the engine with the venue's account.
+    pub reconcile_every: Option<Duration>,
+    /// Called with each `Log` command (they are journaled regardless).
+    pub log: Option<LogSink>,
+}
+
+impl LiveConfig {
+    pub fn new(seed: u64, journal: PathBuf) -> Self {
+        Self {
+            seed,
+            journal,
+            exec: ExecConfig::default(),
+            max_daily_loss: None,
+            market_buffer: 65_536,
+            data_timeout: Duration::from_secs(15),
+            stale_after: Some(Duration::from_secs(300)),
+            reconcile_every: Some(Duration::from_secs(60)),
+            log: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Control {
+    /// Stop new orders; cancels still go out. Journaled.
+    Halt(String),
+    /// Run `on_stop`, flush, and return. Open orders stay open.
+    Stop,
+    Reconcile(Snapshot),
+}
+
+/// Live counters, readable from any task.
+#[derive(Debug, Default)]
+pub struct Health {
+    /// The stamp of the last input the engine finished, in ns.
+    pub last_step_ns: AtomicI64,
+    /// When the current step began (clock ns), or 0 between steps.
+    pub busy_since_ns: AtomicI64,
+    pub inputs: AtomicU64,
+    pub dropped_market: AtomicU64,
+    pub conflated_quotes: AtomicU64,
+    pub halted: AtomicBool,
+    /// Halts for a dead market feed.
+    pub stale_halts: AtomicU64,
+}
+
+/// What adapters push market data into.
+#[derive(Debug, Clone)]
+pub struct MarketTx {
+    slots: Arc<Mutex<BTreeMap<SymbolId, Quote>>>,
+    notify: Arc<Notify>,
+    tx: mpsc::Sender<EventKind>,
+    health: Arc<Health>,
+}
+
+impl MarketTx {
+    /// Never blocks: replaces any quote for the symbol not yet consumed.
+    pub fn quote(&self, q: Quote) {
+        let replaced = self
+            .slots
+            .lock()
+            .expect("slot lock")
+            .insert(q.sym, q)
+            .is_some();
+        if replaced {
+            self.health.conflated_quotes.fetch_add(1, Relaxed);
+        }
+        self.notify.notify_one();
+    }
+
+    /// Never blocks: a full queue drops the event and counts it.
+    pub fn event(&self, k: EventKind) {
+        if self.tx.try_send(k).is_err() {
+            self.health.dropped_market.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+/// Everything outside the engine task holds.
+#[derive(Debug, Clone)]
+pub struct Handles {
+    ctrl: mpsc::Sender<Control>,
+    /// Set by [`Handles::kill`]; the execution actor refuses new orders
+    /// while it is on, before the engine has even seen the halt.
+    pub kill_flag: Arc<AtomicBool>,
+    /// Order updates, account events and data replies. Unbounded: a report
+    /// is never dropped.
+    pub reports: mpsc::UnboundedSender<EventKind>,
+    pub market: MarketTx,
+    pub health: Arc<Health>,
+    pub exec_stats: Arc<ExecStats>,
+}
+
+impl Handles {
+    /// The kill switch: no new orders for the rest of this session (it is
+    /// journaled, so a crash-resume keeps it; a new session after a clean
+    /// stop starts unhalted).
+    pub fn kill(&self, reason: impl Into<String>) {
+        self.kill_flag.store(true, Relaxed);
+        let _ = self.ctrl.try_send(Control::Halt(reason.into()));
+    }
+
+    pub async fn stop(&self) {
+        let _ = self.ctrl.send(Control::Stop).await;
+    }
+
+    pub async fn control(&self, c: Control) {
+        let _ = self.ctrl.send(c).await;
+    }
+}
+
+/// The receiving ends, for [`run`].
+#[derive(Debug)]
+pub struct Inputs {
+    ctrl: mpsc::Receiver<Control>,
+    reports: mpsc::UnboundedReceiver<EventKind>,
+    market: mpsc::Receiver<EventKind>,
+    slots: Arc<Mutex<BTreeMap<SymbolId, Quote>>>,
+    notify: Arc<Notify>,
+}
+
+pub fn channels(cfg: &LiveConfig) -> (Handles, Inputs) {
+    let (ctrl_tx, ctrl) = mpsc::channel(64);
+    let (rep_tx, reports) = mpsc::unbounded_channel();
+    let (mkt_tx, market) = mpsc::channel(cfg.market_buffer.max(1));
+    let slots = Arc::new(Mutex::new(BTreeMap::new()));
+    let notify = Arc::new(Notify::new());
+    let health = Arc::new(Health::default());
+    let h = Handles {
+        ctrl: ctrl_tx,
+        kill_flag: Arc::new(AtomicBool::new(false)),
+        reports: rep_tx,
+        market: MarketTx {
+            slots: slots.clone(),
+            notify: notify.clone(),
+            tx: mkt_tx,
+            health: health.clone(),
+        },
+        health,
+        exec_stats: Arc::new(ExecStats::default()),
+    };
+    let i = Inputs {
+        ctrl,
+        reports,
+        market,
+        slots,
+        notify,
+    };
+    (h, i)
+}
+
+impl Inputs {
+    /// Takes the market input waiting now, without running an engine: the
+    /// queued events, then the latest quote per symbol. For adapter tests
+    /// that check what an adapter feeds the runtime.
+    pub fn drain_market(&mut self) -> Vec<EventKind> {
+        let mut out = vec![];
+        while let Ok(k) = self.market.try_recv() {
+            out.push(k);
+        }
+        let quotes = std::mem::take(&mut *self.slots.lock().expect("slot lock"));
+        out.extend(quotes.into_values().map(EventKind::Quote));
+        out
+    }
+}
+
+#[derive(Debug)]
+pub enum LiveError {
+    Journal(io::Error),
+    Engine(EngineError),
+    /// The journal does not replay through this engine: different
+    /// strategies, config or code. Start a new journal file.
+    Replay(String),
+}
+
+impl std::fmt::Display for LiveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Journal(e) => write!(f, "journal: {e}"),
+            Self::Engine(e) => write!(f, "engine: {e}"),
+            Self::Replay(s) => write!(f, "journal replay: {s}"),
+        }
+    }
+}
+
+impl std::error::Error for LiveError {}
+
+impl From<io::Error> for LiveError {
+    fn from(e: io::Error) -> Self {
+        Self::Journal(e)
+    }
+}
+
+impl From<EngineError> for LiveError {
+    fn from(e: EngineError) -> Self {
+        Self::Engine(e)
+    }
+}
+
+#[derive(Debug)]
+pub struct Summary {
+    /// The session continued a journal that ended mid-session.
+    pub resumed: bool,
+    pub replayed_inputs: u64,
+    pub inputs: u64,
+    pub commands: u64,
+    pub halted: Option<String>,
+    pub journal_records: u64,
+    pub engine: Stats,
+    pub reconcile: recon::Counts,
+    /// The engine, stopped, for inspection.
+    pub final_engine: Engine,
+}
+
+struct Core<V: Venue> {
+    engine: Engine,
+    journal: Journal,
+    venue: Arc<V>,
+    exec: mpsc::UnboundedSender<ExecMsg>,
+    reports: mpsc::UnboundedSender<EventKind>,
+    health: Arc<Health>,
+    cfg: LiveConfig,
+    inputs: u64,
+    commands: u64,
+    /// (UTC day number, first equity that day).
+    day: Option<(i64, Money)>,
+    last_loss_check: i64,
+    recon: Reconciler,
+    /// Symbols subscribed at the venue by this process, and the last time
+    /// each had market data (or was subscribed).
+    feeds: BTreeMap<SymbolId, Timestamp>,
+    /// When the session opened, if it is open.
+    open_since: Option<Timestamp>,
+}
+
+impl<V: Venue> Core<V> {
+    fn stamp(&self, clock: &Clock) -> Timestamp {
+        clock.now().max(self.engine.now())
+    }
+
+    fn input(&mut self, clock: &Clock, input: Input) -> Result<(), LiveError> {
+        let ts = self.stamp(clock);
+        self.health
+            .busy_since_ns
+            .store(clock.now().as_nanos().max(1), Relaxed);
+        let check_loss = matches!(
+            input,
+            Input::Order(_) | Input::Account(_) | Input::Quote(_) | Input::Trade(_) | Input::Bar(_)
+        );
+        let data_for = match &input {
+            Input::Quote(q) => Some(q.sym),
+            Input::Trade(t) => Some(t.sym),
+            Input::Bar(b) => Some(b.sym),
+            Input::Session(e) => {
+                self.open_since = (e.phase == stratwright_core::SessionPhase::Open).then_some(ts);
+                None
+            }
+            _ => None,
+        };
+        if let Some(sym) = data_for
+            && let Some(t) = self.feeds.get_mut(&sym)
+        {
+            *t = ts;
+        }
+        self.journal.write(&Record::In {
+            ts,
+            input: input.clone(),
+        })?;
+        if (data_for.is_some() || matches!(input, Input::Session(_)))
+            && let Some(k) = input.event_kind()
+        {
+            self.venue.observe(ts, &k);
+        }
+        let cmds = journal::apply(&mut self.engine, ts, &input)?;
+        self.inputs += 1;
+        self.emit(ts, cmds)?;
+        if check_loss {
+            self.check_loss(clock, ts)?;
+        }
+        self.health.last_step_ns.store(ts.as_nanos(), Relaxed);
+        self.health.inputs.fetch_add(1, Relaxed);
+        self.health.busy_since_ns.store(0, Relaxed);
+        Ok(())
+    }
+
+    /// Journals a batch of commands, then carries them out.
+    fn emit(&mut self, ts: Timestamp, cmds: Vec<Command>) -> Result<(), LiveError> {
+        if !cmds.is_empty() {
+            self.journal.write(&Record::Out { cmds: cmds.clone() })?;
+        }
+        if journal::touches_orders(&cmds) {
+            self.journal.sync()?;
+        } else {
+            self.journal.flush()?;
+        }
+        self.commands += cmds.len() as u64;
+        for c in cmds {
+            self.dispatch(ts, c);
+        }
+        Ok(())
+    }
+
+    fn dispatch(&mut self, ts: Timestamp, c: Command) {
+        match c {
+            Command::Request { req, request, .. } => {
+                let venue = self.venue.clone();
+                let tx = self.reports.clone();
+                let limit = self.cfg.data_timeout;
+                tokio::spawn(async move {
+                    let payload = timeout(limit, venue.answer(&request))
+                        .await
+                        .unwrap_or_else(|_| DataPayload::Error("data request timed out".into()));
+                    let _ = tx.send(EventKind::Data(DataEvent {
+                        req,
+                        payload: Arc::new(payload),
+                    }));
+                });
+            }
+            Command::Log {
+                strategy,
+                level,
+                msg,
+            } => {
+                if let Some(f) = self.cfg.log {
+                    f(ts, strategy, level, &msg);
+                }
+            }
+            // Already in the journal with the step's other commands.
+            Command::Decision { .. } => {}
+            c => {
+                if let Command::Subscribe { sym } = &c {
+                    self.feeds.insert(*sym, ts);
+                }
+                let _ = self.exec.send(ExecMsg::Cmd(c));
+            }
+        }
+    }
+
+    /// Halts on a dead feed: see [`LiveConfig::stale_after`].
+    fn check_stale(&mut self, clock: &Clock) -> Result<(), LiveError> {
+        let Some(limit) = self.cfg.stale_after else {
+            return Ok(());
+        };
+        if self.engine.halted().is_some() {
+            return Ok(());
+        }
+        let now = self.stamp(clock);
+        let mut dead = None;
+        for (&sym, &last) in &self.feeds {
+            let crypto = matches!(
+                self.engine.instruments().get(sym).map(|i| &i.id),
+                Some(stratwright_core::InstrumentId::Crypto { .. })
+            );
+            let since = match (crypto, self.open_since) {
+                (true, _) => last,
+                (false, Some(open)) => last.max(open),
+                (false, None) => continue,
+            };
+            let silent = now.since(since).unwrap_or_default();
+            if silent > limit {
+                let name = self
+                    .engine
+                    .instruments()
+                    .get(sym)
+                    .map_or_else(|| sym.to_string(), |i| i.id.to_string());
+                dead = Some(format!(
+                    "market data stale: {name} silent for {}s",
+                    silent.as_secs()
+                ));
+                break;
+            }
+        }
+        if let Some(why) = dead {
+            self.health.stale_halts.fetch_add(1, Relaxed);
+            self.halt(clock, why)?;
+        }
+        Ok(())
+    }
+
+    /// The daily loss limit, checked at most once a second of stamp time.
+    fn check_loss(&mut self, clock: &Clock, ts: Timestamp) -> Result<(), LiveError> {
+        let Some(max) = self.cfg.max_daily_loss else {
+            return Ok(());
+        };
+        let sec = ts.as_nanos() / 1_000_000_000;
+        if sec == self.last_loss_check || self.engine.halted().is_some() {
+            return Ok(());
+        }
+        self.last_loss_check = sec;
+        let market = self.engine.market();
+        let Ok(eq) = self
+            .engine
+            .ledger()
+            .equity(|s| market.mark(s).and_then(Price::from_f64))
+        else {
+            return Ok(());
+        };
+        let day = sec.div_euclid(86_400);
+        let first = match self.day {
+            Some((d, first)) if d == day => first,
+            _ => {
+                self.day = Some((day, eq));
+                eq
+            }
+        };
+        let loss = first - eq;
+        if loss > max {
+            let why = format!("daily loss {} exceeds {}", loss.0, max.0);
+            self.halt(clock, why)?;
+        }
+        Ok(())
+    }
+
+    fn halt(&mut self, clock: &Clock, why: String) -> Result<(), LiveError> {
+        if self.engine.halted().is_some() {
+            return Ok(());
+        }
+        self.health.halted.store(true, Relaxed);
+        self.input(clock, Input::Halt(why))
+    }
+}
+
+#[derive(Debug, Default)]
+struct Resume {
+    resumed: bool,
+    rep: ReplayReport,
+    torn: Vec<Command>,
+    unanswered: Vec<Command>,
+    valid: Option<u64>,
+    /// Whether the resumed session's market was open, as last journaled.
+    session_open: bool,
+}
+
+/// What the engine is waiting to hear about an open order.
+fn pending_of(engine: &Engine, cid: ClientOrderId) -> Pending {
+    match engine.order(cid).map(|o| o.status()) {
+        Some(stratwright_core::OrderStatus::PendingCancel) => Pending::Cancel,
+        Some(stratwright_core::OrderStatus::PendingReplace) => engine
+            .orders()
+            .find(|o| o.replaces == Some(cid))
+            .map_or(Pending::New, |n| Pending::Replace { new_cid: n.cid }),
+        _ => Pending::New,
+    }
+}
+
+/// How the session begins.
+fn open_journal(engine: &mut Engine, cfg: &LiveConfig) -> Result<Resume, LiveError> {
+    let (records, valid) = match journal::read_valid(&cfg.journal) {
+        Ok((r, n)) => (r, Some(n)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => (vec![], None),
+        Err(e) => return Err(e.into()),
+    };
+    if records.is_empty() {
+        return Ok(Resume {
+            valid,
+            ..Resume::default()
+        });
+    }
+    let rep = journal::replay(engine, cfg.seed, &records).map_err(|e| match e {
+        ReplayError::Engine(e) => LiveError::Replay(e.to_string()),
+        ReplayError::Header(s) => LiveError::Replay(s),
+    })?;
+    if let Some((at, want, got)) = &rep.first_mismatch {
+        return Err(LiveError::Replay(format!(
+            "record {at}: journal has {} commands, this engine makes {}; start a new journal",
+            want.len(),
+            got.len()
+        )));
+    }
+    // Data requests sent in the last session with no reply journaled: the
+    // reply died with the process, so ask again.
+    let mut asked = BTreeMap::new();
+    if !rep.stopped {
+        for r in &records {
+            match r {
+                Record::Start { .. } => asked.clear(),
+                Record::Out { cmds } => {
+                    for c in cmds {
+                        if let Command::Request { req, .. } = c {
+                            asked.insert(*req, c.clone());
+                        }
+                    }
+                }
+                Record::In {
+                    input: Input::Data { req, .. },
+                    ..
+                } => {
+                    asked.remove(req);
+                }
+                _ => {}
+            }
+        }
+        for c in &rep.torn {
+            if let Command::Request { req, .. } = c {
+                asked.insert(*req, c.clone());
+            }
+        }
+    }
+    let mut session_open = false;
+    for r in &records {
+        match r {
+            Record::Start { .. } => session_open = false,
+            Record::In {
+                input: Input::Session(e),
+                ..
+            } => session_open = e.phase == stratwright_core::SessionPhase::Open,
+            _ => {}
+        }
+    }
+    Ok(Resume {
+        session_open,
+        resumed: !rep.stopped,
+        torn: rep.torn.clone(),
+        unanswered: asked.into_values().collect(),
+        rep,
+        valid,
+    })
+}
+
+/// Runs a live session until [`Control::Stop`] or until every handle is
+/// dropped.
+///
+/// `engine` is built (strategies added) but not started. If the journal
+/// exists it is replayed first: after a clean stop the session starts
+/// again; after a crash it resumes, and every order the engine thinks is
+/// open is resynced with the venue.
+pub async fn run<V: Venue>(
+    mut engine: Engine,
+    venue: Arc<V>,
+    handles: Handles,
+    mut inputs: Inputs,
+    clock: Clock,
+    cfg: LiveConfig,
+) -> Result<Summary, LiveError> {
+    let Resume {
+        resumed,
+        rep,
+        torn,
+        unanswered,
+        valid,
+        session_open,
+    } = open_journal(&mut engine, &cfg)?;
+    let journal = Journal::open(&cfg.journal, valid)?;
+    let (exec_tx, exec_rx) = mpsc::unbounded_channel();
+    let exec_task: JoinHandle<()> = tokio::spawn(exec::run(
+        venue.clone(),
+        cfg.exec.clone(),
+        exec_rx,
+        handles.reports.clone(),
+        handles.kill_flag.clone(),
+        handles.exec_stats.clone(),
+    ));
+    let recon_task = cfg.reconcile_every.map(|every| {
+        let venue = venue.clone();
+        let h = handles.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(every);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            tick.tick().await;
+            loop {
+                tick.tick().await;
+                if let Ok(s) = venue.snapshot().await {
+                    h.control(Control::Reconcile(s)).await;
+                }
+            }
+        })
+    });
+    let mut core = Core {
+        engine,
+        journal,
+        venue: venue.clone(),
+        exec: exec_tx,
+        reports: handles.reports.clone(),
+        health: handles.health.clone(),
+        cfg,
+        inputs: 0,
+        commands: 0,
+        day: None,
+        last_loss_check: i64::MIN,
+        recon: Reconciler::default(),
+        feeds: BTreeMap::new(),
+        open_since: None,
+    };
+    let kill_flag = handles.kill_flag.clone();
+    drop(handles);
+
+    if resumed {
+        // Commands the crashed process computed but never wrote were never
+        // sent; journal them now so the journal stays replayable, then let
+        // resync settle them like every other open order.
+        if !torn.is_empty() {
+            core.journal.write(&Record::Out { cmds: torn })?;
+            core.journal.sync()?;
+        }
+        if core.engine.halted().is_some() {
+            core.health.halted.store(true, Relaxed);
+        }
+        let ts = core.stamp(&clock);
+        // This process holds no venue subscriptions yet, but the replayed
+        // engine will not emit them again: subscribe here (dispatching
+        // also starts the stale-feed watch on each).
+        let subs: Vec<SymbolId> = core.engine.subscribed().collect();
+        for sym in subs {
+            core.dispatch(ts, Command::Subscribe { sym });
+        }
+        if session_open {
+            core.open_since = Some(ts);
+        }
+        for c in unanswered {
+            core.dispatch(ts, c);
+        }
+    } else {
+        let ts = core.stamp(&clock);
+        core.journal.write(&Record::Start {
+            ts,
+            seed: core.cfg.seed,
+        })?;
+        let cmds = core.engine.start(ts)?.to_vec();
+        core.emit(ts, cmds)?;
+    }
+    // Whatever the last process left open, after a crash or a clean stop:
+    // learn its state now rather than at the first reconcile.
+    let open: Vec<ClientOrderId> = core
+        .engine
+        .orders()
+        .filter(|o| o.status().is_open())
+        .map(|o| o.cid)
+        .collect();
+    for cid in open {
+        let why = pending_of(&core.engine, cid);
+        let _ = core.exec.send(ExecMsg::Resync(cid, why));
+    }
+
+    let mut stale_tick =
+        tokio::time::interval(core.cfg.stale_after.map_or(Duration::from_secs(3600), |d| {
+            (d / 10).clamp(Duration::from_millis(100), Duration::from_secs(5))
+        }));
+    stale_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        if kill_flag.load(Relaxed) && core.engine.halted().is_none() {
+            core.halt(&clock, "kill switch".into())?;
+        }
+        let due = core.engine.next_timer_at();
+        let wake = due.map(|t| clock.instant_at(t));
+        tokio::select! {
+            biased;
+            c = inputs.ctrl.recv() => match c {
+                Some(Control::Halt(why)) => core.halt(&clock, why)?,
+                Some(Control::Reconcile(snap)) => {
+                    let out = core.recon.check(&core.engine, &snap);
+                    for cid in out.resync {
+                        let why = pending_of(&core.engine, cid);
+                        let _ = core.exec.send(ExecMsg::Resync(cid, why));
+                    }
+                    if let Some(why) = out.halt {
+                        core.halt(&clock, why)?;
+                    }
+                }
+                Some(Control::Stop) | None => break,
+            },
+            // Before the data branches: a busy feed must not starve it.
+            _ = stale_tick.tick() => core.check_stale(&clock)?,
+            Some(k) = inputs.reports.recv() => {
+                if let Some(i) = Input::from_event(&stratwright_core::Event::new(Timestamp::EPOCH, k)) {
+                    core.input(&clock, i)?;
+                }
+            }
+            () = async { sleep_until(wake.expect("guarded")).await }, if wake.is_some() => {
+                core.input(&clock, Input::Advance)?;
+            }
+            Some(k) = inputs.market.recv() => {
+                if let Some(i) = Input::from_event(&stratwright_core::Event::new(Timestamp::EPOCH, k)) {
+                    core.input(&clock, i)?;
+                }
+            }
+            () = inputs.notify.notified() => {
+                let batch = std::mem::take(&mut *inputs.slots.lock().expect("slot lock"));
+                for q in batch.into_values() {
+                    core.input(&clock, Input::Quote(q))?;
+                }
+            }
+        }
+    }
+
+    // Shutdown: strategies' on_stop, then let the execution actor finish
+    // what it has. Nothing is cancelled on the way out.
+    let ts = core.stamp(&clock);
+    core.journal.write(&Record::Stop { ts })?;
+    let cmds = core.engine.stop(ts)?.to_vec();
+    core.emit(ts, cmds)?;
+    core.journal.sync()?;
+    if let Some(t) = recon_task {
+        t.abort();
+    }
+    let Core {
+        engine,
+        journal,
+        exec,
+        inputs: n_inputs,
+        commands,
+        recon,
+        ..
+    } = core;
+    drop(exec);
+    let _ = timeout(Duration::from_secs(30), exec_task).await;
+    Ok(Summary {
+        resumed,
+        replayed_inputs: rep.inputs,
+        inputs: n_inputs,
+        commands,
+        halted: engine.halted().map(str::to_owned),
+        journal_records: journal.records(),
+        engine: engine.stats(),
+        reconcile: recon.counts(),
+        final_engine: engine,
+    })
+}
+
+/// Sets the kill switch when one engine step runs longer than `max_busy`
+/// (a strategy stuck in a loop). The step itself cannot be interrupted;
+/// the switch stops new orders at the execution actor meanwhile.
+pub fn spawn_watchdog(handles: Handles, clock: Clock, max_busy: Duration) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(1).min(max_busy));
+        loop {
+            tick.tick().await;
+            let since = handles.health.busy_since_ns.load(Relaxed);
+            if since != 0 && clock.now().as_nanos() - since > max_busy.as_nanos() as i64 {
+                handles.kill(format!("watchdog: one engine step ran over {max_busy:?}"));
+            }
+        }
+    })
+}

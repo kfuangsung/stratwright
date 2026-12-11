@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>alpacars stream issues</title>
+<meta name="claude:search" content="Bug report for the alpacars 0.10.0 Rust SDK's WebSocket streams, checked against Alpaca's live servers on 10 Dec 2026. Lists four confirmed wire-format failures and four robustness gaps, each with file and line, a reproduction transcript and a proposed fix. Reads like an engineering issue tracker entry or a lab report with a handshake trace diagram.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Literata:opsz,wght@7..72,400;7..72,600&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* VOICE clinical lab report: what fails, the evidence, the fix
+   IDEA a scientific plate: one annotated wire trace, then numbered findings
+   PICTURE two handshake traces side by side, server replies marked in carmine or prussian
+   COLOUR white / ink #10131a, carmine #c1121f for failure, prussian #0b4f8a for working; night #0f1217
+   TYPE Literata for titles and text, JetBrains Mono for wire frames and code; LAYOUT finding and figure on top, issue list below */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0f1217);--ink:light-dark(#10131a,#e4e8ee);--mute:light-dark(#55606c,#9aa6b2);--rule:light-dark(#dde1e6,#28303a);--red:light-dark(#c1121f,#ff6b74);--blue:light-dark(#0b4f8a,#7fb6ea);--code:light-dark(#f5f6f8,#151a21)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16.5px/1.6 Literata,Georgia,serif;overflow-x:clip}
+.band{padding:clamp(28px,4vw,60px) max(5vw,16px)}
+.wrap{max-width:1180px;margin:0 auto}
+h1,h2,h3{font-weight:600;line-height:1.08;text-wrap:balance;margin:0}
+h1{font-size:clamp(32px,4.6vw,48px)}
+h2{font-size:30px;margin-bottom:14px}
+h3{font-size:21px;margin:0 0 6px}
+p{margin:0 0 12px;max-width:70ch}
+.lede{font-size:18px;margin-top:14px;max-width:64ch}
+.meta{color:var(--mute);font-size:14px}
+code,pre{font-family:"JetBrains Mono",ui-monospace,monospace;font-size:13.5px}
+code{overflow-wrap:anywhere}
+pre{background:var(--code);border:1px solid var(--rule);padding:12px 14px;overflow-x:auto;margin:8px 0 14px;line-height:1.5}
+.scroll{display:flex;gap:18px;overflow-x:auto;padding:12px max(5vw,16px);border-block:1px solid var(--rule);font-size:14px;white-space:nowrap;background:var(--bg)}
+.scroll a{flex:none;color:var(--ink)}
+@media(min-width:900px){.scroll{position:sticky;top:0;z-index:2}}
+.top{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.25fr);gap:clamp(20px,4vw,48px);align-items:start;margin-top:24px}
+.trace{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:14px}
+.lane{border-top:3px solid var(--red);padding-top:8px}
+.lane.ok{border-color:var(--blue)}
+.lane h3{font-size:17px}
+.f{font:13px/1.45 "JetBrains Mono",monospace;padding:7px 9px;margin:6px 0;border:1px solid var(--rule);overflow-wrap:anywhere}
+.f.out{background:var(--code)}
+.f.bad{border-color:var(--red);color:var(--red)}
+.f.good{border-color:var(--blue);color:var(--blue)}
+.f .d{display:block;font-size:11.5px;color:var(--mute)}
+.sum{border-top:2px solid var(--ink)}
+.sum div{display:grid;grid-template-columns:3em minmax(0,1fr) 7.5em;gap:10px;padding:9px 0;border-bottom:1px solid var(--rule);font-size:15px;align-items:baseline}
+.sum b{font-weight:600}
+.tag{font:600 12px/1 "JetBrains Mono",monospace;padding:4px 6px;border:1px solid currentColor;justify-self:start;white-space:nowrap}
+.crit{color:var(--red)}.high{color:var(--red)}.med{color:var(--blue)}.low{color:var(--mute)}
+.issue{display:grid;grid-template-columns:4.5em minmax(0,1fr);gap:16px;padding:26px 0;border-top:1px solid var(--rule)}
+.issue .n{font-size:40px;line-height:1;color:var(--red)}
+.issue.r .n{color:var(--blue)}
+.k{font-size:13px;color:var(--mute);display:block;margin-top:10px}
+.copy{font:13px Literata,serif;min-height:36px;padding:6px 12px;border:1px solid var(--rule);background:var(--bg);color:var(--ink);cursor:pointer}
+.copy:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+ul{padding-left:20px;margin:0 0 12px;max-width:70ch}li{margin-bottom:5px}
+footer{color:var(--mute);font-size:14px;border-top:1px solid var(--rule)}
+@media(max-width:860px){.top{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:600px){.trace{grid-template-columns:minmax(0,1fr)}.issue{grid-template-columns:minmax(0,1fr);gap:4px}.sum div{grid-template-columns:2.2em minmax(0,1fr)}.sum .tag{grid-column:2}}
+</style>
+</head>
+<body>
+<header class="band">
+<div class="wrap">
+<h1>Every alpacars 0.10 market-data stream is rejected by Alpaca's live servers</h1>
+<p class="lede">alpacars 0.10.0 wraps the auth and subscribe frames in a JSON array. Alpaca answers <code>400 invalid syntax</code> and then drops the socket, so the stock, crypto, option and news streams never deliver data. The SDK logs the error and swallows it, and its own mock test asserts the array form, so the test suite passes. The order-update stream (<code>TradingStream</code>) is not affected and works on paper.</p>
+<p class="meta">Checked 10 Dec 2026 with stratwright's <code>alpaca-probe ws-diag</code>, using paper keys (data API and paper trading stream only), against alpacars 0.10.0 (<code>0d6be72</code>). Line numbers refer to that release.</p>
+
+<div class="top">
+<div class="sum" aria-label="Findings">
+<div><span>1</span><span><b>Auth and subscribe sent as arrays</b>: all data streams</span><span class="tag crit">critical</span></div>
+<div><span>2</span><span><b><code>updated_bars</code> / <code>daily_bars</code></b> should be camelCase</span><span class="tag high">high</span></div>
+<div><span>3</span><span><b>Option stream URL</b> <code>/v2/options/opra</code> returns 404</span><span class="tag high">high</span></div>
+<div><span>4</span><span><b>Option stream needs msgpack frames</b>; JSON is rejected</span><span class="tag high">high</span></div>
+<div><span>5</span><span>Server errors are logged and swallowed</span><span class="tag med">medium</span></div>
+<div><span>6</span><span>No reconnect; sync callbacks in the read loop</span><span class="tag med">medium</span></div>
+<div><span>7</span><span><code>TradingStream::stop</code> is an empty no-op</span><span class="tag low">low</span></div>
+<div><span>8</span><span>Each message decoded three times</span><span class="tag low">low</span></div>
+</div>
+
+<figure style="margin:0">
+<div class="trace">
+<div class="lane">
+<h3>alpacars 0.10 sends</h3>
+<div class="f out">[{"action":"auth","key":…,"secret":…}]<span class="d">→ client, before the greeting</span></div>
+<div class="f out">[{"action":"subscribe","trades":["SPY"]}]<span class="d">→ client</span></div>
+<div class="f">{"T":"success","msg":"connected"}<span class="d">← server</span></div>
+<div class="f bad">{"T":"error","code":400,"msg":"invalid syntax"}<span class="d">← server, auth refused</span></div>
+<div class="f bad">{"T":"error","code":400,"msg":"invalid syntax"}<span class="d">← server, subscribe refused</span></div>
+<div class="f bad">connection reset without closing handshake<span class="d">a few seconds later; run() returns Err</span></div>
+</div>
+<div class="lane ok">
+<h3>Alpaca accepts</h3>
+<div class="f out">{"action":"auth","key":…,"secret":…}<span class="d">→ client (sending early is fine)</span></div>
+<div class="f out">{"action":"subscribe","trades":["SPY"]}<span class="d">→ client</span></div>
+<div class="f">{"T":"success","msg":"connected"}<span class="d">← server</span></div>
+<div class="f good">{"T":"success","msg":"authenticated"}<span class="d">← server</span></div>
+<div class="f good">{"T":"subscription","trades":["SPY"],…}<span class="d">← server</span></div>
+<div class="f good">trades flow<span class="d">same keys, same endpoint</span></div>
+</div>
+</div>
+<figcaption class="meta" style="margin-top:8px">The two lanes differ only in the outer <code>[ ]</code>. Recorded on <code>wss://stream.data.alpaca.markets/v2/iex</code>. Crypto (<code>/v1beta3/crypto/us</code>) behaves the same way.</figcaption>
+</figure>
+</div>
+</div>
+</header>
+
+<nav class="scroll" aria-label="Sections"><a href="#i1">1 Arrays</a><a href="#i2">2 camelCase</a><a href="#i3">3 Option URL</a><a href="#i4">4 msgpack</a><a href="#i5">5 Swallowed errors</a><a href="#i6">6 Reconnect</a><a href="#i7">7 stop()</a><a href="#i8">8 Decode</a><a href="#repro">Reproduce</a><a href="#impact">Impact</a></nav>
+
+<main class="band" style="padding-top:10px">
+<div class="wrap">
+
+<section class="issue" id="i1"><div class="n">1</div><div>
+<h3>Auth and subscribe frames are JSON arrays</h3>
+<p><code>src/data/live/websocket.rs:126</code> serialises <code>&amp;[AuthMsg {…}]</code>, and <code>:137</code> serialises <code>&amp;[&amp;self.subscribe_msg]</code>. Alpaca's data stream takes a single object per frame. The array form gets <code>{"T":"error","code":400,"msg":"invalid syntax"}</code> twice, and then the server resets the socket.</p>
+<p>The mock test locks the bug in: <code>tests/data_stream.rs:32</code> and <code>:38</code> assert <code>json!([{"action":"auth",…}])</code>, so the suite stays green against a server that refuses it.</p>
+<span class="k">Fix</span>
+<pre><code>let auth = serde_json::to_string(&amp;AuthMsg { action: "auth", key: &amp;self.api_key, secret: &amp;self.secret_key })?;
+let sub  = serde_json::to_string(&amp;self.subscribe_msg)?;</code></pre>
+<p>Change the two test assertions to the object form, and make the mock server reply <code>400 invalid syntax</code> to an array so the regression fails loudly. <code>TradingStream</code> already sends objects (<code>src/trading/stream.rs:92</code>) and works.</p>
+</div></section>
+
+<section class="issue" id="i2"><div class="n">2</div><div>
+<h3><code>updated_bars</code> and <code>daily_bars</code> go out in snake_case</h3>
+<p><code>SubscribeMsg</code> (<code>websocket.rs:43</code>) has no <code>rename_all</code>, so fields <code>:52</code> and <code>:54</code> serialise as <code>updated_bars</code> and <code>daily_bars</code>. Alpaca expects <code>updatedBars</code> and <code>dailyBars</code>. Sending <code>{"action":"subscribe","updated_bars":["SPY"],"daily_bars":["SPY"]}</code> as a correct single object still returns <code>400 invalid syntax</code>. This is hidden today behind issue 1.</p>
+<span class="k">Fix</span>
+<pre><code>#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscribeMsg { … }</code></pre>
+<p>The other field names (<code>trades</code>, <code>quotes</code>, <code>bars</code>, <code>statuses</code>, <code>orderbooks</code>, <code>news</code>) are unchanged by the rename.</p>
+</div></section>
+
+<section class="issue" id="i3"><div class="n">3</div><div>
+<h3>The option stream URL does not exist</h3>
+<p><code>src/data/live/option.rs:80</code> defaults to <code>{MARKET_DATA_STREAM}/v2/options/opra</code>. The HTTP upgrade gets <code>404 Not Found</code> (<code>default backend - 404</code>). Alpaca serves options at <code>/v1beta1/indicative</code> and <code>/v1beta1/opra</code>. Indicative is reachable on free plans, but today only through <code>#[doc(hidden)] new_with_url</code>.</p>
+<span class="k">Fix</span>
+<pre><code>pub fn new(api_key: &amp;str, secret_key: &amp;str, feed: OptionsFeed) -&gt; Self   // → /v1beta1/{feed}</code></pre>
+</div></section>
+
+<section class="issue" id="i4"><div class="n">4</div><div>
+<h3>The option stream only accepts msgpack frames</h3>
+<p>At the correct URL, the server greets in msgpack. JSON text frames for auth and subscribe get <code>400 invalid syntax</code>. With msgpack-encoded frames and a <code>Content-Type: application/msgpack</code> request header, the stream authenticates and confirms the subscription. <code>DataStreamConnection::run</code> (<code>websocket.rs:119</code>) calls <code>connect_async(&amp;self.ws_url)</code> with no header and sends <code>Message::Text</code>.</p>
+<span class="k">Fix</span>
+<pre><code>pub enum Encoding { Json, Msgpack }
+// Msgpack: build the request with into_client_request(), add the header,
+// and send Message::Binary(rmp_serde::to_vec_named(&amp;frame)?) for auth and subscribe.</code></pre>
+<p>The receive side already decodes msgpack, so only the send side changes. Not yet isolated: whether the header alone is required, or only the frame encoding. Sending both works.</p>
+</div></section>
+
+<section class="issue r" id="i5"><div class="n">5</div><div>
+<h3>Server errors never reach the caller</h3>
+<p><code>websocket.rs:195</code> logs <code>Some("error")</code> frames with <code>tracing::error!</code> and continues. A refused auth or subscription looks the same as a quiet market until the socket resets. Return <code>AlpacaError::Stream { code, msg }</code> from <code>run()</code> for auth errors (401, 402, 406 connection limit, 400). For errors after auth, deliver them to an <code>on_error</code> handler.</p>
+</div></section>
+
+<section class="issue r" id="i6"><div class="n">6</div><div>
+<h3>No reconnect, and callbacks run inside the read loop</h3>
+<ul>
+<li><code>run()</code> returns on the first socket error. Resubscribing is left to the caller, with no disconnect event for gap-filling.</li>
+<li>Handlers are <code>Arc&lt;dyn Fn(T) + Send + Sync&gt;</code> (<code>stock.rs:9</code>, <code>crypto.rs:8</code>), called inline. A slow handler stalls the socket, and <code>blocking_send</code> inside them panics in the runtime.</li>
+</ul>
+<p>Proposed, additive: an opt-in <code>ReconnectPolicy</code> with <code>Disconnected</code> and <code>Reconnected</code> events, plus <code>into_stream() -&gt; impl Stream&lt;Item = Result&lt;StockEvent, AlpacaError&gt;&gt;</code>. Callbacks can sit on top of the stream, so there is one code path. The full sketch is in stratwright's <code>docs/phase0/alpacars-upstream-proposal.md</code>.</p>
+</div></section>
+
+<section class="issue r" id="i7"><div class="n">7</div><div>
+<h3><code>TradingStream::stop</code> does nothing</h3>
+<p><code>src/trading/stream.rs:175</code> is <code>pub fn stop(&amp;self) {}</code>. Callers who rely on it keep the socket open. Either give it a real job through a control handle (a <code>CancellationToken</code> checked in the read loop) or remove it.</p>
+</div></section>
+
+<section class="issue r" id="i8"><div class="n">8</div><div>
+<h3>Each message is decoded three times</h3>
+<p>A frame becomes <code>Vec&lt;RawStreamEvent&gt;</code> with a flattened <code>HashMap&lt;String, Value&gt;</code>. Then <code>into_payload()</code> rebuilds a <code>Value</code>, and <code>serde_json::from_value::&lt;T&gt;</code> (<code>option.rs:89</code>, <code>crypto.rs:156</code>) makes the struct. An internally tagged <code>#[serde(tag = "T")]</code> enum decodes once, from JSON or msgpack. This is a performance item, not a correctness one.</p>
+</div></section>
+
+<section class="issue r" id="repro"><div class="n">↻</div><div>
+<h3>Reproduce</h3>
+<p>From the stratwright repo on branch <code>phase-0</code>, with paper keys in the environment:</p>
+<pre id="cmds"><code>cd spikes/alpaca-probe &amp;&amp; cargo build --release
+P="./target/release/alpaca-probe ws-diag --seconds 6"
+$P --path v2/iex --array            # 1: invalid syntax ×2, then reset
+$P --path v2/iex                    # objects: authenticated, subscribed
+$P --path v2/iex --sub '{"action":"subscribe","updated_bars":["SPY"]}'   # 2
+curl -si --http1.1 -H 'Connection: Upgrade' -H 'Upgrade: websocket' \
+  -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' \
+  https://stream.data.alpaca.markets/v2/options/opra      # 3: 404
+$P --path v1beta1/indicative --sub '{"action":"subscribe","quotes":["XYZ261211C00049000"]}'            # 4: invalid syntax
+$P --path v1beta1/indicative --sub '{"action":"subscribe","quotes":["XYZ261211C00049000"]}' --msgpack  # 4: works
+$P --eager --host paper-api.alpaca.markets --path stream \
+   --sub '{"action":"listen","data":{"streams":["trade_updates"]}}'   # TradingStream form: works</code></pre>
+<button class="copy" type="button" id="copyBtn">Copy commands</button>
+<p class="meta" style="margin-top:8px"><code>ws-diag</code> prints only server frames. The auth frame is never echoed. It refuses any host other than the data host and the paper trading host.</p>
+</div></section>
+
+<section class="issue r" id="impact"><div class="n">→</div><div>
+<h3>What this blocks in stratwright, and the order to fix</h3>
+<ul>
+<li><b>1 and 2</b> block all live market data: equities and crypto for the phase 4 paper soak. Until they ship, stratwright's Alpaca adapter feeds the engine from REST polling (latest quotes and bars), behind the same <code>MarketDataSource</code> port. It switches to the stream once alpacars is fixed.</li>
+<li><b>3 and 4</b> block live options data. Phase 4 options stay mock-tested only until then.</li>
+<li><b>5</b> would have made 1 obvious, so fixing it first saves the next person a day.</li>
+<li><b>6 to 8</b> are robustness and performance. The adapter already works around them: non-blocking callbacks and its own supervisor.</li>
+</ul>
+<p>Order of value: 1 → 2 → 5 → 3 + 4 → 6 → 7 → 8. Nothing has been filed or pushed, and the alpacars checkout is untouched.</p>
+</div></section>
+
+</div>
+</main>
+<footer class="band" style="padding-block:22px"><div class="wrap">alpacars stream issues, from stratwright phase 0, 10 Dec 2026. Source: <code>docs/phase0/alpacars-stream-issues.html</code> and ADR-0003.</div></footer>
+<script>
+{
+const b=document.getElementById('copyBtn');
+b.addEventListener('click',async()=>{
+  try{await navigator.clipboard.writeText(document.getElementById('cmds').innerText);b.textContent='Copied';}
+  catch(e){b.textContent='Copy failed: select the text';}
+  setTimeout(()=>{b.textContent='Copy commands'},2000);
+});
+}
+</script>
+</body>
+</html>
