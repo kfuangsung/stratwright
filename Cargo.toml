@@ -35,7 +35,7 @@ rust_decimal_macros = "1"
 jiff = { version = "1", default-features = false, features = ["std"] }
 # Seeded, platform-independent RNG: the determinism contract's only randomness.
 rand_chacha = "0.9"
-rand_core = "0.9"
+rand_core = "0.10"
 indexmap = "2"
 proptest = "1"
 
