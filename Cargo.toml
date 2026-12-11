@@ -34,8 +34,8 @@ rust_decimal_macros = "1"
 # Same feature set alpacars enables, so the tree holds one jiff.
 jiff = { version = "1", default-features = false, features = ["std"] }
 # Seeded, platform-independent RNG: the determinism contract's only randomness.
-rand_chacha = "0.9"
-rand_core = "0.9"
+rand_chacha = "0.10"
+rand_core = "0.10"
 indexmap = "2"
 proptest = "1"
 

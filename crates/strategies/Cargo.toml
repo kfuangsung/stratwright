@@ -23,7 +23,7 @@ serde_json = "1"
 jiff = { version = "1" }
 rand_chacha.workspace = true
 rand_core.workspace = true
-criterion = { version = "0.7", default-features = false, features = ["cargo_bench_support"] }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 
 [lints]
 workspace = true

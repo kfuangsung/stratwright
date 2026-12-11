@@ -11,9 +11,9 @@ publish.workspace = true
 [dependencies]
 stratwright-core.workspace = true
 jiff.workspace = true
-arrow-array = "57"
-arrow-schema = "57"
-parquet = { version = "57", default-features = false, features = ["arrow", "zstd"] }
+arrow-array = "60"
+arrow-schema = "60"
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
 
 [dev-dependencies]
 tempfile = "3"
