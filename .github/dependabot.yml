@@ -4,9 +4,12 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # Minor and patch updates together; each major (breaking) update in
+    # its own PR, to be ported on its own.
     groups:
-      cargo:
+      cargo-minor-patch:
         patterns: ["*"]
+        update-types: [minor, patch]
   - package-ecosystem: pip
     directory: /crates/py
     schedule:
