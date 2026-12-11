@@ -15,3 +15,7 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # Its tags are toolchain versions: `@stable`, and `@1.89` in the msrv
+      # job, which must match the workspace's rust-version.
+      - dependency-name: dtolnay/rust-toolchain
