@@ -24,6 +24,11 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
   holds `QuoteAt { quote, ts }`, with `QuoteAt::age_secs`. Live, `ts` is
   Alpaca's quote time; in backtests, when SimBroker received the quote.
 - `bsm::Greeks::rho`, `ChainQuote::new` and `ChainQuote::mid`.
+- **Journals record the platform that wrote them.** `Record::Start` gains
+  `target` (`journal::build_target()`, e.g. `x86_64-linux-gnu`), and
+  replay refuses a journal written on another target, in any session:
+  libm's `exp`, `ln` and `powf` round differently across C libraries.
+  Journals from before this have no target and still replay.
 
 ### Changed
 
