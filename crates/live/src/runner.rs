@@ -676,6 +676,7 @@ pub async fn run<V: Venue>(
         core.journal.write(&Record::Start {
             ts,
             seed: core.cfg.seed,
+            target: Some(crate::journal::build_target()),
         })?;
         let cmds = core.engine.start(ts)?.to_vec();
         core.emit(ts, cmds)?;

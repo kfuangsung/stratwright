@@ -75,7 +75,11 @@ fn fill(px: rust_decimal::Decimal) -> OrderUpdate {
 #[test]
 fn live_orders_get_simulated_twins_and_the_gap_is_measured() {
     let records = vec![
-        Record::Start { ts: t(0), seed: 1 },
+        Record::Start {
+            ts: t(0),
+            seed: 1,
+            target: None,
+        },
         quote(1, 99.99, 100.01),
         // A: marketable; the venue filled it two cents worse than the ask.
         buy(1, dec!(100.05)),
@@ -146,7 +150,11 @@ fn live_orders_get_simulated_twins_and_the_gap_is_measured() {
 #[test]
 fn orders_sent_on_a_stale_quote_are_left_out_of_the_statistics() {
     let records = vec![
-        Record::Start { ts: t(0), seed: 1 },
+        Record::Start {
+            ts: t(0),
+            seed: 1,
+            target: None,
+        },
         quote(1, 99.99, 100.01),
         // Two minutes without a quote, then a marketable buy.
         Record::In {

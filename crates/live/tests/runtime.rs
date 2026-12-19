@@ -320,6 +320,21 @@ async fn a_recorded_session_replays_to_identical_commands() {
     let mut other = engine(4, dec!(1));
     let rep = journal::replay(&mut other, SEED, &records).unwrap();
     assert!(rep.first_mismatch.is_some());
+
+    // The journal records where it was written, and only replays there.
+    let journal::Record::Start { target, .. } = &records[0] else {
+        panic!("{:?}", records[0]);
+    };
+    assert_eq!(target.as_deref(), Some(journal::build_target().as_str()));
+    let mut moved = records.clone();
+    if let journal::Record::Start { target, .. } = &mut moved[0] {
+        *target = Some("riscv64-plan9-none".into());
+    }
+    let e = journal::replay(&mut engine(5, dec!(1)), SEED, &moved).unwrap_err();
+    assert!(
+        e.to_string().contains("written on riscv64-plan9-none"),
+        "{e}"
+    );
 }
 
 #[tokio::test(start_paused = true)]

@@ -92,10 +92,13 @@ impl Input {
 #[serde(tag = "r", rename_all = "snake_case")]
 pub enum Record {
     /// The engine started at `ts`. `seed` is the engine's id seed; a replay
-    /// must use the same one.
+    /// must use the same one. `target` is the [`build_target`] that wrote
+    /// it (absent in journals from before it was recorded).
     Start {
         ts: Timestamp,
         seed: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
     },
     In {
         ts: Timestamp,
@@ -109,6 +112,26 @@ pub enum Record {
     Stop {
         ts: Timestamp,
     },
+}
+
+/// The platform this build runs on: architecture, OS and C library, as in
+/// `x86_64-linux-gnu`.
+///
+/// Strategies' floating-point math (`exp`, `ln`, `powf`) comes from the
+/// platform's libm, and glibc, musl and others round some results
+/// differently. A journal records where it was written, and a replay
+/// elsewhere is refused rather than allowed to diverge by a bit.
+pub fn build_target() -> String {
+    let libc = if cfg!(target_env = "gnu") {
+        "gnu"
+    } else if cfg!(target_env = "musl") {
+        "musl"
+    } else if cfg!(target_env = "msvc") {
+        "msvc"
+    } else {
+        "none"
+    };
+    format!("{}-{}-{libc}", std::env::consts::ARCH, std::env::consts::OS)
 }
 
 /// Applies one input to the engine, the same way live and in replay: fire
@@ -267,7 +290,8 @@ pub struct ReplayReport {
 #[derive(Debug)]
 pub enum ReplayError {
     Engine(EngineError),
-    /// The journal does not start with `Start`, or the seed differs.
+    /// The journal does not start with `Start`, or the seed or the build
+    /// target differs.
     Header(String),
 }
 
@@ -301,13 +325,25 @@ pub fn replay(
             rep.first_mismatch = Some((at, want.to_vec(), got));
         }
     };
-    match records.first() {
-        Some(Record::Start { seed: s, .. }) if *s == seed => {}
-        Some(Record::Start { seed: s, .. }) => {
+    let here = build_target();
+    let header = |s: u64, target: &Option<String>| -> Result<(), ReplayError> {
+        if s != seed {
             return Err(ReplayError::Header(format!(
                 "journal seed {s}, engine seed {seed}"
             )));
         }
+        match target {
+            Some(t) if *t != here => Err(ReplayError::Header(format!(
+                "journal written on {t}, replaying on {here}: floating-point results \
+                 may differ, so it replays only where it was written"
+            ))),
+            _ => Ok(()),
+        }
+    };
+    match records.first() {
+        Some(Record::Start {
+            seed: s, target, ..
+        }) => header(*s, target)?,
         _ => {
             return Err(ReplayError::Header(
                 "journal does not begin with start".into(),
@@ -322,12 +358,12 @@ pub fn replay(
             check(&mut rep, at, got, &[]);
         }
         match r {
-            Record::Start { ts, seed: s } => {
-                if *s != seed {
-                    return Err(ReplayError::Header(format!(
-                        "journal seed {s}, engine seed {seed}"
-                    )));
-                }
+            Record::Start {
+                ts,
+                seed: s,
+                target,
+            } => {
+                header(*s, target)?;
                 // A later session restarts the same engine after its `Stop`.
                 pending = Some((i, engine.start(*ts).map_err(ReplayError::Engine)?.to_vec()));
                 rep.stopped = false;
@@ -363,6 +399,75 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn build_target_names_arch_os_and_libc() {
+        let t = build_target();
+        let parts: Vec<&str> = t.split('-').collect();
+        assert_eq!(parts.len(), 3, "{t}");
+        assert_eq!(parts[0], std::env::consts::ARCH);
+        assert_eq!(parts[1], std::env::consts::OS);
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        assert_eq!(parts[2], "gnu");
+    }
+
+    fn bare_engine() -> Engine {
+        Engine::new(
+            stratwright_engine::EngineConfig::new(
+                stratwright_core::VenueCapabilities::permissive(),
+                stratwright_core::Money::ZERO,
+            ),
+            stratwright_core::Instruments::new(),
+        )
+    }
+
+    fn start(ts: i64, target: Option<&str>) -> Record {
+        Record::Start {
+            ts: Timestamp::from_secs(ts),
+            seed: 9,
+            target: target.map(str::to_owned),
+        }
+    }
+
+    /// Journals from before the target was recorded still read and replay;
+    /// a journal from another platform, in any session, is refused.
+    #[test]
+    fn replay_checks_the_build_target_of_every_session() {
+        let old = r#"{"r":"start","ts":1000000000000,"seed":9}"#;
+        let rec: Record = serde_json::from_str(old).unwrap();
+        assert_eq!(rec, start(1000, None));
+        assert_eq!(serde_json::to_string(&rec).unwrap(), old, "old shape kept");
+
+        let here = build_target();
+        let stop = |ts| Record::Stop {
+            ts: Timestamp::from_secs(ts),
+        };
+        for ok in [
+            vec![start(1, None)],
+            vec![start(1, Some(&here))],
+            vec![start(1, None), stop(2), start(3, Some(&here))],
+        ] {
+            let rep = replay(&mut bare_engine(), 9, &ok).unwrap();
+            assert_eq!(rep.first_mismatch, None);
+        }
+        for bad in [
+            vec![start(1, Some("aarch64-linux-musl"))],
+            vec![
+                start(1, Some(&here)),
+                stop(2),
+                start(3, Some("aarch64-linux-musl")),
+            ],
+        ] {
+            let e = replay(&mut bare_engine(), 9, &bad).unwrap_err();
+            let msg = e.to_string();
+            assert!(
+                msg.contains("aarch64-linux-musl") && msg.contains(&here),
+                "{msg}"
+            );
+        }
+        let e = replay(&mut bare_engine(), 8, &[start(1, Some(&here))]).unwrap_err();
+        assert!(e.to_string().contains("seed"), "{e}");
+    }
 
     fn data_line(payload: DataPayload) -> Record {
         Record::In {
