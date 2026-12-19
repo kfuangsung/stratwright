@@ -29,7 +29,7 @@ use serde_json::{Value, json};
 use stratwright_core::{
     Bar, ClientOrderId, Command, DataPayload, DataRequest, EventKind, Instrument, InstrumentId,
     Instruments, Money, OrderEvent, OrderIntent, OrderKind, OrderUpdate, Price, Qty, Quote,
-    RejectReason, Side, SymbolId, TimeInForce, Trade,
+    QuoteAt, RejectReason, Side, SymbolId, TimeInForce, Trade,
 };
 use stratwright_live::{MarketTx, OrderState, Snapshot, Venue, VenueError, VenueOrder, render_cid};
 use tokio::{sync::watch, task::JoinHandle};
@@ -1050,7 +1050,8 @@ impl Venue for KrakenVenue {
                         ask_size: e["a"].get(2).and_then(f64_of).unwrap_or(0.0),
                     });
                 }
-                DataPayload::Quotes(out)
+                // Kraken's Ticker carries no quote time.
+                DataPayload::Quotes(out.into_iter().map(|q| QuoteAt::new(q, None)).collect())
             }
             _ => DataPayload::Error("not served by the Kraken adapter".into()),
         }

@@ -144,8 +144,8 @@ mod tests {
     use super::*;
 
     fn contract(right: Right, strike: i64, expiry: Date, bid: f64, ask: f64) -> ChainQuote {
-        ChainQuote {
-            id: InstrumentId::EquityOption {
+        ChainQuote::new(
+            InstrumentId::EquityOption {
                 underlying: "XYZ".into(),
                 expiry,
                 right,
@@ -153,9 +153,9 @@ mod tests {
             },
             bid,
             ask,
-            bid_size: 1.0,
-            ask_size: 1.0,
-        }
+            1.0,
+            1.0,
+        )
     }
 
     #[test]

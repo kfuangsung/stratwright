@@ -159,6 +159,13 @@ impl SimBroker {
             .and_then(SymMarket::two_sided)
     }
 
+    /// [`SimBroker::latest_quote`] with the time it arrived: what a venue
+    /// answers a `Quotes` request with.
+    pub fn latest_quote_at(&self, sym: SymbolId) -> Option<stratwright_core::QuoteAt> {
+        let m = self.market.get(sym.0 as usize)?;
+        Some(stratwright_core::QuoteAt::new(m.two_sided()?, m.quote_at))
+    }
+
     /// Positions as the venue books them.
     pub fn position(&self, sym: SymbolId) -> Decimal {
         self.positions.get(&sym).copied().unwrap_or_default()

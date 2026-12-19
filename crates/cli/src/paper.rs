@@ -703,6 +703,7 @@ fn session(mut cfg: PaperConfig, mode: Mode, path: PathBuf) -> Result<String, St
             trading_url: None,
             trading_stream_url: None,
             market_data: true,
+            data_url: None,
             bar_adjustment: cfg.bar_adjustment.map(Into::into),
         };
         let inst = engine.instruments().clone();

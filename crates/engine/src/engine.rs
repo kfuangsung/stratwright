@@ -539,7 +539,7 @@ impl Engine {
                 Some(owner) if matches!(*de.payload, DataPayload::Quotes(_)) => {
                     if let DataPayload::Quotes(qs) = &*de.payload {
                         for q in qs {
-                            self.st.book.cache.on_quote(*q);
+                            self.st.book.cache.on_quote(q.quote);
                         }
                     }
                     self.deliver(owner.0 as usize, ev)

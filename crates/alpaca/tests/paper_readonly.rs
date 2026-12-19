@@ -3,20 +3,19 @@
 //! `scripts/paper-env.sh cargo test -p stratwright-alpaca --test
 //! paper_readonly -- --ignored --nocapture`.
 
-use alpacars::data::{
-    enums::OptionsFeed,
-    historical::{OptionHistoricalDataClient, option::OptionChainRequest},
-};
-use stratwright_alpaca::map::chain_quotes;
 use stratwright_core::{ChainRequest, Right};
 
+/// The whole live chain path: snapshots and the contract list fetched
+/// together, joined into quotes with time, IV, Greeks and open interest.
 #[tokio::test]
 #[ignore = "needs the paper keys and the network"]
 async fn spy_put_chain_from_alpaca() {
-    let key = std::env::var("APCA_API_KEY_ID").expect("APCA keys");
-    let secret = std::env::var("APCA_API_SECRET_KEY").expect("APCA keys");
-    assert!(key.starts_with("PK"), "paper keys only");
-    let client = OptionHistoricalDataClient::new(Some(&key), Some(&secret)).unwrap();
+    use stratwright_alpaca::{AdapterConfig, AlpacaVenue, Credentials, PaperGuard};
+    use stratwright_core::{DataPayload, DataRequest, Instruments, Money};
+    use stratwright_live::{LiveConfig, Venue, channels};
+
+    let creds = Credentials::from_env().unwrap();
+    assert!(creds.is_paper_key(), "paper keys only");
     #[allow(clippy::disallowed_methods)] // a live check reads the clock
     let today = jiff::tz::TimeZone::get("America/New_York")
         .unwrap()
@@ -30,32 +29,62 @@ async fn spy_put_chain_from_alpaca() {
         strike_min: None,
         strike_max: None,
     };
-    let snaps = client
-        .get_option_chain(&OptionChainRequest {
-            underlying_symbol: "SPY".into(),
-            feed: Some(OptionsFeed::Indicative),
-            r#type: Some(alpacars::trading::enums::ContractType::Put),
-            expiration_date_gte: Some(req.expiry_from),
-            expiration_date_lte: Some(req.expiry_to),
-            ..Default::default()
-        })
+    let lc = LiveConfig::new(0, std::env::temp_dir().join("unused.jsonl"));
+    let (h, _inputs) = channels(&lc);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AdapterConfig {
+        guard: PaperGuard {
+            max_order_notional: Money::ZERO,
+            blocked: Default::default(),
+        },
+        stock_feed: alpacars::data::enums::DataFeed::Iex,
+        trading_url: None,
+        trading_stream_url: None,
+        market_data: true,
+        data_url: None,
+        bar_adjustment: None,
+    };
+    let v = AlpacaVenue::connect_paper(creds, cfg, Instruments::new(), tx, h.market.clone())
         .await
         .unwrap();
-    let chain = chain_quotes(&req, snaps.values());
-    let quoted = chain
+    let t0 = std::time::Instant::now();
+    let DataPayload::OptionChain(chain) = v.answer(&DataRequest::OptionChain(req)).await else {
+        panic!("no chain");
+    };
+    let took = t0.elapsed();
+    let quoted: Vec<_> = chain
         .iter()
         .filter(|q| q.bid > 0.0 && q.ask >= q.bid)
-        .count();
-    println!(
-        "{} contracts, {} with a two-sided quote",
-        chain.len(),
-        quoted
+        .collect();
+    let count = |f: &dyn Fn(&&stratwright_core::ChainQuote) -> bool| chain.iter().filter(f).count();
+    let (with_ts, with_iv, with_greeks, with_oi) = (
+        count(&|q| q.ts.is_some()),
+        count(&|q| q.iv.is_some()),
+        count(&|q| q.greeks.is_some()),
+        count(&|q| q.open_interest.is_some()),
     );
-    if let Some(q) = chain.get(chain.len() / 2) {
-        println!("e.g. {} {} x {}", q.id.to_occ().unwrap(), q.bid, q.ask);
+    println!(
+        "{} contracts in {took:?}: {} two-sided, {with_ts} timed, {with_iv} with IV, \
+         {with_greeks} with Greeks, {with_oi} with open interest",
+        chain.len(),
+        quoted.len(),
+    );
+    if let Some(q) = quoted.get(quoted.len() / 2) {
+        println!("e.g. {q:?}");
     }
-    assert!(!chain.is_empty() && quoted > 0);
+    assert!(!chain.is_empty() && !quoted.is_empty());
     assert!(chain.windows(2).all(|w| w[0].id <= w[1].id), "sorted");
+    assert!(with_ts >= quoted.len(), "every quote is timed");
+    // Alpaca lists new contracts with no count yet (about a third of a
+    // three-week SPY chain on 2026-12-20), so only some have one.
+    assert!(with_oi > 0, "open interest joined");
+    assert!(with_greeks > 0 && with_iv > 0);
+    for q in &chain {
+        if let Some(g) = q.greeks {
+            assert!((-1.0..=0.0).contains(&g.delta), "a put's delta: {q:?}");
+            assert!(g.gamma >= 0.0 && g.vega >= 0.0, "{q:?}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -145,6 +174,7 @@ fn bar_requests_match_the_store_and_never_show_a_forming_bar() {
             trading_url: None,
             trading_stream_url: None,
             market_data: true,
+            data_url: None,
             bar_adjustment: adj,
         };
         let v = AlpacaVenue::connect_paper(

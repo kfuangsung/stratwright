@@ -50,6 +50,8 @@ pub struct Greeks {
     pub vega: f64,
     /// Per calendar year of time passing (∂V/∂t, usually negative).
     pub theta: f64,
+    /// Per 1.00 of the interest rate.
+    pub rho: f64,
 }
 
 /// Price and Greeks. At or past expiry, or with no volatility, the value is
@@ -66,6 +68,7 @@ pub fn greeks(right: Right, s: f64, k: f64, t: f64, r: f64, q: f64, v: f64) -> G
             gamma: 0.0,
             vega: 0.0,
             theta: 0.0,
+            rho: 0.0,
         };
     }
     let st = v * t.sqrt();
@@ -85,6 +88,7 @@ pub fn greeks(right: Right, s: f64, k: f64, t: f64, r: f64, q: f64, v: f64) -> G
                 gamma,
                 vega,
                 theta: decay + q * s * dq * n1 - r * k * dr * n2,
+                rho: k * t * dr * n2,
             }
         }
         Right::Put => {
@@ -95,17 +99,54 @@ pub fn greeks(right: Right, s: f64, k: f64, t: f64, r: f64, q: f64, v: f64) -> G
                 gamma,
                 vega,
                 theta: decay - q * s * dq * n1 + r * k * dr * n2,
+                rho: -k * t * dr * n2,
             }
         }
     }
 }
 
+/// The price alone: [`greeks`]`.price`, bit for bit, without the Greeks.
 pub fn price(right: Right, s: f64, k: f64, t: f64, r: f64, q: f64, v: f64) -> f64 {
-    greeks(right, s, k, t, r, q, v).price
+    if t <= 0.0 || v <= 0.0 {
+        return match right {
+            Right::Call => (s - k).max(0.0),
+            Right::Put => (k - s).max(0.0),
+        };
+    }
+    let st = v * t.sqrt();
+    let d1 = ((s / k).ln() + (r - q + 0.5 * v * v) * t) / st;
+    let d2 = d1 - st;
+    let (dq, dr) = ((-q * t).exp(), (-r * t).exp());
+    match right {
+        Right::Call => s * dq * ncdf(d1) - k * dr * ncdf(d2),
+        Right::Put => k * dr * ncdf(-d2) - s * dq * ncdf(-d1),
+    }
 }
 
-/// Implied volatility by bisection on [1e-4, 5]. `None` outside the
-/// no-arbitrage bounds (at or below intrinsic, or above the upper bound).
+/// Price and vega, for the implied-vol solver. `t > 0` and `v > 0`.
+fn price_vega(right: Right, s: f64, k: f64, t: f64, r: f64, q: f64, v: f64) -> (f64, f64) {
+    let sq = t.sqrt();
+    let st = v * sq;
+    let d1 = ((s / k).ln() + (r - q + 0.5 * v * v) * t) / st;
+    let d2 = d1 - st;
+    let (dq, dr) = ((-q * t).exp(), (-r * t).exp());
+    let vega = s * dq * npdf(d1) * sq;
+    let px = match right {
+        Right::Call => s * dq * ncdf(d1) - k * dr * ncdf(d2),
+        Right::Put => k * dr * ncdf(-d2) - s * dq * ncdf(-d1),
+    };
+    (px, vega)
+}
+
+/// Implied volatility on [1e-4, 5]. `None` outside the no-arbitrage bounds
+/// (at or below intrinsic, or above the upper bound).
+///
+/// Newton steps inside a bisection bracket: the price rises with
+/// volatility, so every evaluation narrows the bracket, and a step that
+/// would leave it (flat vega far from the money) bisects instead. Stops
+/// when the Newton step or the bracket is under 1e-12. Typically 4 to 6
+/// evaluations, where bisection alone takes about 33; only prices far
+/// below a cent, where vega vanishes, fall back to bisecting all the way.
 pub fn implied_vol(right: Right, px: f64, s: f64, k: f64, t: f64, r: f64, q: f64) -> Option<f64> {
     if !(t > 0.0 && px.is_finite()) {
         return None;
@@ -118,19 +159,36 @@ pub fn implied_vol(right: Right, px: f64, s: f64, k: f64, t: f64, r: f64, q: f64
     if !(px > lo_b + 1e-10 && px < hi_b) {
         return None;
     }
-    let (mut lo, mut hi) = (1e-4, 5.0);
+    let (mut lo, mut hi) = (1e-4_f64, 5.0_f64);
+    // Brenner-Subrahmanyam: exact at the money forward, a fair start
+    // elsewhere.
+    let mut v = (px / fs * (2.0 * std::f64::consts::PI / t).sqrt()).clamp(0.05, 1.0);
     for _ in 0..100 {
-        let mid = 0.5 * (lo + hi);
-        if price(right, s, k, t, r, q, mid) > px {
-            hi = mid;
+        let (p, vega) = price_vega(right, s, k, t, r, q, v);
+        let diff = p - px;
+        if diff > 0.0 {
+            hi = v;
         } else {
-            lo = mid;
+            lo = v;
         }
-        if hi - lo < 1e-9 {
-            break;
+        if vega > 0.0 {
+            let step = diff / vega;
+            // Converged: tested before the bracket, because a converged
+            // step can land on the bound just set to `v`.
+            if step.abs() < 1e-12 {
+                return Some(v - step);
+            }
+            if v - step > lo && v - step < hi {
+                v -= step;
+                continue;
+            }
+        }
+        v = 0.5 * (lo + hi);
+        if hi - lo < 1e-12 {
+            return Some(v);
         }
     }
-    Some(0.5 * (lo + hi))
+    Some(v)
 }
 
 #[cfg(test)]
@@ -166,11 +224,73 @@ mod tests {
             assert!(((f(s + h, t, v) - f(s - h, t, v)) / (2.0 * h) - g.delta).abs() < 1e-6);
             assert!(((f(s, t, v + h) - f(s, t, v - h)) / (2.0 * h) - g.vega).abs() < 1e-4);
             assert!((-(f(s, t + h, v) - f(s, t - h, v)) / (2.0 * h) - g.theta).abs() < 1e-4);
+            let fr = |r: f64| price(right, s, k, t, r, q, v);
+            assert!(((fr(r + h) - fr(r - h)) / (2.0 * h) - g.rho).abs() < 1e-4);
             let gm = (f(s + 0.01, t, v) - 2.0 * g.price + f(s - 0.01, t, v)) / 1e-4;
             assert!((gm - g.gamma).abs() < 1e-5);
             let iv = implied_vol(right, g.price, s, k, t, r, q).unwrap();
             assert!((iv - v).abs() < 1e-7, "{right:?} {iv}");
         }
         assert_eq!(implied_vol(Right::Call, 0.0, s, k, t, r, q), None);
+    }
+
+    #[test]
+    fn price_is_greeks_price_bit_for_bit() {
+        for right in [Right::Call, Right::Put] {
+            for s in [50.0, 99.5, 100.0, 140.0] {
+                for t in [0.0, 1.0 / 365.0, 0.25, 2.0] {
+                    for v in [0.0, 0.05, 0.3, 1.5] {
+                        let (k, r, q) = (100.0, 0.04, 0.01);
+                        let g = greeks(right, s, k, t, r, q, v).price;
+                        assert_eq!(price(right, s, k, t, r, q, v).to_bits(), g.to_bits());
+                    }
+                }
+            }
+        }
+    }
+
+    /// The solver recovers the volatility a price was made from, across
+    /// moneyness, expiry and volatility, including the flat-vega corners
+    /// where Newton alone would overshoot.
+    #[test]
+    fn implied_vol_round_trips_over_a_grid() {
+        let (k, r, q) = (100.0, 0.04, 0.012);
+        let mut solved = 0;
+        for right in [Right::Call, Right::Put] {
+            for s in [60.0, 85.0, 99.0, 100.0, 101.0, 115.0, 160.0] {
+                for t in [2.0 / 365.0, 30.0 / 365.0, 0.5, 3.0] {
+                    for v in [0.02, 0.1, 0.25, 0.6, 1.2, 3.0] {
+                        let px = price(right, s, k, t, r, q, v);
+                        // Prices within 1e-10 of a bound carry no
+                        // volatility information and are refused.
+                        let Some(iv) = implied_vol(right, px, s, k, t, r, q) else {
+                            continue;
+                        };
+                        solved += 1;
+                        let back = price(right, s, k, t, r, q, iv);
+                        assert!(
+                            (back - px).abs() < 1e-9,
+                            "{right:?} s={s} t={t} v={v}: {iv}"
+                        );
+                        // Volatility is pinned wherever vega is not tiny.
+                        let vega = greeks(right, s, k, t, r, q, v).vega;
+                        if vega > 1e-3 {
+                            assert!((iv - v).abs() < 1e-8, "{right:?} s={s} t={t} v={v}: {iv}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(solved > 250, "{solved}");
+    }
+
+    #[test]
+    fn implied_vol_refuses_prices_outside_the_bounds() {
+        let (s, k, t, r, q): (f64, f64, f64, f64, f64) = (100.0, 90.0, 0.5, 0.04, 0.0);
+        let intrinsic_fwd = s - k * (-r * t).exp();
+        assert_eq!(implied_vol(Right::Call, intrinsic_fwd, s, k, t, r, q), None);
+        assert_eq!(implied_vol(Right::Call, s, s, k, t, r, q), None);
+        assert_eq!(implied_vol(Right::Call, f64::NAN, s, k, t, r, q), None);
+        assert_eq!(implied_vol(Right::Put, 1.0, s, k, 0.0, r, q), None);
     }
 }

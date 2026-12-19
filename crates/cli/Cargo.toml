@@ -29,7 +29,7 @@ stratwright-research.workspace = true
 rayon = "1"
 alpacars = "=0.11.0"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "sync"] }
-serde_json = "1"
+serde_json.workspace = true
 # Operator notifications (Telegram, only when configured). alpacars' stack.
 reqwest = { version = "0.13", default-features = false, features = ["json", "native-tls"] }
 rust_decimal.workspace = true
