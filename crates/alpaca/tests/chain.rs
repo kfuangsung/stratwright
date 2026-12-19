@@ -1,6 +1,6 @@
-//! Live option chains and quote requests against a mock Alpaca: snapshots
-//! and the contract list fetched page by page and joined, quote times
-//! carried through, and every failure refusing the whole answer.
+//! Live data requests against a mock Alpaca: option chains (snapshots and
+//! the contract list fetched page by page and joined), quote times carried
+//! through, account snapshots, and every failure refusing the whole answer.
 
 use std::sync::{Arc, Mutex};
 
@@ -31,6 +31,9 @@ enum Mode {
     SnapshotsFail,
     ContractsFail,
     ContractsRepeatToken,
+    PositionsFail,
+    OrdersFail,
+    OrdersFullPage,
 }
 
 #[derive(Debug, Default)]
@@ -78,9 +81,44 @@ async fn handler(State(m): State<Shared>, uri: Uri) -> Response {
         "/v2/account" => ok(json!({
             "id": "11111111-1111-4111-8111-111111111111",
             "account_number": "PA0MOCK",
-            "status": "ACTIVE"
+            "status": "ACTIVE",
+            "cash": "50000.25",
+            "equity": "49950.25",
+            "last_equity": "50010",
+            "buying_power": "50000.25",
+            "options_buying_power": "-9999.75",
+            "maintenance_margin": "0"
         })),
-        "/v2/positions" => ok(json!([])),
+        "/v2/orders" => match m.mode {
+            Mode::OrdersFail => boom(),
+            Mode::OrdersFullPage => {
+                let one = |i: usize| {
+                    json!({
+                        "id": format!("00000000-0000-4000-8000-{i:012}"),
+                        "client_order_id": format!("other-{i}"), "symbol": "SPY",
+                        "order_class": "simple", "side": "buy", "time_in_force": "day",
+                        "status": "new", "extended_hours": false, "qty": "1"
+                    })
+                };
+                ok(Value::Array((0..500).map(one).collect()))
+            }
+            _ => ok(json!([{
+                "id": "00000000-0000-4000-8000-000000000001",
+                "client_order_id": "someone-else-1", "symbol": P600, "asset_class": "us_option",
+                "order_class": "simple", "side": "buy", "time_in_force": "day",
+                "status": "pending_new", "extended_hours": false,
+                "qty": "1", "filled_qty": "0", "limit_price": "0.40",
+                "position_intent": "buy_to_close"
+            }])),
+        },
+        "/v2/positions" if m.mode == Mode::PositionsFail => boom(),
+        "/v2/positions" => ok(json!([{
+            "asset_id": "aaaaaaaa-0000-4000-8000-000000000009",
+            "symbol": P600, "exchange": "", "asset_class": "us_option",
+            "avg_entry_price": "0.95", "qty": "-1", "side": "short",
+            "market_value": "-45", "cost_basis": "-95", "unrealized_pl": "50",
+            "current_price": "0.45", "qty_available": "-1"
+        }])),
         "/v1beta1/options/snapshots/SPY" => match (m.mode, page) {
             (Mode::SnapshotsFail, _) => boom(),
             (_, None) => ok(json!({
@@ -287,4 +325,54 @@ async fn quote_replies_carry_the_venue_quote_time() {
         .unwrap()
         .saturating_add(std::time::Duration::from_secs(90));
     assert_eq!(qs[0].age_secs(now), Some(90.0));
+}
+
+#[tokio::test]
+async fn account_requests_answer_balances_and_every_position() {
+    let (v, _, inst) = venue(Mode::Ok).await;
+    let DataPayload::Account(a) = v.answer(&DataRequest::Account).await else {
+        panic!("no account");
+    };
+    assert_eq!(a.cash, Some(Money(dec!(50000.25))));
+    assert_eq!(a.equity, Some(Money(dec!(49950.25))));
+    assert_eq!(a.last_equity, Some(Money(dec!(50010))));
+    assert_eq!(a.options_buying_power, Some(Money(dec!(-9999.75))));
+    assert!(a.as_of.is_some(), "stamped on arrival");
+    assert_eq!(a.positions.len(), 1);
+    let p = &a.positions[0];
+    let id = InstrumentId::parse_occ(P600).unwrap();
+    assert_eq!(p.sym, inst.lookup(&id), "registered: its symbol is given");
+    assert_eq!(p.id, id);
+    assert_eq!(p.qty.0, dec!(-1));
+    assert_eq!(p.unrealized_pl, Some(Money(dec!(50))));
+    assert_eq!(a.orders.len(), 1);
+    let o = &a.orders[0];
+    assert_eq!((o.cid, o.client_id.as_str()), (None, "someone-else-1"));
+    assert_eq!(
+        o.position_intent,
+        Some(stratwright_core::PositionIntent::BuyToClose)
+    );
+    assert_eq!(o.status, stratwright_core::VenueOrderStatus::PendingNew);
+    assert_eq!(o.limit_price, Some(Price(dec!(0.40))));
+    assert_eq!(o.sym, inst.lookup(&id));
+}
+
+#[tokio::test]
+async fn a_failed_or_possibly_partial_order_list_refuses_the_account_answer() {
+    for mode in [Mode::OrdersFail, Mode::OrdersFullPage] {
+        let (v, ..) = venue(mode).await;
+        match v.answer(&DataRequest::Account).await {
+            DataPayload::Error(e) => assert!(e.starts_with("account: "), "{mode:?}: {e}"),
+            p => panic!("{mode:?}: {p:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_failed_positions_request_refuses_the_account_answer() {
+    let (v, ..) = venue(Mode::PositionsFail).await;
+    match v.answer(&DataRequest::Account).await {
+        DataPayload::Error(e) => assert!(e.starts_with("account: "), "{e}"),
+        p => panic!("{p:?}"),
+    }
 }

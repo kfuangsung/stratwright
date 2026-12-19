@@ -139,6 +139,9 @@ pub enum DataRequest {
     /// The listed option contracts on an underlying, with their latest
     /// quotes. Answered with `DataPayload::OptionChain`.
     OptionChain(ChainRequest),
+    /// The venue's view of the account: balances and every position it
+    /// holds, registered or not. Answered with `DataPayload::Account`.
+    Account,
 }
 
 /// Which contracts of an option chain to return. Bounds are inclusive.

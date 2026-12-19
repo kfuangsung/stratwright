@@ -260,3 +260,59 @@ fn bar_requests_match_the_store_and_never_show_a_forming_bar() {
     );
     assert!(same + 1 >= b.len());
 }
+
+/// The live account request, read-only. Prints counts and which figures
+/// are present, never symbols: the account is shared with other programs.
+#[tokio::test]
+#[ignore = "needs the paper keys and the network"]
+async fn account_snapshot_from_alpaca() {
+    use stratwright_alpaca::{AdapterConfig, AlpacaVenue, Credentials, PaperGuard};
+    use stratwright_core::{DataPayload, DataRequest, Instruments, Money};
+    use stratwright_live::{LiveConfig, Venue, channels};
+
+    let creds = Credentials::from_env().unwrap();
+    assert!(creds.is_paper_key(), "paper keys only");
+    let lc = LiveConfig::new(0, std::env::temp_dir().join("unused.jsonl"));
+    let (h, _inputs) = channels(&lc);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let cfg = AdapterConfig {
+        guard: PaperGuard {
+            max_order_notional: Money::ZERO,
+            blocked: Default::default(),
+        },
+        stock_feed: alpacars::data::enums::DataFeed::Iex,
+        trading_url: None,
+        trading_stream_url: None,
+        market_data: false,
+        data_url: None,
+        bar_adjustment: None,
+    };
+    let v = AlpacaVenue::connect_paper(creds, cfg, Instruments::new(), tx, h.market.clone())
+        .await
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    let DataPayload::Account(a) = v.answer(&DataRequest::Account).await else {
+        panic!("no account");
+    };
+    println!(
+        "account in {:?}: cash {}, equity {}, last equity {}, buying power {}, options buying power {}, \
+         maintenance margin {}; {} positions ({} priced), {} open orders ({} working)",
+        t0.elapsed(),
+        a.cash.is_some(),
+        a.equity.is_some(),
+        a.last_equity.is_some(),
+        a.buying_power.is_some(),
+        a.options_buying_power.is_some(),
+        a.maintenance_margin.is_some(),
+        a.positions.len(),
+        a.positions
+            .iter()
+            .filter(|p| p.current_price.is_some())
+            .count(),
+        a.orders.len(),
+        a.orders.iter().filter(|o| o.status.is_working()).count(),
+    );
+    assert!(a.as_of.is_some() && a.cash.is_some() && a.equity.is_some());
+    assert!(a.options_buying_power.is_some());
+    assert!(a.positions.windows(2).all(|w| w[0].id <= w[1].id), "sorted");
+}

@@ -28,8 +28,9 @@ pub use command::{
     ChainRequest, ComboIntent, ComboLeg, Command, DataRequest, Decision, Field, LogLevel, Timer,
 };
 pub use event::{
-    ChainGreeks, ChainQuote, ConfigChange, CustomEvent, DataEvent, DataPayload, Event, EventKind,
-    OrderEvent, QuoteAt, SessionEvent, SessionPhase, TimerEvent,
+    AccountOrder, AccountPosition, AccountSnapshot, ChainGreeks, ChainQuote, ConfigChange,
+    CustomEvent, DataEvent, DataPayload, Event, EventKind, OrderEvent, QuoteAt, SessionEvent,
+    SessionPhase, TimerEvent, VenueOrderStatus,
 };
 pub use feed::{Feed, SliceFeed, VecFeed};
 pub use ids::{
@@ -40,7 +41,7 @@ pub use ledger::{Fill, Ledger, MissingMark, Position};
 pub use market::{Bar, Quote, Trade};
 pub use num::{Money, Price, Qty, notional};
 pub use order::{
-    FillDelta, Order, OrderIntent, OrderKind, OrderStatus, OrderType, OrderUpdate, RejectReason,
-    Side, TimeInForce, UpdateOutcome,
+    FillDelta, Order, OrderIntent, OrderKind, OrderStatus, OrderType, OrderUpdate, PositionIntent,
+    RejectReason, Side, TimeInForce, UpdateOutcome,
 };
 pub use time::Timestamp;

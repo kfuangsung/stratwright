@@ -7,16 +7,17 @@ use alpacars::{
     data::models::{OptionsGreeks, OptionsSnapshot},
     error::AlpacaError,
     trading::{
+        enums::PositionSide,
         enums::{OrderSide, OrderStatus, OrderType, TimeInForce, TradeEvent},
-        models::{OptionContract, Order, TradeUpdate},
+        models::{OptionContract, Order, Position as AlpacaPosition, TradeAccount, TradeUpdate},
         requests::{OptionLegRequest, OrderRequest},
     },
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use stratwright_core::{
-    AccountEvent, ChainGreeks, ChainQuote, ChainRequest, ClientOrderId, ExpiryKind, Fill,
-    InstrumentId, Instruments, Money, OrderIntent, OrderKind, OrderUpdate, Price, Qty,
-    RejectReason, Side, TimeInForce as Tif, Timestamp,
+    AccountEvent, AccountOrder, AccountPosition, AccountSnapshot, ChainGreeks, ChainQuote,
+    ChainRequest, ClientOrderId, ExpiryKind, Fill, InstrumentId, Instruments, Money, OrderIntent,
+    OrderKind, OrderUpdate, Price, Qty, RejectReason, Side, TimeInForce as Tif, Timestamp,
 };
 use stratwright_live::{OrderState, VenueError, parse_cid, render_cid};
 
@@ -525,6 +526,161 @@ pub fn open_interest(out: &mut BTreeMap<String, u64>, contracts: &[OptionContrac
             out.insert(c.symbol.clone(), n);
         }
     }
+}
+
+/// A decimal as Alpaca writes it (plain, or in scientific notation).
+fn decimal(s: &str) -> Option<Decimal> {
+    let s = s.trim();
+    Decimal::from_str(s)
+        .or_else(|_| Decimal::from_scientific(s))
+        .ok()
+}
+
+/// Alpaca's account, positions and open orders as an [`AccountSnapshot`]
+/// stamped `as_of`. A figure Alpaca leaves out, or writes unreadably, is
+/// `None`. Positions and orders in an asset class or symbol stratwright does
+/// not model are left out.
+///
+/// Position quantities are signed by `side`, whichever sign Alpaca writes
+/// them with; `qty_available` is signed like `qty`.
+pub fn account_snapshot(
+    acct: &TradeAccount,
+    positions: &[AlpacaPosition],
+    orders: &[Order],
+    instruments: &Instruments,
+    as_of: Option<Timestamp>,
+) -> AccountSnapshot {
+    let money = |s: &Option<String>| s.as_deref().and_then(decimal).map(Money);
+    let mut out: Vec<AccountPosition> = positions
+        .iter()
+        .filter_map(|p| {
+            let id = instrument(&p.symbol, Class::of(&p.asset_class)?)?;
+            let sign = |q: Decimal| match p.side {
+                PositionSide::Short => -q.abs(),
+                _ => q,
+            };
+            let qty = sign(decimal(&p.qty)?);
+            Some(AccountPosition {
+                sym: instruments.lookup(&id),
+                id,
+                qty: Qty(qty),
+                qty_available: p
+                    .qty_available
+                    .as_deref()
+                    .and_then(decimal)
+                    .map(|q| Qty(sign(q.abs()))),
+                avg_entry_price: decimal(&p.avg_entry_price).map(Price),
+                current_price: p.current_price.as_deref().and_then(decimal).map(Price),
+                market_value: money(&p.market_value),
+                unrealized_pl: money(&p.unrealized_pl),
+                unrealized_plpc: p.unrealized_plpc.as_deref().and_then(decimal),
+            })
+        })
+        .collect();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    AccountSnapshot {
+        as_of,
+        cash: money(&acct.cash),
+        equity: money(&acct.equity),
+        last_equity: money(&acct.last_equity),
+        buying_power: money(&acct.buying_power),
+        options_buying_power: money(&acct.options_buying_power),
+        maintenance_margin: money(&acct.maintenance_margin),
+        positions: out,
+        orders: account_orders(orders, instruments),
+    }
+}
+
+/// Open orders as an account snapshot lists them: a multi-leg order as its
+/// legs, each under our id when the combo is ours, ordered by instrument
+/// then venue id.
+pub fn account_orders(orders: &[Order], instruments: &Instruments) -> Vec<AccountOrder> {
+    let mut out = vec![];
+    for o in orders {
+        match o.legs.as_deref() {
+            Some(legs) if !legs.is_empty() => {
+                let ours: Vec<(ClientOrderId, &Order)> = combo_legs(o).unwrap_or_default();
+                for leg in legs {
+                    let cid = ours
+                        .iter()
+                        .find(|(_, l)| std::ptr::eq(*l, leg))
+                        .map(|(c, _)| *c);
+                    out.extend(account_order(leg, cid, instruments));
+                }
+            }
+            _ => out.extend(account_order(o, None, instruments)),
+        }
+    }
+    out.sort_by(|a, b| (&a.id, &a.venue_id).cmp(&(&b.id, &b.venue_id)));
+    out
+}
+
+fn account_order(
+    o: &Order,
+    cid: Option<ClientOrderId>,
+    instruments: &Instruments,
+) -> Option<AccountOrder> {
+    use alpacars::trading::enums::PositionIntent as A;
+    use stratwright_core::{PositionIntent as P, VenueOrderStatus as S};
+    let sym = o.symbol.as_deref()?;
+    let class = match o.asset_class.as_ref().and_then(Class::of) {
+        Some(c) => c,
+        None if InstrumentId::parse_occ(sym).is_ok() => Class::Option,
+        None if sym.contains('/') => Class::Crypto,
+        None => Class::Equity,
+    };
+    let id = instrument(sym, class)?;
+    let side = match o.side.as_ref()? {
+        OrderSide::Buy => Side::Buy,
+        OrderSide::Sell => Side::Sell,
+        _ => return None,
+    };
+    let status = match &o.status {
+        OrderStatus::PendingNew => S::PendingNew,
+        OrderStatus::New => S::New,
+        OrderStatus::Accepted => S::Accepted,
+        OrderStatus::PartiallyFilled => S::PartiallyFilled,
+        OrderStatus::PendingReplace => S::PendingReplace,
+        OrderStatus::PendingCancel => S::PendingCancel,
+        OrderStatus::Held => S::Held,
+        OrderStatus::Filled => S::Filled,
+        OrderStatus::Canceled => S::Canceled,
+        OrderStatus::Expired => S::Expired,
+        OrderStatus::Rejected => S::Rejected,
+        OrderStatus::Replaced => S::Replaced,
+        OrderStatus::DoneForDay => S::DoneForDay,
+        other => S::Other(
+            serde_json::to_value(other)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_else(|| "unknown".into()),
+        ),
+    };
+    Some(AccountOrder {
+        venue_id: o.id.to_string(),
+        client_id: o.client_order_id.clone(),
+        cid: cid.or_else(|| parse_cid(&o.client_order_id)),
+        sym: instruments.lookup(&id),
+        id,
+        side,
+        // An intent Alpaca names but this build does not know reads as
+        // none given.
+        position_intent: match o.position_intent.as_ref() {
+            Some(A::BuyToOpen) => Some(P::BuyToOpen),
+            Some(A::BuyToClose) => Some(P::BuyToClose),
+            Some(A::SellToOpen) => Some(P::SellToOpen),
+            Some(A::SellToClose) => Some(P::SellToClose),
+            _ => None,
+        },
+        qty: o.qty.as_deref().and_then(decimal).map(Qty),
+        filled_qty: Qty(o
+            .filled_qty
+            .as_deref()
+            .and_then(decimal)
+            .unwrap_or_default()),
+        limit_price: o.limit_price.as_deref().and_then(decimal).map(Price),
+        status,
+    })
 }
 
 /// Option expiries, assignments and exercises among Alpaca account
@@ -1073,6 +1229,242 @@ mod tests {
         let q = &got[2];
         assert_eq!((q.ts, q.bid, q.ask), (None, 0.0, 0.0));
         assert_eq!((q.iv, q.open_interest), (Some(0.31), Some(0)));
+    }
+
+    fn alpaca_position(symbol: &str, class: &str, side: &str, qty: &str) -> serde_json::Value {
+        serde_json::json!({
+            "asset_id": "b28f4066-5c6d-479b-a2af-85dc1a8f16fb",
+            "symbol": symbol, "exchange": "", "asset_class": class,
+            "avg_entry_price": "1.25", "qty": qty, "side": side,
+            "market_value": "-250", "cost_basis": "250", "unrealized_pl": "12.5",
+            "unrealized_plpc": "0.05",
+            "current_price": "1.125", "qty_available": qty
+        })
+    }
+
+    #[test]
+    fn account_snapshots_sign_positions_by_side_and_skip_the_unmodelled() {
+        let acct: TradeAccount = serde_json::from_value(serde_json::json!({
+            "id": "11111111-1111-4111-8111-111111111111",
+            "account_number": "PA0MOCK", "status": "ACTIVE",
+            "cash": "98765.4321", "equity": "100000.5", "last_equity": "99000",
+            "buying_power": "197530.86", "options_buying_power": "90000",
+            "maintenance_margin": "1e3"
+        }))
+        .unwrap();
+        let positions: Vec<AlpacaPosition> = serde_json::from_value(serde_json::json!([
+            alpaca_position("SPY270115P00600000", "us_option", "short", "-2"),
+            // Some APIs write a short's quantity unsigned: the side decides.
+            alpaca_position("SPY270115P00590000", "us_option", "short", "3"),
+            alpaca_position("SPY", "us_equity", "long", "100"),
+            alpaca_position("BTC/USD", "crypto", "long", "0.00029925"),
+            alpaca_position("NOT AN OCC", "us_option", "long", "1"),
+            alpaca_position("ESZ6", "us_future", "long", "1"),
+        ]))
+        .unwrap();
+        let mut inst = Instruments::new();
+        let spy = inst.intern(stratwright_core::Instrument::with_defaults(
+            InstrumentId::equity("SPY"),
+        ));
+        let at = Some(Timestamp::from_secs(1_800_000_000));
+        let a = account_snapshot(&acct, &positions, &[], &inst, at);
+        assert_eq!(a.as_of, at);
+        assert_eq!(a.cash, Some(Money(dec!(98765.4321))));
+        assert_eq!(a.equity, Some(Money(dec!(100000.5))));
+        assert_eq!(a.last_equity, Some(Money(dec!(99000))));
+        assert_eq!(a.buying_power, Some(Money(dec!(197530.86))));
+        assert_eq!(a.options_buying_power, Some(Money(dec!(90000))));
+        assert_eq!(
+            a.maintenance_margin,
+            Some(Money(dec!(1000))),
+            "scientific notation"
+        );
+
+        let got: Vec<(String, Decimal, Option<Decimal>, Option<SymbolId>)> = a
+            .positions
+            .iter()
+            .map(|p| {
+                (
+                    symbol(&p.id).unwrap(),
+                    p.qty.0,
+                    p.qty_available.map(|q| q.0),
+                    p.sym,
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("SPY".to_string(), dec!(100), Some(dec!(100)), Some(spy)),
+                (
+                    "BTC/USD".to_string(),
+                    dec!(0.00029925),
+                    Some(dec!(0.00029925)),
+                    None
+                ),
+                (
+                    "SPY270115P00590000".to_string(),
+                    dec!(-3),
+                    Some(dec!(-3)),
+                    None
+                ),
+                (
+                    "SPY270115P00600000".to_string(),
+                    dec!(-2),
+                    Some(dec!(-2)),
+                    None
+                ),
+            ],
+            "ordered by instrument (equity, crypto, option); unparsed and unmodelled left out"
+        );
+        let p = &a.positions[0];
+        assert_eq!(p.avg_entry_price, Some(Price(dec!(1.25))));
+        assert_eq!(p.current_price, Some(Price(dec!(1.125))));
+        assert_eq!(p.market_value, Some(Money(dec!(-250))));
+        assert_eq!(p.unrealized_pl, Some(Money(dec!(12.5))));
+        assert_eq!(p.unrealized_plpc, Some(dec!(0.05)));
+
+        // What Alpaca leaves out, or writes unreadably, is None, never 0.
+        let mut gaps = acct;
+        gaps.cash = None;
+        gaps.equity = Some("n/a".into());
+        let mut pos = positions[2].clone();
+        pos.current_price = None;
+        pos.market_value = None;
+        pos.unrealized_pl = None;
+        pos.unrealized_plpc = None;
+        let a = account_snapshot(&gaps, &[pos], &[], &inst, None);
+        assert_eq!((a.cash, a.equity, a.as_of), (None, None, None));
+        assert_eq!(a.options_buying_power, Some(Money(dec!(90000))));
+        let p = &a.positions[0];
+        assert_eq!(
+            (
+                p.current_price,
+                p.market_value,
+                p.unrealized_pl,
+                p.unrealized_plpc
+            ),
+            (None, None, None, None)
+        );
+    }
+
+    fn alpaca_order(
+        id: &str,
+        cid: &str,
+        symbol: &str,
+        extra: serde_json::Value,
+    ) -> serde_json::Value {
+        let mut o = serde_json::json!({
+            "id": id, "client_order_id": cid, "symbol": symbol,
+            "order_class": "simple", "side": "buy", "time_in_force": "day",
+            "status": "new", "extended_hours": false, "qty": "1", "filled_qty": "0"
+        });
+        o.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        o
+    }
+
+    /// Open orders: ours recognized by id, others kept with their own;
+    /// statuses and intents carried as Alpaca names them; a combo of ours
+    /// listed as its legs under our leg ids.
+    #[test]
+    fn account_orders_keep_statuses_intents_and_combo_legs() {
+        let ours = ClientOrderId::from_random_bits(11);
+        let (l1, l2) = (
+            ClientOrderId::from_random_bits(21),
+            ClientOrderId::from_random_bits(22),
+        );
+        let low = "SPY261218P00590000";
+        let high = "SPY261218P00600000";
+        let orders: Vec<Order> = serde_json::from_value(serde_json::json!([
+            alpaca_order("00000000-0000-4000-8000-000000000003", "someone-else", "SPY",
+                serde_json::json!({"status": "pending_replace", "qty": null, "notional": "500"})),
+            alpaca_order("00000000-0000-4000-8000-000000000001", &render_cid(ours), high,
+                serde_json::json!({"asset_class": "us_option", "side": "sell", "status": "partially_filled",
+                    "qty": "3", "filled_qty": "1", "limit_price": "2.05", "position_intent": "sell_to_open"})),
+            alpaca_order("00000000-0000-4000-8000-000000000002", &render_combo(&[l1, l2]), "",
+                serde_json::json!({"order_class": "mleg", "symbol": null, "status": "accepted",
+                    "limit_price": "0.01", "legs": [
+                        alpaca_order("00000000-0000-4000-8000-000000000005", "leg-b", high,
+                            serde_json::json!({"side": "sell", "status": "accepted", "position_intent": "sell_to_close"})),
+                        alpaca_order("00000000-0000-4000-8000-000000000004", "leg-a", low,
+                            serde_json::json!({"status": "accepted", "position_intent": "buy_to_open"})),
+                    ]})),
+            alpaca_order("00000000-0000-4000-8000-000000000006", "x", "SPY",
+                serde_json::json!({"status": "calculated"})),
+            alpaca_order("00000000-0000-4000-8000-000000000007", "y", "SPY",
+                serde_json::json!({"status": "held", "side": "sideways"})),
+        ]))
+        .unwrap();
+        let mut inst = Instruments::new();
+        let hi = inst.intern(stratwright_core::Instrument::with_defaults(
+            InstrumentId::parse_occ(high).unwrap(),
+        ));
+        let got = account_orders(&orders, &inst);
+        use stratwright_core::{PositionIntent as P, VenueOrderStatus as S};
+        type Row = (String, Option<ClientOrderId>, Side, Option<P>, S);
+        let view: Vec<Row> = got
+            .iter()
+            .map(|o| {
+                (
+                    symbol(&o.id).unwrap(),
+                    o.cid,
+                    o.side,
+                    o.position_intent,
+                    o.status.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            view,
+            [
+                ("SPY".into(), None, Side::Buy, None, S::PendingReplace),
+                (
+                    "SPY".into(),
+                    None,
+                    Side::Buy,
+                    None,
+                    S::Other("calculated".into())
+                ),
+                (
+                    low.into(),
+                    Some(l1),
+                    Side::Buy,
+                    Some(P::BuyToOpen),
+                    S::Accepted
+                ),
+                (
+                    high.into(),
+                    Some(ours),
+                    Side::Sell,
+                    Some(P::SellToOpen),
+                    S::PartiallyFilled
+                ),
+                (
+                    high.into(),
+                    Some(l2),
+                    Side::Sell,
+                    Some(P::SellToClose),
+                    S::Accepted
+                ),
+            ],
+            "by instrument then venue id; a side Alpaca cannot name is left out"
+        );
+        let notional = &got[0];
+        assert_eq!(
+            (notional.qty, notional.client_id.as_str()),
+            (None, "someone-else")
+        );
+        let part = &got[3];
+        assert_eq!(part.sym, Some(hi));
+        assert_eq!(
+            (part.qty, part.filled_qty),
+            (Some(Qty(dec!(3))), Qty(dec!(1)))
+        );
+        assert_eq!(part.limit_price, Some(Price(dec!(2.05))));
+        assert_eq!(part.venue_id, "00000000-0000-4000-8000-000000000001");
+        assert!(part.status.is_working() && !got[0].status.is_working());
     }
 
     #[test]

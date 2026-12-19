@@ -21,6 +21,30 @@ use rust_decimal::Decimal;
 
 use crate::{AccountId, ClientOrderId, Money, Price, Qty, StrategyId, SymbolId, Timestamp};
 
+/// Whether an option order opens or closes a position, as venues that
+/// take it (Alpaca's `position_intent`) name it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PositionIntent {
+    BuyToOpen,
+    BuyToClose,
+    SellToOpen,
+    SellToClose,
+}
+
+impl PositionIntent {
+    pub fn side(self) -> Side {
+        match self {
+            Self::BuyToOpen | Self::BuyToClose => Side::Buy,
+            Self::SellToOpen | Self::SellToClose => Side::Sell,
+        }
+    }
+
+    pub fn is_close(self) -> bool {
+        matches!(self, Self::BuyToClose | Self::SellToClose)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Side {

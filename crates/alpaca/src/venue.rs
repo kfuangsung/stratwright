@@ -60,6 +60,9 @@ use crate::{
     map::{self, Class},
 };
 
+/// Alpaca's largest page of orders.
+const OPEN_ORDERS_PAGE: u32 = 500;
+
 /// The last check before an order leaves for the paper account.
 #[derive(Debug, Clone)]
 pub struct PaperGuard {
@@ -263,6 +266,45 @@ impl AlpacaVenue {
             None => TradingClient::new(&creds.key_id, &creds.secret, paper),
         }
         .map_err(|e| e.to_string())
+    }
+
+    /// The account, its positions and its open orders, fetched together;
+    /// a failure of any refuses the answer. Alpaca puts no time on them, so
+    /// the snapshot is stamped when the last of the three arrived.
+    async fn account(&self) -> DataPayload {
+        let req = GetOrdersRequest {
+            status: Some(QueryOrderStatus::Open),
+            limit: Some(OPEN_ORDERS_PAGE),
+            nested: Some(true),
+            ..GetOrdersRequest::default()
+        };
+        let (acct, positions, orders) = tokio::join!(
+            self.trading.get_account(),
+            self.trading.get_all_positions(),
+            self.trading.get_orders(Some(&req)),
+        );
+        #[allow(clippy::disallowed_methods)] // the live edge stamps the venue's answer
+        let as_of = Timestamp::from_jiff(jiff::Timestamp::now());
+        let (acct, positions, orders) = match (acct, positions, orders) {
+            (Ok(a), Ok(p), Ok(o)) => (a, p, o),
+            (Err(e), ..) | (_, Err(e), _) | (.., Err(e)) => {
+                return DataPayload::Error(format!("account: {e}"));
+            }
+        };
+        // A full page may not be all of them: refuse rather than under-count.
+        if orders.len() >= OPEN_ORDERS_PAGE as usize {
+            return DataPayload::Error(format!(
+                "account: {OPEN_ORDERS_PAGE} or more open orders, more than one page"
+            ));
+        }
+        let st = self.lock();
+        DataPayload::Account(map::account_snapshot(
+            &acct,
+            &positions,
+            &orders,
+            &st.instruments,
+            as_of,
+        ))
     }
 
     /// Open interest per OCC symbol for the contracts `r` asks for, from
@@ -1422,6 +1464,9 @@ impl Venue for AlpacaVenue {
                 (_, Err(e)) => DataPayload::Error(format!("open interest: {e}")),
             };
         }
+        if matches!(req, DataRequest::Account) {
+            return self.account().await;
+        }
         if let DataRequest::Bars {
             sym,
             timeframe_secs,
@@ -1520,7 +1565,7 @@ impl Venue for AlpacaVenue {
             .collect();
         let req = GetOrdersRequest {
             status: Some(QueryOrderStatus::Open),
-            limit: Some(500),
+            limit: Some(OPEN_ORDERS_PAGE),
             nested: Some(true),
             ..GetOrdersRequest::default()
         };

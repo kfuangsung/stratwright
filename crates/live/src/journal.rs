@@ -548,6 +548,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn account_replies_round_trip_exactly() {
+        use stratwright_core::{
+            AccountOrder, AccountPosition, AccountSnapshot, ClientOrderId, Money, PositionIntent,
+            Price, Qty, Side, VenueOrderStatus,
+        };
+        let d = |s: &str| s.parse::<rust_decimal::Decimal>().unwrap();
+        let order = |status, intent| AccountOrder {
+            venue_id: "61e69015-8549-4bfd-b9c3-01e75843f47d".into(),
+            client_id: "someone-else-7".into(),
+            cid: None,
+            id: put(),
+            sym: None,
+            side: Side::Buy,
+            position_intent: intent,
+            qty: None,
+            filled_qty: Qty(d("0")),
+            limit_price: Some(Price(d("0.05"))),
+            status,
+        };
+        let rec = data_line(DataPayload::Account(AccountSnapshot {
+            as_of: Some(Timestamp::from_nanos(1_797_628_499_131_954_740)),
+            cash: Some(Money(d("98765.4321"))),
+            equity: None,
+            last_equity: Some(Money(d("99000"))),
+            buying_power: None,
+            options_buying_power: Some(Money(d("-1.000000001"))),
+            maintenance_margin: Some(Money(d("0"))),
+            positions: vec![AccountPosition {
+                id: put(),
+                sym: Some(SymbolId(4)),
+                qty: Qty(d("-2")),
+                qty_available: Some(Qty(d("-2"))),
+                avg_entry_price: Some(Price(d("0.95"))),
+                current_price: None,
+                market_value: Some(Money(d("-90"))),
+                unrealized_pl: Some(Money(d("100.00"))),
+                unrealized_plpc: Some(d("0.5263157894736842105263157895")),
+            }],
+            orders: vec![
+                order(VenueOrderStatus::PendingReplace, None),
+                AccountOrder {
+                    cid: Some(ClientOrderId::from_random_bits(9)),
+                    qty: Some(Qty(d("1"))),
+                    ..order(
+                        VenueOrderStatus::Other("calculated".into()),
+                        Some(PositionIntent::BuyToClose),
+                    )
+                },
+            ],
+        }));
+        let back: Record = serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
+        assert_eq!(back, rec);
+    }
+
     /// Everything new survives the journal exactly, so a replay sees the
     /// same reply the live run did.
     #[test]

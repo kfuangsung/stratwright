@@ -739,7 +739,9 @@ fn session(mut cfg: PaperConfig, mode: Mode, path: PathBuf) -> Result<String, St
                     h.reports.clone(),
                     clock,
                 )
-                .with_fees(Box::new(stratwright_alpaca::AlpacaFees::default()));
+                .with_fees(Box::new(stratwright_alpaca::AlpacaFees::default()))
+                // The in-process account starts with the engine's budget.
+                .with_cash(Money(cfg.budget_usd));
                 let v = Arc::new(stratwright_live::DryRun::new(data.clone(), sim));
                 drive(engine, v, data, tasks, h, inputs, clock, lc, cfg, path, mode, startup).await
             }

@@ -131,4 +131,18 @@ fn exercise_and_assignment_reach_the_ledger() {
     );
     // Premium paid on the calls is realized at expiry; the put's is kept.
     assert_eq!(l.realized(), Money(dec!(-840) + dec!(300)));
+
+    // The venue booked the same fills and settlements: its books, which
+    // answer account requests, agree with the engine's ledger.
+    let book = done.bt.broker().book();
+    assert_eq!(book.cash(), l.cash());
+    assert_eq!(book.realized(), l.realized());
+    for sym in [SymbolId(1), SymbolId(2), SPY] {
+        assert_eq!(book.qty(sym), l.qty(sym), "{sym}");
+    }
+    assert_eq!(book.position(SPY).unwrap().avg_cost, Price(dec!(700)));
+    let a = done.bt.broker().account_snapshot(Timestamp::from_secs(0));
+    assert_eq!(a.cash, Some(l.cash()));
+    assert_eq!(a.positions.len(), 1, "only the delivered shares");
+    assert_eq!(a.positions[0].qty, Qty(dec!(200)));
 }
