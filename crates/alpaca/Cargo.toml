@@ -18,7 +18,7 @@ alpacars = "=0.11.0"
 # Alpaca order ids; same major as alpacars.
 uuid = "1"
 # Account activities come back as raw JSON.
-serde_json = "1"
+serde_json.workspace = true
 tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
 # Session times are Eastern: the tz database is bundled so results do not
 # depend on the host's zoneinfo.
@@ -26,7 +26,7 @@ jiff = { workspace = true, features = ["tzdb-bundle-always"] }
 
 [dev-dependencies]
 rust_decimal_macros.workspace = true
-serde_json = "1"
+serde_json.workspace = true
 stratwright-venue-tests.workspace = true
 # A stateful mock of Alpaca's REST API and trade-update stream for the kit.
 axum = { version = "0.8", features = ["ws"] }

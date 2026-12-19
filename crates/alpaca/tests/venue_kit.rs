@@ -354,6 +354,7 @@ async fn adapter(
         trading_url: Some(format!("http://{addr}")),
         trading_stream_url: Some(format!("ws://{addr}/stream")),
         market_data: false,
+        data_url: None,
         bar_adjustment: None,
     };
     let v = AlpacaVenue::connect_paper(creds(), cfg, instruments(), tx, h.market.clone())
@@ -451,6 +452,7 @@ async fn refuses_live_keys_and_non_paper_accounts() {
         trading_url: Some(format!("http://{addr}")),
         trading_stream_url: None,
         market_data: false,
+        data_url: None,
         bar_adjustment: None,
     };
     let e = AlpacaVenue::connect_paper(creds(), cfg, instruments(), tx, h.market.clone())
@@ -480,6 +482,7 @@ fn live_cfg(url: Option<String>) -> AdapterConfig {
         trading_url: url,
         trading_stream_url: None,
         market_data: false,
+        data_url: None,
         bar_adjustment: None,
     }
 }

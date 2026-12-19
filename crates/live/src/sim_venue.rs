@@ -181,7 +181,7 @@ impl Venue for SimVenue {
         match req {
             DataRequest::Quotes { syms } => DataPayload::Quotes(
                 syms.iter()
-                    .filter_map(|s| g.broker.latest_quote(*s))
+                    .filter_map(|s| g.broker.latest_quote_at(*s))
                     .collect(),
             ),
             DataRequest::Bars { .. } => DataPayload::Error("no bars".into()),

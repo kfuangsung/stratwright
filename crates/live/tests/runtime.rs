@@ -147,12 +147,15 @@ impl Venue for MockVenue {
         match req {
             DataRequest::Quotes { syms } => DataPayload::Quotes(
                 syms.iter()
-                    .map(|s| Quote {
-                        sym: *s,
-                        bid: self.px - 0.01,
-                        ask: self.px + 0.01,
-                        bid_size: 1.0,
-                        ask_size: 1.0,
+                    .map(|s| {
+                        let q = Quote {
+                            sym: *s,
+                            bid: self.px - 0.01,
+                            ask: self.px + 0.01,
+                            bid_size: 1.0,
+                            ask_size: 1.0,
+                        };
+                        stratwright_core::QuoteAt::new(q, None)
                     })
                     .collect(),
             ),

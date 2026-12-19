@@ -126,6 +126,7 @@ fn option_orders_reach_alpaca_and_are_canceled() {
             trading_url: None,
             trading_stream_url: None,
             market_data: true,
+            data_url: None,
             bar_adjustment: None,
         };
         // Refuses anything but a PA account.

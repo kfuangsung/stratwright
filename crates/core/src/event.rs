@@ -141,15 +141,50 @@ pub enum DataPayload {
     Bars(Vec<(crate::Timestamp, Bar)>),
     /// Quotes as of the request time, in request order; a symbol without a
     /// quote is left out.
-    Quotes(Vec<crate::Quote>),
+    Quotes(Vec<QuoteAt>),
     /// An option chain, ordered by expiry, right (puts first) and strike.
     /// The contracts are not registered: register the ones you trade.
     OptionChain(Vec<ChainQuote>),
     Error(String),
 }
 
+/// A quote in a `Quotes` reply, with the time the venue took it.
+///
+/// Journaled flat (the quote's fields, then `ts`), so a reply journaled
+/// before `ts` existed reads back with `ts: None`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct QuoteAt {
+    #[cfg_attr(feature = "serde", serde(flatten))]
+    pub quote: Quote,
+    /// When the venue took the quote; `None` when it does not say.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub ts: Option<Timestamp>,
+}
+
+impl QuoteAt {
+    pub fn new(quote: Quote, ts: Option<Timestamp>) -> Self {
+        Self { quote, ts }
+    }
+
+    /// Seconds from `ts` to `now`; `None` without a `ts`. Negative when the
+    /// venue's clock is ahead of `now`.
+    pub fn age_secs(&self, now: Timestamp) -> Option<f64> {
+        self.ts
+            .map(|t| (now.as_nanos() - t.as_nanos()) as f64 / 1e9)
+    }
+}
+
 /// One contract of an option chain with its latest quote. A side with no
 /// quote is 0.
+///
+/// `ts`, `iv`, `greeks` and `open_interest` are what the source reports
+/// (`None` when it reports nothing). They are journaled only when present,
+/// so a chain journaled before they existed reads back with all four
+/// `None`.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ChainQuote {
@@ -158,6 +193,66 @@ pub struct ChainQuote {
     pub ask: f64,
     pub bid_size: f64,
     pub ask_size: f64,
+    /// When the venue took the quote.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub ts: Option<Timestamp>,
+    /// Implied volatility, annualized (0.25 = 25 %).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub iv: Option<f64>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub greeks: Option<ChainGreeks>,
+    /// Open contracts at the source's latest count (for listed US options,
+    /// the previous session's).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub open_interest: Option<u64>,
+}
+
+impl ChainQuote {
+    /// A contract with only its quote: no time, IV, Greeks or open interest.
+    pub fn new(id: crate::InstrumentId, bid: f64, ask: f64, bid_size: f64, ask_size: f64) -> Self {
+        Self {
+            id,
+            bid,
+            ask,
+            bid_size,
+            ask_size,
+            ts: None,
+            iv: None,
+            greeks: None,
+            open_interest: None,
+        }
+    }
+
+    /// The midpoint, if both sides are quoted and not crossed.
+    pub fn mid(&self) -> Option<f64> {
+        (self.bid > 0.0 && self.ask >= self.bid).then(|| (self.bid + self.ask) / 2.0)
+    }
+}
+
+/// A contract's Greeks, in the units of `stratwright_options::bsm::Greeks`:
+/// per share, vega per 1.00 of volatility, theta per calendar year, rho per
+/// 1.00 of the interest rate. (Many feeds quote vega and rho per point and
+/// theta per day: 100, 100 and 365 times smaller.)
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ChainGreeks {
+    pub delta: f64,
+    pub gamma: f64,
+    pub vega: f64,
+    pub theta: f64,
+    pub rho: f64,
 }
 
 /// A message on the internal bus between strategies. In-process
@@ -182,6 +277,44 @@ impl fmt::Debug for CustomEvent {
 mod tests {
     use super::*;
     use crate::{SymbolId, TimerId, Timestamp};
+
+    #[test]
+    fn quote_age_is_from_the_venue_time() {
+        let q = Quote {
+            sym: SymbolId(0),
+            bid: 1.0,
+            ask: 1.1,
+            bid_size: 1.0,
+            ask_size: 1.0,
+        };
+        let t = Timestamp::from_secs(1_000);
+        let at = QuoteAt::new(q, Some(t));
+        assert_eq!(
+            at.age_secs(Timestamp::from_nanos(1_300_500_000_000)),
+            Some(300.5)
+        );
+        assert_eq!(
+            at.age_secs(Timestamp::from_secs(999)),
+            Some(-1.0),
+            "venue clock ahead"
+        );
+        assert_eq!(QuoteAt::new(q, None).age_secs(t), None);
+    }
+
+    #[test]
+    fn chain_quote_mid_needs_both_sides_uncrossed() {
+        let id = crate::InstrumentId::equity("X");
+        let q = |bid, ask| ChainQuote::new(id.clone(), bid, ask, 1.0, 1.0);
+        assert_eq!(q(1.0, 1.2).mid(), Some(1.1));
+        assert_eq!(q(1.0, 1.0).mid(), Some(1.0));
+        assert_eq!(q(0.0, 0.05).mid(), None, "no bid");
+        assert_eq!(q(1.2, 1.0).mid(), None, "crossed");
+        let n = q(1.0, 1.2);
+        assert_eq!(
+            (n.ts, n.iv, n.greeks, n.open_interest),
+            (None, None, None, None)
+        );
+    }
 
     #[test]
     fn priorities_follow_the_design_order() {

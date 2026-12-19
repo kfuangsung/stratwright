@@ -251,6 +251,7 @@ async fn adapter(
         trading_url: Some(format!("http://{addr}")),
         trading_stream_url: Some(format!("ws://{addr}/stream")),
         market_data: false,
+        data_url: None,
         bar_adjustment: None,
     };
     let v = AlpacaVenue::connect_paper(

@@ -1,22 +1,22 @@
 //! Pure translations between stratwright and Alpaca's wire types. No IO, so
 //! every rule here is unit-tested.
 
-use std::str::FromStr;
+use std::{collections::BTreeMap, str::FromStr};
 
 use alpacars::{
-    data::models::OptionsSnapshot,
+    data::models::{OptionsGreeks, OptionsSnapshot},
     error::AlpacaError,
     trading::{
         enums::{OrderSide, OrderStatus, OrderType, TimeInForce, TradeEvent},
-        models::{Order, TradeUpdate},
+        models::{OptionContract, Order, TradeUpdate},
         requests::{OptionLegRequest, OrderRequest},
     },
 };
-use rust_decimal::Decimal;
+use rust_decimal::{Decimal, prelude::ToPrimitive};
 use stratwright_core::{
-    AccountEvent, ChainQuote, ChainRequest, ClientOrderId, ExpiryKind, Fill, InstrumentId,
-    Instruments, Money, OrderIntent, OrderKind, OrderUpdate, Price, Qty, RejectReason, Side,
-    TimeInForce as Tif,
+    AccountEvent, ChainGreeks, ChainQuote, ChainRequest, ClientOrderId, ExpiryKind, Fill,
+    InstrumentId, Instruments, Money, OrderIntent, OrderKind, OrderUpdate, Price, Qty,
+    RejectReason, Side, TimeInForce as Tif, Timestamp,
 };
 use stratwright_live::{OrderState, VenueError, parse_cid, render_cid};
 
@@ -458,9 +458,14 @@ pub fn trade_update(
 /// An option-chain answer from Alpaca's chain snapshots: the contracts
 /// `req` asks for, sorted (expiry, right, strike), with 0 for a missing
 /// quote side. Symbols that do not parse as OCC are left out.
+///
+/// Each contract also carries the snapshot's quote time, implied volatility
+/// and Greeks (see [`chain_greeks`]), and its count in `open_interest`
+/// (keyed by OCC symbol; see [`open_interest`]).
 pub fn chain_quotes<'a>(
     req: &ChainRequest,
     snapshots: impl IntoIterator<Item = &'a OptionsSnapshot>,
+    open_interest: &BTreeMap<String, u64>,
 ) -> Vec<ChainQuote> {
     let mut out: Vec<ChainQuote> = snapshots
         .into_iter()
@@ -469,17 +474,57 @@ pub fn chain_quotes<'a>(
             req.matches(&id).then(|| {
                 let q = s.latest_quote.as_ref();
                 ChainQuote {
-                    id,
-                    bid: q.map_or(0.0, |q| q.bid_price),
-                    ask: q.map_or(0.0, |q| q.ask_price),
-                    bid_size: q.map_or(0.0, |q| q.bid_size),
-                    ask_size: q.map_or(0.0, |q| q.ask_size),
+                    ts: q.and_then(|q| Timestamp::from_jiff(q.timestamp)),
+                    iv: s.implied_volatility.filter(|v| v.is_finite() && *v > 0.0),
+                    greeks: s.greeks.as_ref().and_then(chain_greeks),
+                    open_interest: open_interest.get(&s.symbol).copied(),
+                    ..ChainQuote::new(
+                        id,
+                        q.map_or(0.0, |q| q.bid_price),
+                        q.map_or(0.0, |q| q.ask_price),
+                        q.map_or(0.0, |q| q.bid_size),
+                        q.map_or(0.0, |q| q.ask_size),
+                    )
                 }
             })
         })
         .collect();
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
+}
+
+/// Alpaca's snapshot Greeks in [`ChainGreeks`] units. Alpaca quotes vega and
+/// rho per point (0.01) and theta per calendar day, so they are scaled by
+/// 100, 100 and 365. `None` unless all five are present and finite.
+pub fn chain_greeks(g: &OptionsGreeks) -> Option<ChainGreeks> {
+    let ok = |x: Option<f64>| x.filter(|x| x.is_finite());
+    Some(ChainGreeks {
+        delta: ok(g.delta)?,
+        gamma: ok(g.gamma)?,
+        vega: ok(g.vega)? * 100.0,
+        theta: ok(g.theta)? * 365.0,
+        rho: ok(g.rho)? * 100.0,
+    })
+}
+
+/// Adds each contract's open interest (Alpaca sends it as a string) to
+/// `out`, keyed by OCC symbol. A contract with no count, or one that does
+/// not parse as a whole number, is left out.
+pub fn open_interest(out: &mut BTreeMap<String, u64>, contracts: &[OptionContract]) {
+    for c in contracts {
+        let n = c.open_interest.as_deref().and_then(|s| {
+            let s = s.trim();
+            s.parse::<u64>().ok().or_else(|| {
+                Decimal::from_str(s)
+                    .ok()
+                    .filter(|d| d.fract().is_zero())?
+                    .to_u64()
+            })
+        });
+        if let Some(n) = n {
+            out.insert(c.symbol.clone(), n);
+        }
+    }
 }
 
 /// Option expiries, assignments and exercises among Alpaca account
@@ -941,7 +986,7 @@ mod tests {
             strike_min: Some(Price(dec!(500))),
             strike_max: None,
         };
-        let got = chain_quotes(&req, &snaps);
+        let got = chain_quotes(&req, &snaps, &BTreeMap::new());
         let names: Vec<String> = got.iter().map(|q| q.id.to_occ().unwrap()).collect();
         assert_eq!(
             names,
@@ -958,7 +1003,116 @@ mod tests {
             right: Some(stratwright_core::Right::Call),
             ..req
         };
-        assert_eq!(chain_quotes(&calls, &snaps).len(), 2);
+        assert_eq!(chain_quotes(&calls, &snaps, &BTreeMap::new()).len(), 2);
+        assert!(
+            got.iter()
+                .all(|q| q.iv.is_none() && q.greeks.is_none() && q.open_interest.is_none()),
+            "nothing reported, nothing invented"
+        );
+    }
+
+    /// A real snapshot's shape (a SPY put, Dec 2026): quote time, IV and
+    /// Greeks come through, Greeks rescaled from Alpaca's per-point and
+    /// per-day units; open interest is joined by symbol.
+    #[test]
+    fn chain_quotes_carry_time_iv_greeks_and_open_interest() {
+        let snaps: Vec<OptionsSnapshot> = serde_json::from_str(
+            r#"[
+              {"symbol": "SPY270115P00600000",
+               "latestQuote": {"t": "2026-12-18T21:14:59.13195474Z", "bp": 0.45, "ap": 0.46,
+                               "bs": 256, "as": 164},
+               "greeks": {"delta": -0.0176, "gamma": 0.0006, "rho": -0.0098,
+                          "theta": -0.0542, "vega": 0.086},
+               "impliedVolatility": 0.3495},
+              {"symbol": "SPY270115P00605000",
+               "latestQuote": {"t": "2026-12-18T21:14:00Z", "bp": 0.5, "ap": 0.52,
+                               "bs": 1, "as": 1},
+               "greeks": {"delta": -0.02, "gamma": 0.0007, "theta": -0.06, "vega": 0.09},
+               "impliedVolatility": 0.0},
+              {"symbol": "SPY270115P00610000", "impliedVolatility": 0.31}
+            ]"#,
+        )
+        .unwrap();
+        let req = ChainRequest {
+            underlying: "SPY".into(),
+            expiry_from: jiff::civil::date(2027, 1, 15),
+            expiry_to: jiff::civil::date(2027, 1, 15),
+            right: None,
+            strike_min: None,
+            strike_max: None,
+        };
+        let oi = BTreeMap::from([
+            ("SPY270115P00600000".to_string(), 62_378),
+            ("SPY270115P00610000".to_string(), 0),
+            ("SPY270115C00600000".to_string(), 5),
+        ]);
+        let got = chain_quotes(&req, &snaps, &oi);
+        assert_eq!(got.len(), 3);
+
+        let q = &got[0];
+        let t: jiff::Timestamp = "2026-12-18T21:14:59.13195474Z".parse().unwrap();
+        assert_eq!(q.ts, Timestamp::from_jiff(t));
+        assert_eq!(q.iv, Some(0.3495));
+        assert_eq!(q.open_interest, Some(62_378));
+        let g = q.greeks.expect("all five Greeks");
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
+        assert!(close(g.delta, -0.0176) && close(g.gamma, 0.0006), "{g:?}");
+        assert!(close(g.vega, 8.6), "vega per 1.00 of vol: {g:?}");
+        assert!(close(g.theta, -0.0542 * 365.0), "theta per year: {g:?}");
+        assert!(close(g.rho, -0.98), "rho per 1.00 of rate: {g:?}");
+
+        // No rho: no Greeks rather than a made-up one. An IV of 0 is no IV.
+        // Not on the contract list: no open interest.
+        assert_eq!(
+            (got[1].greeks, got[1].iv, got[1].open_interest),
+            (None, None, None)
+        );
+        assert!(got[1].ts.is_some());
+
+        // No quote: no time, zero sides, but IV and a zero count survive.
+        let q = &got[2];
+        assert_eq!((q.ts, q.bid, q.ask), (None, 0.0, 0.0));
+        assert_eq!((q.iv, q.open_interest), (Some(0.31), Some(0)));
+    }
+
+    #[test]
+    fn open_interest_parses_whole_counts_only() {
+        let contracts: Vec<OptionContract> = serde_json::from_value(serde_json::json!([
+            {"id": "acaec088-fd96-4d16-9111-1bd96006378b", "symbol": "A", "open_interest": "62378"},
+            {"id": "acaec088-fd96-4d16-9111-1bd96006378c", "symbol": "B", "open_interest": " 7 "},
+            {"id": "acaec088-fd96-4d16-9111-1bd96006378d", "symbol": "C", "open_interest": "12.0"},
+            {"id": "acaec088-fd96-4d16-9111-1bd96006378e", "symbol": "D", "open_interest": "12.5"},
+            {"id": "acaec088-fd96-4d16-9111-1bd96006378f", "symbol": "E", "open_interest": "-3"},
+            {"id": "acaec088-fd96-4d16-9111-1bd963063790", "symbol": "F", "open_interest": "n/a"},
+            {"id": "acaec088-fd96-4d16-9111-1bd963063791", "symbol": "G"}
+        ]))
+        .unwrap();
+        let mut out = BTreeMap::from([("Z".to_string(), 1)]);
+        open_interest(&mut out, &contracts);
+        assert_eq!(
+            out,
+            BTreeMap::from([
+                ("A".to_string(), 62_378),
+                ("B".to_string(), 7),
+                ("C".to_string(), 12),
+                ("Z".to_string(), 1),
+            ])
+        );
+    }
+
+    #[test]
+    fn chain_greeks_need_all_five_and_finite() {
+        let g = |v: serde_json::Value| -> OptionsGreeks { serde_json::from_value(v).unwrap() };
+        let full = serde_json::json!({"delta": 0.5, "gamma": 0.01, "rho": 0.02, "theta": -0.1, "vega": 0.2});
+        let c = chain_greeks(&g(full.clone())).unwrap();
+        assert_eq!(c.delta, 0.5);
+        assert!((c.vega - 20.0).abs() < 1e-12 && (c.rho - 2.0).abs() < 1e-12);
+        assert!((c.theta + 36.5).abs() < 1e-12);
+        for k in ["delta", "gamma", "rho", "theta", "vega"] {
+            let mut v = full.clone();
+            v.as_object_mut().unwrap().remove(k);
+            assert_eq!(chain_greeks(&g(v)), None, "missing {k}");
+        }
     }
 
     #[test]

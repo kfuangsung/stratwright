@@ -7,6 +7,44 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ## [Unreleased]
 
+### Added
+
+- **Option chains carry the source's IV, Greeks, open interest and quote
+  time.** `ChainQuote` gains `ts`, `iv`, `greeks` (`ChainGreeks`) and
+  `open_interest`, each `None` when the source reports nothing.
+  - Live (Alpaca): IV and Greeks from the option snapshots, open interest
+    from the trading API's contract list, fetched alongside them and
+    paged. If either call fails, the whole chain is refused, never
+    answered with fields missing. Alpaca's per-point vega and rho and
+    per-day theta are rescaled to `bsm::Greeks` units (per 1.00 of vol,
+    per year, per 1.00 of rate).
+  - Backtests (`ModelChain`): the model's volatility and its
+    Black-Scholes Greeks, the time of asking, and no open interest.
+- **`Quotes` replies carry the venue's quote time.** `DataPayload::Quotes`
+  holds `QuoteAt { quote, ts }`, with `QuoteAt::age_secs`. Live, `ts` is
+  Alpaca's quote time; in backtests, when SimBroker received the quote.
+- `bsm::Greeks::rho`, `ChainQuote::new` and `ChainQuote::mid`.
+
+### Changed
+
+- **Breaking:** `DataPayload::Quotes` holds `Vec<QuoteAt>`, not
+  `Vec<Quote>`. Journals written before this still replay: the old shape
+  reads as `ts: None`, and a reply with no new fields is written in the
+  old shape.
+- `bsm::implied_vol` uses Newton steps inside a bisection bracket: about
+  5× faster on a typical chain (4 to 6 evaluations instead of about 33),
+  and more accurate. `bsm::price` no longer computes the Greeks.
+- Alpaca chain requests fetch 1,000 snapshots per page instead of 100: a
+  1,700-contract chain went from 6.2 s to 2.8 s on paper.
+
+### Fixed
+
+- **Journals now read back the exact floats they wrote.** serde_json's
+  default float parser is off by one bit for about one 17-digit float in
+  ten, so a replay could see different numbers from the live run it
+  replays. The workspace now builds serde_json with `float_roundtrip`, and
+  a property test checks that floats come back bit for bit.
+
 ## [0.1.0] - 2026-12-11
 
 The first public release. Read [DISCLAIMER](DISCLAIMER.md) before using it:

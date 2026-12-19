@@ -29,7 +29,7 @@ pyo3 = { version = "0.30", features = ["rust_decimal", "auto-initialize"] }
 stratwright-strategies.workspace = true
 rust_decimal_macros.workspace = true
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json.workspace = true
 rand_chacha.workspace = true
 rand_core.workspace = true
 

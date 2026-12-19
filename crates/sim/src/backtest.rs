@@ -158,7 +158,7 @@ impl Backtest {
                         .unwrap_or_else(|| match request {
                             DataRequest::Quotes { syms } => DataPayload::Quotes(
                                 syms.iter()
-                                    .filter_map(|s| self.broker.latest_quote(*s))
+                                    .filter_map(|s| self.broker.latest_quote_at(*s))
                                     .collect(),
                             ),
                             _ => DataPayload::Error(

@@ -182,6 +182,16 @@ fn chain_request_pick_by_delta_buy_and_settle() {
         "{} vs {want}",
         row.iv.unwrap()
     );
+    // The chain itself carries the model's volatility (at the spot of the
+    // moment, near 600) and Greeks, which agree with what annotate
+    // recovers from the mid.
+    let src = &row.quote;
+    assert!((src.iv.unwrap() - want).abs() < 1e-3);
+    assert!((src.iv.unwrap() - row.iv.unwrap()).abs() < 1e-3);
+    let g = src.greeks.unwrap();
+    assert!((g.delta - delta).abs() < 1e-3, "{} vs {delta}", g.delta);
+    assert!((g.vega - row.greeks.unwrap().vega).abs() < 1e-2);
+    assert!(src.ts.is_some() && src.open_interest.is_none());
     assert!(s.bought && s.settled);
     let l = done.bt.engine().ledger();
     assert_eq!(l.qty(sym), Qty::ZERO, "settled at expiry");

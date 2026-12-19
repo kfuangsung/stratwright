@@ -358,9 +358,137 @@ pub fn replay(
 
 #[cfg(test)]
 mod tests {
-    use stratwright_core::{Decision, Field, StrategyId};
+    use stratwright_core::{
+        ChainGreeks, ChainQuote, Decision, Field, InstrumentId, QuoteAt, StrategyId, SymbolId,
+    };
 
     use super::*;
+
+    fn data_line(payload: DataPayload) -> Record {
+        Record::In {
+            ts: Timestamp::from_secs(1_800_000_000),
+            input: Input::Data {
+                req: RequestId(7),
+                payload,
+            },
+        }
+    }
+
+    fn put() -> InstrumentId {
+        InstrumentId::parse_occ("SPY270115P00600000").unwrap()
+    }
+
+    /// Quote and chain replies journaled before quote times, IV, Greeks and
+    /// open interest existed still read, with those `None`; and a reply
+    /// with none of them is written in exactly the old shape.
+    #[test]
+    fn data_replies_journaled_before_the_new_fields_still_read() {
+        let old_quotes = r#"{"r":"in","ts":1800000000000000000,"input":{"k":"data","v":{"req":7,"payload":{"Quotes":[{"sym":3,"bid":1.5,"ask":1.75,"bid_size":2.0,"ask_size":4.0}]}}}}"#;
+        let q = stratwright_core::Quote {
+            sym: SymbolId(3),
+            bid: 1.5,
+            ask: 1.75,
+            bid_size: 2.0,
+            ask_size: 4.0,
+        };
+        let rec = data_line(DataPayload::Quotes(vec![QuoteAt::new(q, None)]));
+        assert_eq!(serde_json::from_str::<Record>(old_quotes).unwrap(), rec);
+        assert_eq!(serde_json::to_string(&rec).unwrap(), old_quotes);
+
+        let id = serde_json::to_value(put()).unwrap();
+        let old_chain = serde_json::json!({"r": "in", "ts": 1_800_000_000_000_000_000_i64,
+        "input": {"k": "data", "v": {"req": 7, "payload": {"OptionChain": [
+            {"id": id, "bid": 0.45, "ask": 0.46, "bid_size": 256.0, "ask_size": 164.0}
+        ]}}}});
+        let rec = data_line(DataPayload::OptionChain(vec![ChainQuote::new(
+            put(),
+            0.45,
+            0.46,
+            256.0,
+            164.0,
+        )]));
+        assert_eq!(
+            serde_json::from_value::<Record>(old_chain.clone()).unwrap(),
+            rec
+        );
+        assert_eq!(serde_json::to_value(&rec).unwrap(), old_chain);
+    }
+
+    proptest::proptest! {
+        /// Any finite market data reads back bit for bit: a replay must see
+        /// the numbers the live run saw.
+        #[test]
+        fn floats_read_back_bit_for_bit(
+            bid in proptest::num::f64::NORMAL | proptest::num::f64::SUBNORMAL | proptest::num::f64::ZERO,
+            ask in proptest::num::f64::NORMAL,
+            iv in proptest::num::f64::POSITIVE,
+            theta in proptest::num::f64::NORMAL,
+        ) {
+            let q = stratwright_core::Quote { sym: SymbolId(1), bid, ask, bid_size: iv, ask_size: theta };
+            let rec = data_line(DataPayload::Quotes(vec![QuoteAt::new(q, None)]));
+            let back: Record = serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
+            let Record::In { input: Input::Data { payload: DataPayload::Quotes(b), .. }, .. } = back else {
+                panic!("shape");
+            };
+            let b = b[0].quote;
+            proptest::prop_assert_eq!(
+                [b.bid, b.ask, b.bid_size, b.ask_size].map(f64::to_bits),
+                [bid, ask, iv, theta].map(f64::to_bits)
+            );
+            let g = ChainGreeks { delta: bid, gamma: ask, vega: iv, theta, rho: -theta };
+            let c = ChainQuote { iv: Some(iv), greeks: Some(g), ..ChainQuote::new(put(), bid, ask, 1.0, 1.0) };
+            let back: ChainQuote = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+            proptest::prop_assert_eq!(back.greeks.map(|g| [g.delta, g.gamma, g.vega, g.theta, g.rho].map(f64::to_bits)),
+                Some([bid, ask, iv, theta, -theta].map(f64::to_bits)));
+        }
+    }
+
+    /// Everything new survives the journal exactly, so a replay sees the
+    /// same reply the live run did.
+    #[test]
+    fn quote_times_iv_greeks_and_open_interest_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        let t = Timestamp::from_nanos(1_797_628_499_131_954_740);
+        let q = stratwright_core::Quote {
+            sym: SymbolId(3),
+            bid: 0.1 + 0.2,
+            ask: 1.0 / 3.0,
+            bid_size: 1.0,
+            ask_size: 2.0,
+        };
+        let recs = vec![
+            data_line(DataPayload::Quotes(vec![
+                QuoteAt::new(q, Some(t)),
+                QuoteAt::new(q, None),
+            ])),
+            data_line(DataPayload::OptionChain(vec![
+                ChainQuote {
+                    ts: Some(t),
+                    iv: Some(0.3495),
+                    greeks: Some(ChainGreeks {
+                        delta: -0.0176,
+                        gamma: 0.0006,
+                        vega: 8.6,
+                        theta: -0.0542 * 365.0,
+                        rho: -0.98,
+                    }),
+                    open_interest: Some(62_378),
+                    ..ChainQuote::new(put(), 0.45, 0.46, 256.0, 164.0)
+                },
+                ChainQuote {
+                    open_interest: Some(0),
+                    ..ChainQuote::new(put(), 0.0, 0.0, 0.0, 0.0)
+                },
+            ])),
+        ];
+        let mut j = Journal::open(&path, None).unwrap();
+        for r in &recs {
+            j.write(r).unwrap();
+        }
+        drop(j);
+        assert_eq!(read(&path).unwrap(), recs);
+    }
 
     #[test]
     fn decisions_round_trip_through_the_journal() {

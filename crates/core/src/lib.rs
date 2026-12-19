@@ -28,8 +28,8 @@ pub use command::{
     ChainRequest, ComboIntent, ComboLeg, Command, DataRequest, Decision, Field, LogLevel, Timer,
 };
 pub use event::{
-    ChainQuote, ConfigChange, CustomEvent, DataEvent, DataPayload, Event, EventKind, OrderEvent,
-    SessionEvent, SessionPhase, TimerEvent,
+    ChainGreeks, ChainQuote, ConfigChange, CustomEvent, DataEvent, DataPayload, Event, EventKind,
+    OrderEvent, QuoteAt, SessionEvent, SessionPhase, TimerEvent,
 };
 pub use feed::{Feed, SliceFeed, VecFeed};
 pub use ids::{

@@ -37,6 +37,10 @@ jiff = { version = "1", default-features = false, features = ["std"] }
 rand_chacha = "0.9"
 rand_core = "0.9"
 indexmap = "2"
+# Journals and decision files must read back the exact f64 written: without
+# float_roundtrip, serde_json may parse a 17-digit float one bit off, and a
+# replay would see different numbers from the run it replays.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 proptest = "1"
 
 [workspace.lints.rust]

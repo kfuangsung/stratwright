@@ -4,7 +4,9 @@
 //! half-spread around them. Bids never go below zero, so every quote is one
 //! a venue could show.
 //!
-//! It answers `DataRequest::OptionChain` for its underlying, and quotes the
+//! It answers `DataRequest::OptionChain` for its underlying (each contract
+//! with the model's volatility as its IV, the Black-Scholes Greeks there,
+//! the time of asking as its quote time, and no open interest), and quotes the
 //! contracts strategies subscribe to whenever the underlying trades, so
 //! SimBroker can fill them. Spot is the underlying's latest bar close,
 //! trade or quote mid, as of the event being delivered.
@@ -13,8 +15,8 @@ use std::collections::BTreeSet;
 
 use jiff::{ToSpan, civil::Date};
 use stratwright_core::{
-    ChainQuote, ChainRequest, DataPayload, DataRequest, Event, EventKind, InstrumentId,
-    Instruments, Price, Quote, SymbolId, Timestamp,
+    ChainGreeks, ChainQuote, ChainRequest, DataPayload, DataRequest, Event, EventKind,
+    InstrumentId, Instruments, Price, Quote, SymbolId, Timestamp,
 };
 use stratwright_options::{bsm, chain::time_to_expiry, listing};
 
@@ -66,6 +68,32 @@ impl ChainModel {
 
     /// `(bid, ask)` for one contract at `now`, or `None` once expired.
     pub fn quote(&self, id: &InstrumentId, spot: f64, now: Timestamp) -> Option<(f64, f64)> {
+        let (right, k, t, vol) = self.inputs(id, spot, now)?;
+        Some(self.touch(bsm::price(right, spot, k, t, self.rate, self.div, vol)))
+    }
+
+    /// [`ChainModel::quote`] with the volatility it was priced at and the
+    /// Greeks there, from one Black-Scholes evaluation. The quote is the
+    /// same, bit for bit.
+    pub fn quote_greeks(
+        &self,
+        id: &InstrumentId,
+        spot: f64,
+        now: Timestamp,
+    ) -> Option<((f64, f64), f64, bsm::Greeks)> {
+        let (right, k, t, vol) = self.inputs(id, spot, now)?;
+        let g = bsm::greeks(right, spot, k, t, self.rate, self.div, vol);
+        Some((self.touch(g.price), vol, g))
+    }
+
+    /// `(right, strike, years to expiry, volatility)`, or `None` for a
+    /// non-option, an expired contract or a bad spot.
+    fn inputs(
+        &self,
+        id: &InstrumentId,
+        spot: f64,
+        now: Timestamp,
+    ) -> Option<(stratwright_core::Right, f64, f64, f64)> {
         let InstrumentId::EquityOption {
             expiry,
             right,
@@ -80,9 +108,12 @@ impl ChainModel {
         if t <= 0.0 || !(spot.is_finite() && spot > 0.0) {
             return None;
         }
-        let px = bsm::price(*right, spot, k, t, self.rate, self.div, self.vol(spot, k));
+        Some((*right, k, t, self.vol(spot, k)))
+    }
+
+    fn touch(&self, px: f64) -> (f64, f64) {
         let half = self.half_spread_abs.max(self.half_spread_frac * px);
-        Some(((px - half).max(0.0), px + half))
+        ((px - half).max(0.0), px + half)
     }
 }
 
@@ -146,13 +177,20 @@ impl ModelChain {
                     if !req.matches(&id) {
                         continue;
                     }
-                    if let Some((bid, ask)) = self.model.quote(&id, spot, now) {
+                    if let Some(((bid, ask), vol, g)) = self.model.quote_greeks(&id, spot, now) {
                         out.push(ChainQuote {
-                            id,
-                            bid,
-                            ask,
-                            bid_size: 10.0,
-                            ask_size: 10.0,
+                            ts: Some(now),
+                            iv: Some(vol),
+                            greeks: Some(ChainGreeks {
+                                delta: g.delta,
+                                gamma: g.gamma,
+                                vega: g.vega,
+                                theta: g.theta,
+                                rho: g.rho,
+                            }),
+                            // No open interest is modelled.
+                            open_interest: None,
+                            ..ChainQuote::new(id, bid, ask, 10.0, 10.0)
                         });
                     }
                 }
@@ -224,5 +262,97 @@ impl DataProvider for ModelChain {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use stratwright_core::Right;
+
+    use super::*;
+
+    fn contract(right: Right, strike: i64, expiry: Date) -> InstrumentId {
+        InstrumentId::EquityOption {
+            underlying: "SPY".into(),
+            expiry,
+            right,
+            strike: Price(rust_decimal::Decimal::from(strike)),
+        }
+    }
+
+    /// Monday 2026-01-05 15:00 UTC.
+    fn monday() -> Timestamp {
+        Timestamp::from_secs(1_767_625_200)
+    }
+
+    #[test]
+    fn quote_greeks_quotes_exactly_what_quote_does() {
+        let m = ChainModel::default();
+        let friday = jiff::civil::date(2026, 1, 16);
+        for right in [Right::Put, Right::Call] {
+            for k in [450, 590, 600, 610, 780] {
+                let id = contract(right, k, friday);
+                let (q, vol, g) = m.quote_greeks(&id, 600.0, monday()).unwrap();
+                let plain = m.quote(&id, 600.0, monday()).unwrap();
+                assert_eq!(
+                    (q.0.to_bits(), q.1.to_bits()),
+                    (plain.0.to_bits(), plain.1.to_bits())
+                );
+                assert_eq!(vol, m.vol(600.0, k as f64));
+                let t = time_to_expiry(monday(), friday);
+                let want = bsm::greeks(right, 600.0, k as f64, t, m.rate, m.div, vol);
+                assert_eq!(g, want);
+            }
+        }
+        let expired = contract(Right::Put, 600, jiff::civil::date(2026, 1, 2));
+        assert_eq!(m.quote_greeks(&expired, 600.0, monday()), None);
+        assert_eq!(
+            m.quote_greeks(&InstrumentId::equity("SPY"), 600.0, monday()),
+            None
+        );
+        let id = contract(Right::Put, 600, friday);
+        assert_eq!(m.quote_greeks(&id, f64::NAN, monday()), None);
+    }
+
+    /// Chain answers carry the model's IV and Greeks, the time of asking,
+    /// and no open interest: nothing a backtest cannot know.
+    #[test]
+    fn chain_answers_carry_model_iv_greeks_and_the_time_of_asking() {
+        let m = ChainModel::default();
+        let mut chain = ModelChain::new("SPY", m);
+        chain.spot = Some(600.0);
+        let req = ChainRequest {
+            underlying: "SPY".into(),
+            expiry_from: jiff::civil::date(2026, 1, 5),
+            expiry_to: jiff::civil::date(2026, 1, 16),
+            right: Some(Right::Put),
+            strike_min: Some(Price(rust_decimal::Decimal::from(590))),
+            strike_max: Some(Price(rust_decimal::Decimal::from(600))),
+        };
+        let Some(DataPayload::OptionChain(c)) = chain.answer(
+            monday(),
+            &DataRequest::OptionChain(req),
+            &Instruments::new(),
+        ) else {
+            panic!("no chain");
+        };
+        assert!(!c.is_empty());
+        for q in &c {
+            let InstrumentId::EquityOption { strike, expiry, .. } = &q.id else {
+                panic!();
+            };
+            let k = rust_decimal::prelude::ToPrimitive::to_f64(&strike.0).unwrap();
+            assert_eq!(q.ts, Some(monday()));
+            assert_eq!(q.iv, Some(m.vol(600.0, k)));
+            assert_eq!(q.open_interest, None);
+            let g = q.greeks.unwrap();
+            let t = time_to_expiry(monday(), *expiry);
+            let want = bsm::greeks(Right::Put, 600.0, k, t, m.rate, m.div, m.vol(600.0, k));
+            assert_eq!(
+                (g.delta, g.gamma, g.vega, g.theta, g.rho),
+                (want.delta, want.gamma, want.vega, want.theta, want.rho)
+            );
+            assert_eq!(Some((q.bid, q.ask)), m.quote(&q.id, 600.0, monday()));
+        }
     }
 }

@@ -38,15 +38,17 @@ use alpacars::{
         TradingClient,
         enums::{ContractType, QueryOrderStatus},
         models::Order,
-        requests::{GetOrderByIdRequest, GetOrdersRequest, ReplaceOrderRequest},
+        requests::{
+            GetOptionContractsRequest, GetOrderByIdRequest, GetOrdersRequest, ReplaceOrderRequest,
+        },
         stream::TradingStream,
     },
 };
 use rust_decimal::Decimal;
 use stratwright_core::{
     AssetClass, ClientOrderId, Command, DataPayload, DataRequest, EventKind, Instrument,
-    InstrumentId, Instruments, Money, OrderEvent, OrderIntent, Quote, RejectReason, SessionEvent,
-    SessionPhase, SymbolId, Timestamp,
+    InstrumentId, Instruments, Money, OrderEvent, OrderIntent, Quote, QuoteAt, RejectReason,
+    SessionEvent, SessionPhase, SymbolId, Timestamp,
 };
 use stratwright_live::{
     MarketTx, OrderState, Snapshot, Venue, VenueError, VenueOrder, parse_cid, render_cid,
@@ -111,6 +113,10 @@ pub struct AdapterConfig {
     pub trading_stream_url: Option<String>,
     /// Market data streams and session events. Off in tests.
     pub market_data: bool,
+    /// Override for tests: the market-data REST base URL. When set, data
+    /// requests (quotes, bars, chains) go there, even with `market_data`
+    /// off; it starts no stream.
+    pub data_url: Option<String>,
     /// Price adjustment for equity bar requests (`Ctx::request(Bars)`).
     /// Never defaulted (ADR-0005): `None` refuses equity bar requests.
     /// Crypto bars have no adjustment.
@@ -259,6 +265,47 @@ impl AlpacaVenue {
         .map_err(|e| e.to_string())
     }
 
+    /// Open interest per OCC symbol for the contracts `r` asks for, from
+    /// the trading API's contract list, every page of it.
+    async fn open_interest(
+        &self,
+        r: &stratwright_core::ChainRequest,
+    ) -> Result<BTreeMap<String, u64>, String> {
+        let bound = |k: Option<stratwright_core::Price>| k.map(|k| k.0.normalize().to_string());
+        let mut req = GetOptionContractsRequest {
+            underlying_symbols: Some(r.underlying.clone()),
+            expiration_date_gte: Some(r.expiry_from),
+            expiration_date_lte: Some(r.expiry_to),
+            contract_type: r.right.map(|x| match x {
+                stratwright_core::Right::Call => ContractType::Call,
+                stratwright_core::Right::Put => ContractType::Put,
+            }),
+            strike_price_gte: bound(r.strike_min),
+            strike_price_lte: bound(r.strike_max),
+            // Alpaca's largest page.
+            limit: Some(10_000),
+            ..Default::default()
+        };
+        let mut out = BTreeMap::new();
+        loop {
+            let page = self
+                .trading
+                .get_option_contracts(&req)
+                .await
+                .map_err(|e| e.to_string())?;
+            map::open_interest(&mut out, &page.option_contracts);
+            match page.next_page_token {
+                Some(t) if !t.is_empty() => {
+                    if req.page_token.as_ref() == Some(&t) {
+                        return Err("contract list repeated its page token".into());
+                    }
+                    req.page_token = Some(t);
+                }
+                _ => return Ok(out),
+            }
+        }
+    }
+
     async fn finish(
         trading: TradingClient,
         creds: Credentials,
@@ -269,14 +316,22 @@ impl AlpacaVenue {
         paper: bool,
     ) -> Result<Arc<Self>, String> {
         let k = (Some(creds.key_id.as_str()), Some(creds.secret.as_str()));
-        let (stocks, crypto, options) = if cfg.market_data {
-            (
-                Some(StockHistoricalDataClient::new(k.0, k.1, false).map_err(|e| e.to_string())?),
-                Some(CryptoHistoricalDataClient::new(k.0, k.1).map_err(|e| e.to_string())?),
-                Some(OptionHistoricalDataClient::new(k.0, k.1).map_err(|e| e.to_string())?),
-            )
-        } else {
-            (None, None, None)
+        let e = |e: AlpacaError| e.to_string();
+        let (stocks, crypto, options) = match (&cfg.data_url, cfg.market_data) {
+            (Some(u), _) => {
+                let (id, secret) = (creds.key_id.as_str(), creds.secret.as_str());
+                (
+                    Some(StockHistoricalDataClient::new_with_url(id, secret, u).map_err(e)?),
+                    Some(CryptoHistoricalDataClient::new_with_url(id, secret, u).map_err(e)?),
+                    Some(OptionHistoricalDataClient::new_with_url(id, secret, u).map_err(e)?),
+                )
+            }
+            (None, true) => (
+                Some(StockHistoricalDataClient::new(k.0, k.1, false).map_err(e)?),
+                Some(CryptoHistoricalDataClient::new(k.0, k.1).map_err(e)?),
+                Some(OptionHistoricalDataClient::new(k.0, k.1).map_err(e)?),
+            ),
+            (None, false) => (None, None, None),
         };
         let mut st = State::default();
         for (sym, inst) in instruments.iter() {
@@ -580,7 +635,7 @@ impl AlpacaVenue {
                 .answer(&DataRequest::Quotes { syms: set.clone() })
                 .await
             {
-                for q in qs {
+                for q in qs.into_iter().map(|q| q.quote) {
                     if q.bid > 0.0 && q.ask >= q.bid {
                         self.note_touch(q.sym, q.bid, q.ask);
                         self.market.quote(q);
@@ -1352,11 +1407,19 @@ impl Venue for AlpacaVenue {
                 strike_price_lte: bound(r.strike_max),
                 expiration_date_gte: Some(r.expiry_from),
                 expiration_date_lte: Some(r.expiry_to),
+                // Alpaca's largest page; its default of 100 makes a
+                // 1,700-contract chain take 18 round trips.
+                limit: Some(1000),
                 ..Default::default()
             };
-            return match c.get_option_chain(&q).await {
-                Ok(m) => DataPayload::OptionChain(map::chain_quotes(r, m.values())),
-                Err(e) => DataPayload::Error(e.to_string()),
+            // Snapshots carry quotes, IV and Greeks; open interest is only on
+            // the trading API's contract list. A chain without the counts it
+            // promises is refused whole, never answered with them missing.
+            let (snaps, oi) = tokio::join!(c.get_option_chain(&q), self.open_interest(r));
+            return match (snaps, oi) {
+                (Ok(m), Ok(oi)) => DataPayload::OptionChain(map::chain_quotes(r, m.values(), &oi)),
+                (Err(e), _) => DataPayload::Error(e.to_string()),
+                (_, Err(e)) => DataPayload::Error(format!("open interest: {e}")),
             };
         }
         if let DataRequest::Bars {
@@ -1427,13 +1490,14 @@ impl Venue for AlpacaVenue {
                 .iter()
                 .filter_map(|(sym, id)| {
                     let q = got.get(&map::symbol(id)?)?;
-                    Some(Quote {
+                    let quote = Quote {
                         sym: *sym,
                         bid: q.bid_price,
                         ask: q.ask_price,
                         bid_size: q.bid_size,
                         ask_size: q.ask_size,
-                    })
+                    };
+                    Some(QuoteAt::new(quote, Timestamp::from_jiff(q.timestamp)))
                 })
                 .collect(),
         )
