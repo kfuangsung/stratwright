@@ -7,8 +7,9 @@ use std::path::{Path, PathBuf};
 
 use rust_decimal_macros::dec;
 use stratwright_core::{
-    Command, Event, EventKind, Instrument, InstrumentId, Instruments, Money, OrderIntent,
-    OrderKind, Price, Qty, Quote, Side, SymbolId, TimeInForce, Timestamp, VenueCapabilities,
+    Command, ConfigChange, Event, EventKind, Instrument, InstrumentId, Instruments, Money,
+    OrderIntent, OrderKind, Price, Qty, Quote, Side, SymbolId, TimeInForce, Timestamp,
+    VenueCapabilities,
 };
 use stratwright_engine::{Ctx, Engine, EngineConfig, Strategy};
 use stratwright_live::{
@@ -89,6 +90,16 @@ fn t(s: i64) -> Timestamp {
 /// after every tenth, then a stop, and its checkpoint when `at_stop`.
 /// Returns the records and where each session ends.
 fn sessions(n: usize, at_stop: bool) -> (Vec<Record>, Vec<usize>) {
+    sessions_with(n, at_stop, |_, _| None)
+}
+
+/// [`sessions`], with the config change `config(session, quote)` gives
+/// journaled before that quote.
+fn sessions_with(
+    n: usize,
+    at_stop: bool,
+    config: impl Fn(i64, i64) -> Option<ConfigChange>,
+) -> (Vec<Record>, Vec<usize>) {
     let mut e = engine();
     let (mut out, mut ends) = (vec![], vec![]);
     let emit = |out: &mut Vec<Record>, cmds: Vec<Command>| {
@@ -109,6 +120,15 @@ fn sessions(n: usize, at_stop: bool) -> (Vec<Record>, Vec<usize>) {
         let cmds = e.start(t(t0)).unwrap().to_vec();
         emit(&mut out, cmds);
         for i in 1..=25 {
+            if let Some(c) = config(s, i) {
+                let input = Input::Config(c);
+                out.push(Record::In {
+                    ts: t(t0 + i),
+                    input: input.clone(),
+                });
+                let cmds = journal::apply(&mut e, t(t0 + i), &input).unwrap();
+                emit(&mut out, cmds);
+            }
             let bid = 500.0 + ((t0 + i) as f64 * 0.7).sin();
             let input = Input::Quote(Quote {
                 sym: SPY,
@@ -294,6 +314,57 @@ fn archiving_again_extends_the_chain_and_it_reads_back_every_session() {
     // A fourth session goes on from the journal as it is.
     let mut e = resumed(&path).0;
     assert!(e.start(t(1000)).is_ok());
+}
+
+/// The config changes of a whole history, across its archives, in order;
+/// a torn last line is dropped, any other bad one is an error.
+#[test]
+fn the_config_history_reads_across_archives_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    let change = |s: i64, i: i64| ConfigChange {
+        target: (i == 15).then_some(stratwright_core::StrategyId(0)),
+        text: format!("# session {s}, quote {i}"),
+    };
+    let (records, ends) = sessions_with(3, true, |s, i| [5, 15].contains(&i).then(|| change(s, i)));
+    let want: Vec<ConfigChange> = (0..3).flat_map(|s| [change(s, 5), change(s, 15)]).collect();
+    write(&path, &records[..ends[0]]);
+    assert_eq!(archive::config_history(&path).unwrap(), want[..2]);
+    archive::archive(&path, &archive::plan(&path).unwrap()).unwrap();
+    append(&path, &records[ends[0]..ends[1]]);
+    archive::archive(&path, &archive::plan(&path).unwrap()).unwrap();
+    append(&path, &records[ends[1]..]);
+    assert_eq!(archive::read_chain(&path).unwrap().files.len(), 3);
+    assert_eq!(archive::config_history(&path).unwrap(), want);
+    // A torn last line, unended or cut inside a string, is dropped.
+    let line = serde_json::to_string(&Record::In {
+        ts: t(999),
+        input: Input::Config(change(9, 9)),
+    })
+    .unwrap();
+    let whole = std::fs::read_to_string(&path).unwrap();
+    for torn in [line.clone(), format!("{}\n", &line[..line.len() - 4])] {
+        std::fs::write(&path, format!("{whole}{torn}")).unwrap();
+        assert_eq!(archive::config_history(&path).unwrap(), want, "{torn}");
+    }
+    // Ended, it counts; followed by more, a bad one is an error.
+    std::fs::write(&path, format!("{whole}{line}\n")).unwrap();
+    assert_eq!(
+        archive::config_history(&path).unwrap().last(),
+        Some(&change(9, 9))
+    );
+    let bad = format!("{}\n{line}\n", &line[..line.len() - 4]);
+    std::fs::write(&path, format!("{whole}{bad}")).unwrap();
+    let n = whole.lines().count() + 1;
+    let e = archive::config_history(&path).unwrap_err();
+    assert!(e.contains(&format!("j.jsonl: journal line {n}: ")), "{e}");
+    // A broken chain is the chain's error.
+    std::fs::remove_file(dir.path().join("j.1.jsonl")).unwrap();
+    assert!(
+        archive::config_history(&path)
+            .unwrap_err()
+            .contains("j.1.jsonl")
+    );
 }
 
 #[test]

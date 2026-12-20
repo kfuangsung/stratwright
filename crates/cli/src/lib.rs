@@ -10,6 +10,7 @@
 //!   `replay`, `shadow` and `decisions` read its journal.
 //! - `live`: a real-money account, behind three gates.
 
+mod consent;
 mod notify;
 mod paper;
 pub mod registry;
@@ -132,11 +133,21 @@ enum Cmd {
     },
     /// Trade on a LIVE, real-money Alpaca account. Needs --live,
     /// STRATWRIGHT_MODE=live, a terminal, and a typed confirmation naming
-    /// the account. stratwright's own automation never runs this.
+    /// the account; or, with --unattended, the consent an attended start
+    /// wrote. stratwright's own automation never runs this.
     Live {
         config: PathBuf,
         #[arg(long)]
         live: bool,
+        /// With the confirmation, also consent to unattended starts of this
+        /// journal on this account: writes `<journal>.live-consent`.
+        #[arg(long, conflicts_with = "unattended")]
+        allow_unattended: bool,
+        /// Resume, with no terminal, a journal that began, under its
+        /// consent: same journal, same account, the config it runs (or the
+        /// one consented to), and never past the kill switch.
+        #[arg(long, conflicts_with = "seed_state")]
+        unattended: bool,
         /// As for `paper`.
         #[arg(long, value_name = "FILE")]
         seed_state: Option<PathBuf>,
@@ -154,6 +165,11 @@ enum Cmd {
         /// As `live` starts: live caps.
         #[arg(long)]
         live: bool,
+        /// As `live --unattended` starts: its consent, and the config the
+        /// journal runs (all but the account, which needs keys, and the
+        /// kill switch, which needs the replay).
+        #[arg(long, requires = "live", conflicts_with = "seed_state")]
+        unattended: bool,
         /// As a start takes it: each state tried on its strategy.
         #[arg(long, value_name = "FILE")]
         seed_state: Option<PathBuf>,
@@ -501,21 +517,35 @@ fn real_main() -> Result<(), String> {
             config,
             dry_run,
             live,
+            unattended,
             seed_state,
         } => {
             let cfg = paper::read_checked(registry::registry(), &config)?;
             let seed_state = seed_state.as_deref();
-            print!("{}", paper::check(cfg, &config, dry_run, live, seed_state)?);
+            print!(
+                "{}",
+                paper::check(cfg, &config, dry_run, live, unattended, seed_state)?
+            );
         }
         Cmd::Live {
             config,
             live,
+            allow_unattended,
+            unattended,
             seed_state,
         } => {
             // The flag is checked before the config is even read.
             paper::live_preflight(live, Some("live"), true)?;
             let cfg = paper::read_checked(registry::registry(), &config)?;
-            println!("{}", paper::live(cfg, live, config, seed_state.as_deref())?);
+            let attend = match (allow_unattended, unattended) {
+                (true, _) => paper::Attend::Consenting,
+                (false, true) => paper::Attend::Unattended,
+                (false, false) => paper::Attend::Attended,
+            };
+            println!(
+                "{}",
+                paper::live(cfg, live, config, seed_state.as_deref(), attend)?
+            );
         }
         Cmd::Decisions(DecisionsCmd::Export {
             config,

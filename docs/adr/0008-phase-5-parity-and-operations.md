@@ -29,7 +29,8 @@
    UTC as a user timer. It writes, per UTC day, the shadow report, a
    replay check and the status file to `runs/shadow/`.
 3. **`live` exists, gated, and is never run by stratwright's own
-   automation.**
+   automation.** (Amended by ADR-0012: a supervisor may resume a journal
+   that a person consented to at this prompt, without a terminal.)
    - Before reading a key it needs all three:
      - `--live`;
      - `STRATWRIGHT_MODE=live` (`paper-env.sh` sets `paper`);

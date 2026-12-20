@@ -62,6 +62,7 @@ pub type Check = fn(&str) -> Result<(), String>;
 pub struct Registry {
     kinds: BTreeMap<String, Factory>,
     check: Option<Check>,
+    unattended: BTreeMap<String, Vec<String>>,
 }
 
 impl Registry {
@@ -90,6 +91,24 @@ impl Registry {
     pub fn with_check(&mut self, f: Check) -> &mut Self {
         self.check = Some(f);
         self
+    }
+
+    /// Sets (or replaces) the keys of a `kind`'s table that may differ from
+    /// the config a journal runs at an unattended live start (`live
+    /// --unattended`, ADR-0012): data another program refreshes in the file,
+    /// such as a rate or a calendar, that a reload would take while the
+    /// session runs. The start sends them as a reload would, after the
+    /// [`check`](Self::check). Any other difference refuses the start.
+    pub fn with_unattended_keys(&mut self, kind: impl Into<String>, keys: &[&str]) -> &mut Self {
+        self.unattended
+            .insert(kind.into(), keys.iter().map(|k| (*k).to_owned()).collect());
+        self
+    }
+
+    /// The keys [`with_unattended_keys`](Self::with_unattended_keys) set for
+    /// `kind`; none by default.
+    pub fn unattended_keys(&self, kind: &str) -> &[String] {
+        self.unattended.get(kind).map_or(&[], Vec::as_slice)
     }
 
     /// The check [`with_check`](Self::with_check) set on `text`; `Ok` with

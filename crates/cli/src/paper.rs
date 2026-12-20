@@ -1057,7 +1057,7 @@ pub fn paper(cfg: PaperConfig, path: PathBuf, seed_state: Option<&Path>) -> Resu
         return Err("refusing: run under scripts/paper-env.sh (paper keys only)".into());
     }
     let seed_state = seed_state.map(read_seed_state).transpose()?;
-    session(cfg, Mode::Paper, path, None, seed_state)
+    session(cfg, Mode::Paper, path, None, seed_state, Attend::Attended)
 }
 
 /// `paper --dry-run`: the paper session on Alpaca market data (polled over
@@ -1086,7 +1086,14 @@ pub fn dry_run(
     }
     let seed_account = seed_account.map(read_seed_account).transpose()?;
     let seed_state = seed_state.map(read_seed_state).transpose()?;
-    session(cfg, Mode::DryRun, path, seed_account, seed_state)
+    session(
+        cfg,
+        Mode::DryRun,
+        path,
+        seed_account,
+        seed_state,
+        Attend::Attended,
+    )
 }
 
 /// Strategies' states for a journal's first start (`--seed-state`): a
@@ -1272,20 +1279,37 @@ pub fn live_phrase(account: &str) -> String {
     format!("TRADE LIVE {account}")
 }
 
+/// Who starts a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attend {
+    /// A person at a terminal (as `live` needs; paper and dry runs need
+    /// none).
+    Attended,
+    /// A person at a terminal who, with the confirmation, consents to
+    /// unattended starts of this journal on this account
+    /// (`--allow-unattended`; see [`crate::consent`]).
+    Consenting,
+    /// No one: under such a consent (`--unattended`).
+    Unattended,
+}
+
 /// Trades on a **live** Alpaca account, with the same strategies, caps and
 /// journal as `paper`. Never run by stratwright's own automation (ADR-0008).
+/// `attend` says who starts it (ADR-0012): unattended, it needs no
+/// terminal, only the consent an attended start wrote.
 pub fn live(
     cfg: PaperConfig,
     flag: bool,
     path: PathBuf,
     seed_state: Option<&Path>,
+    attend: Attend,
 ) -> Result<String, String> {
     use std::io::IsTerminal;
     let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     live_preflight(
         flag,
         std::env::var("STRATWRIGHT_MODE").ok().as_deref(),
-        terminal,
+        terminal || attend == Attend::Unattended,
     )?;
     eprintln!(
         "\n==================== LIVE TRADING: REAL MONEY ====================\n\
@@ -1300,8 +1324,29 @@ pub fn live(
         cfg.limits.effective().open_orders,
         cfg.limits.effective().daily_loss,
     );
+    let consent = crate::consent::consent_path(&cfg.journal);
+    match attend {
+        Attend::Consenting => eprintln!(
+            "unattended starts: this start writes {} once confirmed, allowing them for this \
+             journal on this account; delete it to withdraw\n",
+            consent.display()
+        ),
+        Attend::Attended => {
+            if let Ok(c) = crate::consent::read(&consent) {
+                eprintln!(
+                    "unattended starts: allowed by {} (account {}, since {}, by {}); delete it to \
+                     withdraw\n",
+                    consent.display(),
+                    c.account,
+                    c.created_at,
+                    c.by
+                );
+            }
+        }
+        Attend::Unattended => {}
+    }
     let seed_state = seed_state.map(read_seed_state).transpose()?;
-    session(cfg, Mode::Live, path, None, seed_state)
+    session(cfg, Mode::Live, path, None, seed_state, attend)
 }
 
 /// The config file's new `text` as the running session reads it: its
@@ -1406,6 +1451,8 @@ struct Planned {
     seeded: Vec<Seeded>,
     /// The journal began from the states given: nothing to seed.
     seeds_taken: bool,
+    /// An unattended start's consent, checked but for the account.
+    unattended: Option<crate::consent::Unattended>,
 }
 
 fn plan(
@@ -1413,6 +1460,7 @@ fn plan(
     mode: Mode,
     seed_account: Option<stratwright_core::AccountSnapshot>,
     seed_state: Option<BTreeMap<String, String>>,
+    unattended: bool,
 ) -> Result<Planned, String> {
     seed_allowed(mode, seed_account.is_some())?;
     if mode == Mode::DryRun {
@@ -1440,6 +1488,28 @@ fn plan(
         ));
     }
     let settings = hot_settings(&cfg)?;
+    let unattended = if unattended {
+        if mode != Mode::Live {
+            return Err("refusing: --unattended is for `live`".into());
+        }
+        if seed_state.is_some() {
+            return Err(
+                "refusing: --seed-state is for a journal's first start, which an unattended \
+                 start never makes"
+                    .into(),
+            );
+        }
+        Some(crate::consent::check(
+            crate::registry::registry(),
+            &cfg,
+            &settings,
+            hot_settings(&origin)?,
+            seed,
+            existed,
+        )?)
+    } else {
+        None
+    };
     let changed = if existed {
         diff(hot_settings(&origin)?, settings.clone())
     } else {
@@ -1467,6 +1537,9 @@ fn plan(
     // First, for the journal's record: the caps this session runs under
     // (a comment, so it changes nothing).
     let mut startup = vec![caps_record(&caps)];
+    if let Some(u) = &unattended {
+        startup.push(u.note());
+    }
     if existed {
         startup.extend(settings);
     }
@@ -1497,6 +1570,7 @@ fn plan(
     };
     let mut lc = live_config(&cfg, seed, seed_account.is_some())?;
     lc.seed_state.clone_from(&seeded);
+    lc.keep_kill_switch = unattended.is_some();
     Ok(Planned {
         cfg,
         caps,
@@ -1511,6 +1585,7 @@ fn plan(
         note,
         seeded,
         seeds_taken,
+        unattended,
     })
 }
 
@@ -1533,6 +1608,7 @@ pub fn check(
     path: &Path,
     dry_run: bool,
     live: bool,
+    unattended: bool,
     seed_state: Option<&Path>,
 ) -> Result<String, String> {
     use std::fmt::Write as _;
@@ -1543,7 +1619,7 @@ pub fn check(
         (false, false) => Mode::Paper,
     };
     let seed_state = seed_state.map(read_seed_state).transpose()?;
-    let p = plan(cfg, mode, None, seed_state)?;
+    let p = plan(cfg, mode, None, seed_state, unattended)?;
     let c = &p.cfg;
     let exercisers = c.exerciser.len();
     let mut what = std::collections::BTreeMap::new();
@@ -1629,6 +1705,17 @@ pub fn check(
             names.join("; ")
         );
     }
+    if let Some(u) = &p.unattended {
+        let c = &u.consent;
+        let _ = writeln!(
+            out,
+            "unattended: consent of {} by {} for account {} (the start checks the account and the kill switch)",
+            c.created_at, c.by, c.account
+        );
+        for t in &u.taken {
+            let _ = writeln!(out, "unattended: a start sends new {t}");
+        }
+    }
     Ok(out)
 }
 
@@ -1638,6 +1725,7 @@ fn session(
     path: PathBuf,
     seed_account: Option<stratwright_core::AccountSnapshot>,
     seed_state: Option<BTreeMap<String, String>>,
+    attend: Attend,
 ) -> Result<String, String> {
     let Planned {
         cfg,
@@ -1651,8 +1739,15 @@ fn session(
         seed_account,
         note,
         seeds_taken,
+        unattended,
         ..
-    } = plan(cfg, mode, seed_account, seed_state)?;
+    } = plan(
+        cfg,
+        mode,
+        seed_account,
+        seed_state,
+        attend == Attend::Unattended,
+    )?;
     let creds = Credentials::from_env()?;
     if let Some(n) = note {
         eprintln!("{n}");
@@ -1696,6 +1791,21 @@ fn session(
         lim.daily_loss,
         caps.render()
     );
+    // What a consenting start writes once confirmed, but the account.
+    let draft = match attend {
+        Attend::Consenting => Some(crate::consent::Consent {
+            account: String::new(),
+            journal: crate::consent::journal_key(&cfg.journal)?,
+            journal_seed: crate::consent::seed_hex(lc.seed),
+            config: std::fs::canonicalize(&path).map_err(|e| format!("{}: {e}", path.display()))?,
+            settings_sha256: crate::consent::settings_hash(&hot_settings(&cfg)?),
+            created_at: String::new(),
+            by: std::env::var("USER")
+                .or_else(|_| std::env::var("LOGNAME"))
+                .unwrap_or_else(|_| "unknown".into()),
+        }),
+        Attend::Attended | Attend::Unattended => None,
+    };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -1734,26 +1844,85 @@ fn session(
         let clock = Clock::system();
         match mode {
             Mode::Paper => {
-                let v = AlpacaVenue::connect_paper(creds, acfg, inst, h.reports.clone(), h.market.clone()).await?;
-                let tasks = v.spawn();
-                drive(engine, v.clone(), v, tasks, h, inputs, clock, lc, cfg, path, mode, startup).await
-            }
-            Mode::Live => {
-                let v = AlpacaVenue::connect_live(creds, acfg, inst, h.reports.clone(), h.market.clone(), |number, equity| {
-                    let want = live_phrase(number);
-                    eprintln!("Live account {number}, equity {equity}.\nType exactly `{want}` to start, anything else to stop:");
-                    let mut line = String::new();
-                    std::io::stdin().read_line(&mut line).is_ok() && line.trim_end_matches(['\r', '\n']) == want
-                })
+                let v = AlpacaVenue::connect_paper(
+                    creds,
+                    acfg,
+                    inst,
+                    h.reports.clone(),
+                    h.market.clone(),
+                )
                 .await?;
                 let tasks = v.spawn();
-                drive(engine, v.clone(), v, tasks, h, inputs, clock, lc, cfg, path, mode, startup).await
+                drive(
+                    engine,
+                    v.clone(),
+                    v,
+                    tasks,
+                    h,
+                    inputs,
+                    clock,
+                    lc,
+                    cfg,
+                    path,
+                    mode,
+                    startup,
+                )
+                .await
+            }
+            Mode::Live => {
+                let typed = || {
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line).ok().map(|_| line)
+                };
+                let v = AlpacaVenue::connect_live(
+                    creds,
+                    acfg,
+                    inst,
+                    h.reports.clone(),
+                    h.market.clone(),
+                    |number, equity| {
+                        confirm_live(
+                            attend,
+                            unattended.as_ref(),
+                            draft.as_ref(),
+                            number,
+                            equity,
+                            typed,
+                        )
+                        .map_err(|e| eprintln!("{e}"))
+                        .is_ok()
+                    },
+                )
+                .await?;
+                let tasks = v.spawn();
+                drive(
+                    engine,
+                    v.clone(),
+                    v,
+                    tasks,
+                    h,
+                    inputs,
+                    clock,
+                    lc,
+                    cfg,
+                    path,
+                    mode,
+                    startup,
+                )
+                .await
             }
             Mode::DryRun => {
                 // The real adapter only streams market data: its order
                 // reports go nowhere, and it is never asked to trade.
                 let (nowhere, _keep) = tokio::sync::mpsc::unbounded_channel();
-                let data = AlpacaVenue::connect_paper(creds, acfg, inst.clone(), nowhere, h.market.clone()).await?;
+                let data = AlpacaVenue::connect_paper(
+                    creds,
+                    acfg,
+                    inst.clone(),
+                    nowhere,
+                    h.market.clone(),
+                )
+                .await?;
                 // Polled, not streamed: another session on these keys
                 // (the soak, another bot) may hold the one stream allowed.
                 let mut tasks = data.spawn_polled_market_data(Duration::from_secs(5));
@@ -1776,10 +1945,65 @@ fn session(
                 // What it works or holds that nobody streams, polled for
                 // its fills and marks alone.
                 tasks.push(v.spawn_venue_quotes(Duration::from_secs(5)));
-                drive(engine, v, data, tasks, h, inputs, clock, lc, cfg, path, mode, startup).await
+                drive(
+                    engine, v, data, tasks, h, inputs, clock, lc, cfg, path, mode, startup,
+                )
+                .await
             }
         }
     })
+}
+
+/// Confirms a live start on `account` (holding `equity`) as `attend` says,
+/// before the adapter is built. Attended, the person types the phrase
+/// (`typed` reads it); consenting, the consent `draft` (all but the
+/// account and the time) is then written. Unattended, the consent must
+/// name the account.
+fn confirm_live(
+    attend: Attend,
+    unattended: Option<&crate::consent::Unattended>,
+    draft: Option<&crate::consent::Consent>,
+    account: &str,
+    equity: &str,
+    typed: impl FnOnce() -> Option<String>,
+) -> Result<(), String> {
+    if attend == Attend::Unattended {
+        let c = &unattended
+            .ok_or("refusing: an unattended start without a consent")?
+            .consent;
+        crate::consent::account_matches(c, account)?;
+        let what = format!(
+            "UNATTENDED live start on account {account}, equity {equity}: consent of {} by {}",
+            c.created_at, c.by
+        );
+        eprintln!("{what}");
+        crate::notify::notify(&what);
+        return Ok(());
+    }
+    let want = live_phrase(account);
+    eprintln!(
+        "Live account {account}, equity {equity}.\nType exactly `{want}` to start, anything else to stop:"
+    );
+    if typed().as_deref().map(|l| l.trim_end_matches(['\r', '\n'])) != Some(want.as_str()) {
+        return Err(format!("refusing: `{want}` was not typed"));
+    }
+    if let Some(d) = draft {
+        #[allow(clippy::disallowed_methods)] // when the person consented
+        let now = jiff::Timestamp::now().to_string();
+        let c = crate::consent::Consent {
+            account: account.to_owned(),
+            created_at: now,
+            ..d.clone()
+        };
+        let p = crate::consent::consent_path(&c.journal);
+        crate::consent::write(&p, &c)
+            .map_err(|e| format!("refusing: the consent was not written: {e}"))?;
+        eprintln!(
+            "wrote {}: unattended starts of this journal on this account",
+            p.display()
+        );
+    }
+    Ok(())
 }
 
 /// A dry run's journal: `x.jsonl` becomes `x.dry.jsonl`, so a dry run never
@@ -2544,7 +2768,14 @@ every_minutes = 30
     #[test]
     fn live_refuses_before_reading_keys() {
         // No --live: refused at once, whatever the environment holds.
-        let e = live(cfg(""), false, PathBuf::from("unused.toml"), None).unwrap_err();
+        let e = live(
+            cfg(""),
+            false,
+            PathBuf::from("unused.toml"),
+            None,
+            Attend::Attended,
+        )
+        .unwrap_err();
         assert!(e.contains("--live"), "{e}");
     }
 
@@ -2655,11 +2886,18 @@ weight = 0.1
         }
 
         let state = engine_state(&c, 1);
-        let p = plan(c.clone(), Mode::DryRun, None, Some(m(&[("1", &state)]))).unwrap();
+        let p = plan(
+            c.clone(),
+            Mode::DryRun,
+            None,
+            Some(m(&[("1", &state)])),
+            false,
+        )
+        .unwrap();
         assert_eq!(p.seeded, [seeded(1, &state)]);
         assert_eq!(p.lc.seed_state, p.seeded);
         assert!(!p.seeds_taken);
-        let p = plan(c.clone(), Mode::DryRun, None, None).unwrap();
+        let p = plan(c.clone(), Mode::DryRun, None, None, false).unwrap();
         assert!(p.seeded.is_empty() && p.lc.seed_state.is_empty());
 
         let link = journal::Record::Link {
@@ -2674,7 +2912,7 @@ weight = 0.1
         std::fs::write(&dry, serde_json::to_string(&link).unwrap() + "\n").unwrap();
         std::fs::write(origin_path(&dry), &text).unwrap();
         assert_eq!(
-            plan(c, Mode::DryRun, None, Some(m(&[("1", &state)]))).err(),
+            plan(c, Mode::DryRun, None, Some(m(&[("1", &state)])), false).err(),
             Some(format!(
                 "refusing: {} has begun, and not from these states: a seeded state is only \
                  for a journal's first start",
@@ -2791,7 +3029,7 @@ weight = 0.1
              [[strategy]]\nkind = \"sma_cross\"\nsymbol = \"QQQ\"\nfast = 2\nslow = 9\nweight = 0.2\n"
         );
         let c = PaperConfig::parse(&text).unwrap();
-        let out = check(c.clone(), Path::new("c.toml"), true, false, None).unwrap();
+        let out = check(c.clone(), Path::new("c.toml"), true, false, false, None).unwrap();
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines[0], "ok: a dry-run session of c.toml would start");
         assert_eq!(
@@ -2804,7 +3042,7 @@ weight = 0.1
             ]
         );
         assert_eq!(
-            check(c.clone(), Path::new("c.toml"), true, true, None).unwrap_err(),
+            check(c.clone(), Path::new("c.toml"), true, true, false, None).unwrap_err(),
             "refusing: --dry-run or --live, not both"
         );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -2812,7 +3050,7 @@ weight = 0.1
         // What the session would send first: on a new journal only the
         // caps record (its strategies are built from this file); on one
         // that began, every setting too, as absolute values.
-        let p = plan(c.clone(), Mode::DryRun, None, None).unwrap();
+        let p = plan(c.clone(), Mode::DryRun, None, None, false).unwrap();
         assert!(!p.existed);
         assert_eq!(p.startup, [caps_record(&p.caps)]);
         let dry = dry_journal(&journal);
@@ -2826,13 +3064,159 @@ weight = 0.1
         };
         std::fs::write(&dry, serde_json::to_string(&start).unwrap() + "\n").unwrap();
         std::fs::write(origin_path(&dry), &text).unwrap();
-        let p = plan(c.clone(), Mode::DryRun, None, None).unwrap();
+        let p = plan(c.clone(), Mode::DryRun, None, None, false).unwrap();
         assert!(p.existed);
         let mut want = vec![caps_record(&p.caps)];
         want.extend(hot_settings(&p.cfg).unwrap());
         assert_eq!(want.len(), 6, "the limits, 2 exercisers, 2 tables");
         assert_eq!(p.startup, want);
         assert_eq!(p.changed, vec![], "the file it began with");
+    }
+
+    /// An unattended start: only `live`, never with seeded states, never a
+    /// first start; under its consent it keeps the kill switch and journals
+    /// a note after the caps record, and `check` says whose consent it is.
+    #[test]
+    fn an_unattended_live_start_is_planned_under_its_consent() {
+        use crate::consent::{self, Consent};
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("j.jsonl");
+        let text = format!(
+            "journal = {journal:?}\nseed = 1\nbudget_usd = 1000\n\
+             [[exerciser]]\nsymbol = \"BTC/USD\"\nqty = \"0.0001\"\nevery_minutes = 30\n"
+        );
+        let c = PaperConfig::parse(&text).unwrap();
+        let refused = |mode, seeds: Option<BTreeMap<String, String>>| {
+            plan(c.clone(), mode, None, seeds, true).err().unwrap()
+        };
+        for mode in [Mode::Paper, Mode::DryRun] {
+            assert_eq!(refused(mode, None), "refusing: --unattended is for `live`");
+        }
+        assert_eq!(
+            refused(Mode::Live, Some(BTreeMap::new())),
+            "refusing: --seed-state is for a journal's first start, which an unattended start never makes"
+        );
+        assert!(refused(Mode::Live, None).contains("never begins a journal"));
+        let start = stratwright_live::Record::Start {
+            ts: Timestamp::from_secs(1_800_000_000),
+            seed: 5,
+            target: None,
+            adopted: vec![],
+            cash: None,
+            seeded: vec![],
+        };
+        std::fs::write(&journal, serde_json::to_string(&start).unwrap() + "\n").unwrap();
+        std::fs::write(origin_path(&journal), &text).unwrap();
+        let mine = Consent {
+            account: "A1".into(),
+            journal: consent::journal_key(&journal).unwrap(),
+            journal_seed: consent::seed_hex(5),
+            config: "/c.toml".into(),
+            settings_sha256: "not this file's".into(),
+            created_at: "T".into(),
+            by: "ops".into(),
+        };
+        consent::write(&consent::consent_path(&journal), &mine).unwrap();
+        let hot = hot_settings(&c).unwrap();
+        let p = plan(c.clone(), Mode::Live, None, None, true).unwrap();
+        let u = p.unattended.clone().unwrap();
+        assert_eq!(u.consent, mine);
+        assert!(p.lc.keep_kill_switch);
+        let mut want = vec![caps_record(&p.caps), u.note()];
+        want.extend(hot.clone());
+        assert_eq!(p.startup, want);
+        let p = plan(c.clone(), Mode::Live, None, None, false).unwrap();
+        assert_eq!((p.lc.keep_kill_switch, p.unattended), (false, None));
+        assert_eq!(p.startup.len(), 1 + hot.len());
+        let out = check(c.clone(), Path::new("c.toml"), false, true, true, None).unwrap();
+        assert!(
+            out.starts_with("ok: a live session of c.toml would start\n"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with(
+                "unattended: consent of T by ops for account A1 (the start checks the account and the kill switch)\n"
+            ),
+            "{out}"
+        );
+        let out = check(c.clone(), Path::new("c.toml"), false, true, false, None).unwrap();
+        assert!(!out.contains("unattended"), "{out}");
+    }
+
+    /// Attended, the phrase typed exactly (and, consenting, the consent
+    /// written once it is); unattended, the consent's account, no phrase.
+    #[test]
+    fn a_live_start_is_confirmed_by_the_phrase_or_by_the_consent() {
+        use crate::consent::{self, Consent, Unattended};
+        let dir = tempfile::tempdir().unwrap();
+        let j = dir.path().join("j.jsonl");
+        let at = consent::consent_path(&j);
+        let draft = Consent {
+            account: String::new(),
+            journal: consent::journal_key(&j).unwrap(),
+            journal_seed: consent::seed_hex(5),
+            config: "/c.toml".into(),
+            settings_sha256: "h".into(),
+            created_at: String::new(),
+            by: "ops".into(),
+        };
+        let typed = |s: &'static str| move || Some(s.to_owned());
+        let ok = |a, d: Option<&Consent>, line| confirm_live(a, None, d, "A1", "100", typed(line));
+        assert_eq!(ok(Attend::Attended, None, "TRADE LIVE A1\n"), Ok(()));
+        assert_eq!(
+            ok(Attend::Attended, None, "TRADE LIVE A2\n"),
+            Err("refusing: `TRADE LIVE A1` was not typed".into())
+        );
+        assert!(confirm_live(Attend::Attended, None, None, "A1", "1", || None).is_err());
+        assert!(ok(Attend::Consenting, Some(&draft), "trade live A1").is_err());
+        assert!(!at.exists(), "no consent without the phrase");
+        ok(Attend::Consenting, Some(&draft), "TRADE LIVE A1\r\n").unwrap();
+        let c = consent::read(&at).unwrap();
+        assert!(
+            c.created_at.parse::<jiff::Timestamp>().is_ok(),
+            "{}",
+            c.created_at
+        );
+        assert_eq!(
+            Consent {
+                created_at: String::new(),
+                ..c.clone()
+            },
+            Consent {
+                account: "A1".into(),
+                ..draft.clone()
+            }
+        );
+        let u = Unattended {
+            consent: c,
+            taken: vec![],
+        };
+        let unattended = |u, account| {
+            confirm_live(
+                Attend::Unattended,
+                u,
+                None,
+                account,
+                "1",
+                || -> Option<String> { panic!("no phrase is read") },
+            )
+        };
+        assert_eq!(unattended(Some(&u), "A1"), Ok(()));
+        assert_eq!(
+            unattended(Some(&u), "B2"),
+            Err("refusing: the keys reach account B2; the consent is for account A1".into())
+        );
+        assert!(unattended(None, "A1").is_err());
+        // A consent that cannot be written refuses the start.
+        let nowhere = Consent {
+            journal: dir.path().join("missing/j.jsonl"),
+            ..draft
+        };
+        let e = ok(Attend::Consenting, Some(&nowhere), "TRADE LIVE A1").unwrap_err();
+        assert!(
+            e.starts_with("refusing: the consent was not written: "),
+            "{e}"
+        );
     }
 
     /// Every start on an existing journal sends each table as its

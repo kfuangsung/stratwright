@@ -62,7 +62,7 @@ flowchart LR
 | 🔁 **Parity tools** | `replay` (journal → identical commands and checkpoint states; `--verify-checkpoints` restores from each), `shadow` (live fills against the simulator's), `--dry-run` (live data, simulated fills). |
 | 🐍 **Python** | Backtests, sweeps and walk-forward as polars frames; strategies written in Python run inside the same engine. |
 | 🔌 **Venues** | Alpaca (equities, crypto, options, multi-leg). Kraken spot (built and mock-tested only). New venues must pass a shared venue test kit. |
-| 🔒 **Live (gated)** | `live` needs `--live`, `STRATWRIGHT_MODE=live`, a terminal, and the account number typed back. Never run by the project's own automation. |
+| 🔒 **Live (gated)** | `live` needs `--live`, `STRATWRIGHT_MODE=live`, a terminal, and the account number typed back. A supervisor may resume it with `--unattended`, but only for a journal and account a person consented to at that prompt (ADR-0012). Never run by the project's own automation. |
 
 ## 🚀 Quickstart
 
