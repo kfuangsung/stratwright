@@ -216,6 +216,23 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Changed
 
+- **The engine forgets closed orders after a day.** A filled, cancelled,
+  rejected, expired or replaced order leaves the books once its last
+  update is `EngineConfig::forget_closed_after` old (default 24 hours;
+  `None` keeps every order). Until then `order()` finds it and a late fill
+  on it is booked; a late fill restarts the window. Before this, every
+  checkpoint carried every order ever placed, so checkpoints grew with
+  history and journals roughly quadratically. On a synthetic 17-day
+  journal with 1,500 filled orders, the last checkpoint is 39 KB instead
+  of 661 KB, the journal 294 MB instead of 782 MB, and a restart takes
+  1.08 s instead of 1.58 s. Forgetting runs on engine time (each step,
+  and each timer's instant within `advance_to`), so a live run, its
+  replay and a checkpoint restore forget the same orders at the same
+  step. `Engine::orders()` now lists the orders still held. A report for
+  a forgotten order counts as one for an unknown order. The new
+  `Stats::forgotten_orders` is left out of a snapshot while it is zero,
+  so existing checkpoint texts read and write unchanged. `stratwright
+  replay` reports it.
 - **A live restart reads its journal in bounded memory.** It used to hold
   the whole journal in memory before replaying from the latest checkpoint:
   about 4–5× the file's size at peak. On a synthetic 781 MB journal of

@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fmt,
     sync::Arc,
+    time::Duration,
 };
 
 use indexmap::{IndexMap, IndexSet};
@@ -41,6 +42,13 @@ pub struct EngineConfig {
     /// Internal events (risk rejections, bus messages) allowed in one step
     /// before the engine assumes a feedback loop and halts.
     pub max_internal_events: usize,
+    /// How long a closed order (filled, cancelled, rejected, expired,
+    /// replaced) stays in the books after its last update. After that the
+    /// engine forgets it, so its state, and every checkpoint, stays the size
+    /// of recent activity rather than of all history. Until then `order()`
+    /// finds it, and a late fill on it is booked. `None`: never forgotten.
+    /// Default 24 hours.
+    pub forget_closed_after: Option<Duration>,
 }
 
 impl EngineConfig {
@@ -55,6 +63,7 @@ impl EngineConfig {
             risk: RiskLimits::default(),
             bar_history: 500,
             max_internal_events: 10_000,
+            forget_closed_after: Some(Duration::from_secs(24 * 60 * 60)),
         }
     }
 }
@@ -107,6 +116,17 @@ pub struct Stats {
     /// Option expiries not applied: already applied (same venue id), or for
     /// a position the account does not hold as reported (foreign).
     pub ignored_expiries: u64,
+    /// Closed orders forgotten ([`EngineConfig::forget_closed_after`]).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "crate::engine::is_zero")
+    )]
+    pub forgotten_orders: u64,
+}
+
+#[cfg(feature = "serde")]
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Positions from the latest `Account` reply, by instrument, and the
@@ -145,13 +165,17 @@ pub(crate) struct Book {
     /// assignment): every position in the latest `Account` reply, and this
     /// engine's own fills since. `None` until a reply arrives.
     pub venue_positions: Option<VenuePositions>,
-    /// Every order ever seen. Insertion-ordered, so iteration is
-    /// deterministic.
+    /// Every order seen, but closed ones forgotten. Insertion-ordered, so
+    /// iteration is deterministic.
     pub orders: IndexMap<ClientOrderId, Order>,
     /// The ids in `orders` whose status is open, oldest first. Risk checks
     /// and `Ctx::open_orders` walk this, not the full history, so their cost
     /// does not grow with the number of orders a run has placed.
     pub open: IndexSet<ClientOrderId>,
+    /// The closed orders in `orders`, by last update: the next to forget
+    /// first. An entry older than its order's last update (a late fill) is
+    /// stale; the newer one stands.
+    pub closed: BTreeSet<(Timestamp, ClientOrderId)>,
     pub cache: MarketCache,
 }
 
@@ -164,9 +188,57 @@ impl Book {
 
     /// Re-files `cid` after a status change.
     pub(crate) fn refile(&mut self, cid: ClientOrderId) {
-        if self.orders.get(&cid).is_none_or(|o| !o.status().is_open()) {
-            self.open.shift_remove(&cid);
+        match self.orders.get(&cid) {
+            Some(o) if o.status().is_open() => {}
+            Some(o) => {
+                self.open.shift_remove(&cid);
+                self.closed.insert((o.updated(), cid));
+            }
+            None => {
+                self.open.shift_remove(&cid);
+            }
         }
+    }
+
+    /// Forgets the closed orders last updated `after` or longer before
+    /// `now`. Returns how many.
+    pub(crate) fn forget_closed(&mut self, now: Timestamp, after: Duration) -> usize {
+        let mut due = vec![];
+        while let Some(&(t, cid)) = self.closed.first() {
+            if t.saturating_add(after) > now {
+                break;
+            }
+            self.closed.pop_first();
+            if self
+                .orders
+                .get(&cid)
+                .is_some_and(|o| !o.status().is_open() && o.updated() == t)
+            {
+                due.push(cid);
+            }
+        }
+        match due[..] {
+            [] => {}
+            [cid] => {
+                self.orders.shift_remove(&cid);
+            }
+            _ => {
+                let due: BTreeSet<ClientOrderId> = due.iter().copied().collect();
+                self.orders.retain(|cid, _| !due.contains(cid));
+            }
+        }
+        due.len()
+    }
+
+    /// The index of closed orders for `orders`.
+    pub(crate) fn closed_index(
+        orders: &IndexMap<ClientOrderId, Order>,
+    ) -> BTreeSet<(Timestamp, ClientOrderId)> {
+        orders
+            .values()
+            .filter(|o| !o.status().is_open())
+            .map(|o| (o.updated(), o.cid))
+            .collect()
     }
 
     /// Debug builds (and so every test) verify the open-order index against
@@ -181,6 +253,12 @@ impl Book {
                 .collect();
             let got: Vec<ClientOrderId> = self.open.iter().copied().collect();
             assert_eq!(got, want, "open-order index out of sync");
+            for (t, cid) in Self::closed_index(&self.orders) {
+                assert!(
+                    self.closed.contains(&(t, cid)),
+                    "closed order {cid} (last updated {t}) not indexed"
+                );
+            }
         }
     }
 
@@ -279,6 +357,7 @@ pub(crate) struct State {
     pub(crate) caps: VenueCapabilities,
     pub(crate) risk: RiskLimits,
     pub(crate) max_internal: usize,
+    pub(crate) forget_closed_after: Option<Duration>,
     pub(crate) now: Timestamp,
     pub(crate) started: bool,
     pub(crate) book: Book,
@@ -320,6 +399,7 @@ impl Engine {
                 caps: cfg.capabilities,
                 risk: cfg.risk,
                 max_internal: cfg.max_internal_events,
+                forget_closed_after: cfg.forget_closed_after,
                 now: Timestamp::MIN,
                 started: false,
                 book: Book {
@@ -330,6 +410,7 @@ impl Engine {
                     venue_positions: None,
                     orders: IndexMap::new(),
                     open: IndexSet::new(),
+                    closed: BTreeSet::new(),
                     cache: MarketCache::new(cfg.bar_history),
                 },
                 ids: IdGen {
@@ -482,11 +563,11 @@ impl Engine {
             let timer = self.st.timers.remove(&(at, id)).expect("first key exists");
             self.st.timer_at.remove(&id);
             let ev = Event::new(at, EventKind::Timer(TimerEvent { timer }));
-            self.st.now = at;
+            self.st.move_to(at);
             self.process(&ev);
             self.run_internal();
         }
-        self.st.now = ts;
+        self.st.move_to(ts);
         Ok(&self.st.out)
     }
 
@@ -585,7 +666,9 @@ impl Engine {
         self.st.book.orders.get(&cid)
     }
 
-    /// Every order ever seen, oldest first.
+    /// Every order the engine still holds, oldest first: every open one,
+    /// and the closed ones not yet forgotten
+    /// ([`EngineConfig::forget_closed_after`]).
     pub fn orders(&self) -> impl Iterator<Item = &Order> {
         self.st.book.orders.values()
     }
@@ -628,7 +711,7 @@ impl Engine {
     /// [`Engine::prepare`], then moves engine time to `ts`.
     fn begin(&mut self, ts: Timestamp) -> Result<(), EngineError> {
         self.prepare(ts)?;
-        self.st.now = ts;
+        self.st.move_to(ts);
         Ok(())
     }
 
@@ -857,6 +940,15 @@ impl State {
     }
 
     /// Feeds a rejection back to the strategy within this step.
+    /// Moves engine time to `ts`, forgetting the closed orders that have
+    /// aged out by then.
+    fn move_to(&mut self, ts: Timestamp) {
+        self.now = ts;
+        if let Some(after) = self.forget_closed_after {
+            self.stats.forgotten_orders += self.book.forget_closed(ts, after) as u64;
+        }
+    }
+
     fn reject(&mut self, cid: ClientOrderId, reason: RejectReason) {
         let update = OrderUpdate::Rejected(reason);
         self.internal.push_back(Event::new(
