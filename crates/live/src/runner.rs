@@ -546,6 +546,8 @@ impl<V: Venue> Core<V> {
 
 #[derive(Debug, Default)]
 struct Resume {
+    /// The journal held records: the engine was rebuilt from them.
+    replayed: bool,
     resumed: bool,
     rep: ReplayReport,
     torn: Vec<Command>,
@@ -670,6 +672,7 @@ fn open_journal(engine: &mut Engine, cfg: &LiveConfig) -> Result<Resume, LiveErr
     }
     Ok(Resume {
         session_open,
+        replayed: true,
         resumed: !rep.stopped,
         torn: rep.torn.clone(),
         unanswered: asked.into_values().collect(),
@@ -694,6 +697,7 @@ pub async fn run<V: Venue>(
     cfg: LiveConfig,
 ) -> Result<Summary, LiveError> {
     let Resume {
+        replayed,
         resumed,
         rep,
         torn,
@@ -746,6 +750,25 @@ pub async fn run<V: Venue>(
     };
     let kill_flag = handles.kill_flag.clone();
     drop(handles);
+
+    if replayed {
+        // A venue built by this process knows only the instruments the
+        // engine was built with. The journal registered more (contracts
+        // strategies added as they ran), and rebuilding the engine from it
+        // sent the venue nothing. Register every instrument again, in
+        // order: the venue keeps those it has and numbers the rest as the
+        // engine did, before anything trades or subscribes.
+        let ts = core.stamp(&clock);
+        let all: Vec<(SymbolId, stratwright_core::Instrument)> = core
+            .engine
+            .instruments()
+            .iter()
+            .map(|(sym, i)| (sym, i.clone()))
+            .collect();
+        for (sym, instrument) in all {
+            core.dispatch(ts, Command::Register { sym, instrument });
+        }
+    }
 
     if resumed {
         // Commands the crashed process computed but never wrote were never

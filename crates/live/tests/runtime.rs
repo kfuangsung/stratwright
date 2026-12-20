@@ -93,6 +93,13 @@ enum Mode {
 
 #[derive(Debug, Default)]
 struct Book {
+    /// What the venue knows, as Alpaca's adapter does: the instruments it
+    /// was built with, then each `Register`.
+    instruments: Instruments,
+    /// Orders refused for an instrument it does not know.
+    unknown: usize,
+    /// Registers refused: its numbering and the engine's diverged.
+    diverged: usize,
     script: VecDeque<Mode>,
     /// cid → (qty, filled)
     orders: BTreeMap<ClientOrderId, (Decimal, bool)>,
@@ -126,9 +133,31 @@ impl Venue for MockVenue {
         if let Command::Subscribe { .. } = cmd {
             self.book.lock().unwrap().subscribes += 1;
         }
+        if let Command::Register { sym, instrument } = cmd {
+            let mut b = self.book.lock().unwrap();
+            if b.instruments.intern(instrument.clone()) != *sym {
+                b.diverged += 1;
+                return Err(VenueError::Rejected(RejectReason::Other(
+                    "instrument ids diverged".into(),
+                )));
+            }
+        }
         let Command::Submit { cid, intent, .. } = cmd else {
             return Ok(());
         };
+        if self
+            .book
+            .lock()
+            .unwrap()
+            .instruments
+            .get(intent.sym)
+            .is_none()
+        {
+            self.book.lock().unwrap().unknown += 1;
+            return Err(VenueError::Rejected(RejectReason::Other(
+                "unknown instrument".into(),
+            )));
+        }
         let mode = {
             let mut b = self.book.lock().unwrap();
             b.submits += 1;
@@ -286,10 +315,12 @@ async fn session_with(
     lc.reconcile_every = None;
     cfg(&mut lc);
     let (h, inputs) = channels(&lc);
+    // Built in this process, it knows what the engine was built with.
     let venue = Arc::new(MockVenue {
         reports: h.reports.clone(),
         px: 500.0,
         book: Mutex::new(Book {
+            instruments: eng.instruments().clone(),
             script: script.into(),
             ..Book::default()
         }),
@@ -460,7 +491,10 @@ async fn the_daily_loss_limit_halts() {
     let venue = Arc::new(MockVenue {
         reports: h.reports.clone(),
         px: 500.0,
-        book: Mutex::new(Book::default()),
+        book: Mutex::new(Book {
+            instruments: engine(1, dec!(1)).instruments().clone(),
+            ..Book::default()
+        }),
     });
     let task = tokio::spawn(run(
         engine(1, dec!(10)),
@@ -569,6 +603,7 @@ async fn reconciliation_ignores_foreign_state_and_halts_on_a_real_gap() {
         reports: h.reports.clone(),
         px: 500.0,
         book: Mutex::new(Book {
+            instruments: engine(1, dec!(1)).instruments().clone(),
             foreign: dec!(100),
             ..Book::default()
         }),
@@ -1125,4 +1160,93 @@ async fn a_declined_checkpoint_is_asked_for_again_at_the_next_input() {
     let mut fresh = saving(100, dec!(1));
     let rep = journal::replay(&mut fresh, SEED, &records).unwrap();
     assert_eq!((rep.first_mismatch, rep.checkpoint_mismatch), (None, None));
+}
+
+/// Every second, registers a new option contract and buys one, up to `max`.
+struct Contractor {
+    bought: usize,
+    max: usize,
+}
+
+impl Strategy for Contractor {
+    fn name(&self) -> &str {
+        "contractor"
+    }
+    fn on_start(&mut self, ctx: &mut Ctx<'_>) {
+        ctx.subscribe(SPY);
+        ctx.schedule(ctx.now().saturating_add(Duration::from_secs(1)), 0);
+    }
+    fn on_event(&mut self, ev: &Event, ctx: &mut Ctx<'_>) {
+        if let EventKind::Timer(_) = ev.kind {
+            if self.bought < self.max {
+                self.bought += 1;
+                let occ = format!("SPY270115P{:05}000", 400 + self.bought);
+                let sym = ctx.register(Instrument::with_defaults(
+                    InstrumentId::parse_occ(&occ).unwrap(),
+                ));
+                ctx.subscribe(sym);
+                ctx.submit(OrderIntent {
+                    sym,
+                    side: Side::Buy,
+                    qty: Qty(dec!(1)),
+                    kind: OrderKind::Limit {
+                        limit: Price(dec!(1)),
+                    },
+                    tif: TimeInForce::Day,
+                    extended_hours: false,
+                    position_intent: None,
+                });
+            }
+            ctx.schedule(ctx.now().saturating_add(Duration::from_secs(1)), 0);
+        }
+    }
+}
+
+fn contractor(max: usize) -> Engine {
+    let mut inst = Instruments::new();
+    inst.intern(Instrument::with_defaults(InstrumentId::equity("SPY")));
+    let mut cfg = EngineConfig::new(VenueCapabilities::permissive(), Money(dec!(1000000)));
+    cfg.seed = SEED;
+    let mut e = Engine::new(cfg, inst);
+    e.add_strategy(Box::new(Contractor { bought: 0, max }))
+        .unwrap();
+    e
+}
+
+/// A venue built by a new process knows only the instruments the engine is
+/// built with: the contracts earlier sessions registered are registered
+/// with it again, in order, so orders on them go out and new ones number
+/// alike, after a clean restart and after a crash.
+#[tokio::test(start_paused = true)]
+async fn a_restarted_venue_learns_the_instruments_earlier_sessions_registered() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    let s = session(&path, contractor(100), vec![], |_| {}, |_| {}, 3).await;
+    let first = s.venue.book.lock().unwrap().submits;
+    assert!(first >= 2, "{first}");
+    assert_eq!(s.venue.book.lock().unwrap().unknown, 0);
+
+    for crash in [false, true] {
+        let s = session(&path, contractor(100), vec![], |_| {}, |_| {}, 3).await;
+        assert_eq!(s.summary.resumed, crash);
+        let b = s.venue.book.lock().unwrap();
+        assert_eq!((b.unknown, b.diverged), (0, 0), "crash {crash}");
+        assert!(b.submits >= 2, "{} orders, crash {crash}", b.submits);
+        // It knows every contract the engine does, under the same ids.
+        let e = &s.summary.final_engine;
+        assert_eq!(b.instruments.len(), e.instruments().len());
+        for (sym, i) in e.instruments().iter() {
+            assert_eq!(b.instruments.lookup(&i.id), Some(sym));
+        }
+        // After a crash the timer chain catches up on the minute between
+        // sessions, more orders at once than the execution actor takes;
+        // after a clean stop every order fills.
+        if !crash {
+            assert!(e.orders().all(|o| o.status() == OrderStatus::Filled));
+        }
+        drop(b);
+        if !crash {
+            crash_before_stop(&path);
+        }
+    }
 }

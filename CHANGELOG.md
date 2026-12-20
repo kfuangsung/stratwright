@@ -199,6 +199,19 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Fixed
 
+- **A restarted session's venue knows the contracts earlier sessions
+  registered.** A venue adapter built by a new process knows only the
+  instruments the engine was built with. Rebuilding the engine from the
+  journal never sent it the contracts strategies had registered as they
+  ran. So after a restart (a crash-resume, or a new session after a clean
+  stop):
+  - orders on those contracts were refused as `unknown instrument`;
+  - subscriptions to them were dropped;
+  - a contract registered after the restart failed with `instrument ids
+    diverged`.
+
+  The runtime now registers every instrument with the venue again, in
+  order, before anything trades or subscribes.
 - `SimBroker`'s account snapshots report each open order's position
   intent, as Alpaca does. Before, they always reported none. That covers
   orders in flight, working and mid-replace, replacements, and combo
