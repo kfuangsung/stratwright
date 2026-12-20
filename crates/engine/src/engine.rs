@@ -89,6 +89,7 @@ impl std::error::Error for EngineError {}
 /// Counters for observability. Live, these feed the metrics; in tests they
 /// make the silent paths visible.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Stats {
     pub steps: u64,
     pub deliveries: u64,
@@ -115,6 +116,7 @@ pub(crate) struct VenuePositions {
 
 /// Who halted trading, and so what still goes out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum HaltKind {
     /// The engine or its runtime (a loss limit, a dead feed, a reconcile
     /// mismatch, a stuck step, a broken invariant): closes that pass the
@@ -186,9 +188,11 @@ impl Book {
 
 #[derive(Debug)]
 pub(crate) struct IdGen {
-    rng: ChaCha8Rng,
-    next_timer: u64,
-    next_req: u64,
+    /// What `rng` was seeded with.
+    pub(crate) seed: u64,
+    pub(crate) rng: ChaCha8Rng,
+    pub(crate) next_timer: u64,
+    pub(crate) next_req: u64,
     /// Instruments registered during the current callback, not yet interned.
     pub(crate) pending: Vec<Instrument>,
 }
@@ -263,33 +267,33 @@ pub(crate) enum Action {
 /// The single writer of all trading state. Single-threaded and
 /// deterministic: see the crate docs.
 pub struct Engine {
-    strategies: Vec<Box<dyn Strategy>>,
-    st: State,
+    pub(crate) strategies: Vec<Box<dyn Strategy>>,
+    pub(crate) st: State,
 }
 
-struct State {
-    account: AccountId,
-    caps: VenueCapabilities,
-    risk: RiskLimits,
-    max_internal: usize,
-    now: Timestamp,
-    started: bool,
-    book: Book,
-    ids: IdGen,
-    actions: Vec<Action>,
+pub(crate) struct State {
+    pub(crate) account: AccountId,
+    pub(crate) caps: VenueCapabilities,
+    pub(crate) risk: RiskLimits,
+    pub(crate) max_internal: usize,
+    pub(crate) now: Timestamp,
+    pub(crate) started: bool,
+    pub(crate) book: Book,
+    pub(crate) ids: IdGen,
+    pub(crate) actions: Vec<Action>,
     /// Per strategy: symbols it receives market events for.
-    subs: Vec<BTreeSet<SymbolId>>,
+    pub(crate) subs: Vec<BTreeSet<SymbolId>>,
     /// Symbols a `Subscribe` command has already been emitted for.
-    subscribed: BTreeSet<SymbolId>,
-    timers: BTreeMap<(Timestamp, TimerId), Timer>,
-    timer_at: BTreeMap<TimerId, Timestamp>,
-    requests: BTreeMap<RequestId, StrategyId>,
-    internal: VecDeque<Event>,
-    out: Vec<Command>,
-    halted: Option<(HaltKind, String)>,
-    stats: Stats,
+    pub(crate) subscribed: BTreeSet<SymbolId>,
+    pub(crate) timers: BTreeMap<(Timestamp, TimerId), Timer>,
+    pub(crate) timer_at: BTreeMap<TimerId, Timestamp>,
+    pub(crate) requests: BTreeMap<RequestId, StrategyId>,
+    pub(crate) internal: VecDeque<Event>,
+    pub(crate) out: Vec<Command>,
+    pub(crate) halted: Option<(HaltKind, String)>,
+    pub(crate) stats: Stats,
     /// Venue ids of the option expiries applied.
-    applied_expiries: BTreeSet<String>,
+    pub(crate) applied_expiries: BTreeSet<String>,
 }
 
 impl fmt::Debug for Engine {
@@ -326,6 +330,7 @@ impl Engine {
                     cache: MarketCache::new(cfg.bar_history),
                 },
                 ids: IdGen {
+                    seed: cfg.seed,
                     rng: ChaCha8Rng::seed_from_u64(cfg.seed),
                     next_timer: 0,
                     next_req: 0,

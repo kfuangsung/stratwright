@@ -212,10 +212,33 @@ impl Instrument {
 /// The instrument registry: interns [`InstrumentId`]s to [`SymbolId`]s.
 /// Ids are dense and assigned in insertion order, so a replay that registers
 /// the same instruments in the same order gets the same ids.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(from = "Vec<Instrument>", into = "Vec<Instrument>")
+)]
 pub struct Instruments {
     list: Vec<Instrument>,
     index: BTreeMap<InstrumentId, SymbolId>,
+}
+
+/// In id order; the index is rebuilt. A repeated id keeps its first entry,
+/// as [`Instruments::intern`] does.
+impl From<Vec<Instrument>> for Instruments {
+    fn from(list: Vec<Instrument>) -> Self {
+        let mut out = Self::default();
+        for i in list {
+            out.intern(i);
+        }
+        out
+    }
+}
+
+impl From<Instruments> for Vec<Instrument> {
+    fn from(i: Instruments) -> Self {
+        i.list
+    }
 }
 
 impl Instruments {

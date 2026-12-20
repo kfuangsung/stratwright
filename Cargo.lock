@@ -2455,6 +2455,8 @@ dependencies = [
  "rand_core 0.9.5",
  "rust_decimal",
  "rust_decimal_macros",
+ "serde",
+ "serde_json",
  "stratwright-core",
 ]
 

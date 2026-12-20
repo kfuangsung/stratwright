@@ -4,8 +4,9 @@ use std::collections::VecDeque;
 
 use stratwright_core::{Bar, Price, Quote, SymbolId, Timestamp, Trade};
 
-#[derive(Debug, Clone, Default)]
-struct SymState {
+#[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) struct SymState {
     quote: Option<Quote>,
     trade: Option<Trade>,
     bars: VecDeque<(Timestamp, Bar)>,
@@ -14,7 +15,8 @@ struct SymState {
 /// Dense per-symbol state, indexed by `SymbolId`. Bars are kept in a ring of
 /// `bar_history` per symbol, so memory is bounded and nothing allocates once
 /// the ring is full.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct MarketCache {
     syms: Vec<SymState>,
     bar_history: usize,
