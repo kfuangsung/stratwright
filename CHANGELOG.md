@@ -9,6 +9,14 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **`journal::records_from(path, offset, index)`**: reads a journal from
+  a record in the middle, without reading what comes before it, so a
+  reader that tails a journal resumes where it stopped. It resumes from
+  `Records::valid()` and the new `Records::index()`. A partly written last
+  line is not read, and the place stays at its start until the line is
+  complete. An offset past the end or in the middle of a line, or record
+  0 anywhere but offset 0, is an `InvalidInput` error. The check reads one
+  byte.
 - **`[[strategy]]` tables reload.** Each registry strategy's table reaches
   it as a config event targeted at it: the whole table as TOML, keys
   sorted, values as typed, `kind` included. It goes out at every start
