@@ -152,7 +152,7 @@ pub fn shadow(
     for r in records {
         match r {
             Record::Start { ts: t, .. } | Record::Stop { ts: t } => ts = *t,
-            Record::Checkpoint { .. } => {}
+            Record::Checkpoint { .. } | Record::Link { .. } => {}
             Record::In { ts: t, input } => {
                 ts = *t;
                 broker.arrive_until(ts);

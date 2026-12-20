@@ -387,7 +387,7 @@ fn after_journal(path: &Path) -> Clock {
                 | journal::Record::In { ts, .. }
                 | journal::Record::Stop { ts }
                 | journal::Record::Checkpoint { ts, .. } => Some(*ts),
-                journal::Record::Out { .. } => None,
+                journal::Record::Out { .. } | journal::Record::Link { .. } => None,
             })
             .max()
     });

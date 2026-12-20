@@ -16,6 +16,7 @@
 //!   open orders open.
 
 pub mod adopt;
+pub mod archive;
 pub mod clock;
 pub mod exec;
 pub mod journal;

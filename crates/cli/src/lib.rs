@@ -167,6 +167,23 @@ enum Cmd {
     /// decisions, or diff two logs day by day.
     #[command(subcommand)]
     Decisions(DecisionsCmd),
+    /// A paper config's journal.
+    #[command(subcommand)]
+    Journal(JournalCmd),
+}
+
+#[derive(Subcommand)]
+enum JournalCmd {
+    /// Move the journal's history, through its latest checkpoint, to a
+    /// numbered archive file beside it; the journal then begins at that
+    /// checkpoint, with a link to the archive and its hash. The session
+    /// must be stopped (cleanly). `replay` still replays the whole history.
+    Archive {
+        config: PathBuf,
+        /// The dry run's journal.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -522,6 +539,13 @@ fn real_main() -> Result<(), String> {
                 }
                 None => print!("{md}"),
             }
+        }
+        Cmd::Journal(JournalCmd::Archive { config, dry_run }) => {
+            let mut cfg = read_paper(&config)?;
+            if dry_run {
+                cfg.journal = paper::dry_journal(&cfg.journal);
+            }
+            print!("{}", paper::archive(&cfg)?);
         }
         Cmd::Replay {
             config,

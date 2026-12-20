@@ -101,6 +101,7 @@ scripts/paper-env.sh stratwright paper examples/paper/soak.toml          # trade
 scripts/paper-env.sh stratwright paper examples/paper/sma-dry-run.toml --dry-run
 stratwright replay examples/paper/soak.toml                             # replay check
 stratwright shadow examples/paper/soak.toml --day 2026-12-11            # fill-gap report
+stratwright journal archive examples/paper/soak.toml                    # archive history
 ```
 
 `scripts/paper-env.sh` exports the paper keys and nothing else, refuses
