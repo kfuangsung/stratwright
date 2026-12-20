@@ -9,6 +9,17 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **Live caps a deployment sizes** (ADR-0013). `SW_LIVE_CAPS`, with
+  `SW_PAPER_CAPS`'s syntax, raises a live journal's hard caps at its first
+  start.
+  - The banner shows them, and the phrase becomes `TRADE LIVE <account>
+    WITH <caps>`.
+  - The journal keeps them in its `.caps` file, marked `live:`. Every
+    later start, unattended ones included, must agree.
+  - A live start still refuses a journal that ran under raised paper caps.
+    Paper and dry runs refuse one a live session began.
+  - `check --live` reports them. Unset, nothing changes.
+
 - **Unattended live starts** (ADR-0012), for a supervisor that restarts
   the process after a crash or on a schedule.
   - `live CONFIG --live --allow-unattended` is attended as before. Once the
@@ -507,6 +518,10 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
   **Breaking:** `RiskReject::PriceBand`'s `mark` field is now `reference`.
 
 ### Fixed
+
+- The live banner counted only exercisers as strategies. It now comes
+  after the start's checks, and shows the caps in force (raised ones
+  included).
 
 - **Alpaca: a replace sent as soon as a fill arrives is held to that
   fill.** The adapter reported a fill before recording it: on the trade

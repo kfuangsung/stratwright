@@ -15,7 +15,8 @@ fn live(args: &[&str], mode: Option<&str>) -> (bool, String) {
         .args(args)
         .env_remove("APCA_API_KEY_ID")
         .env_remove("APCA_API_SECRET_KEY")
-        .env_remove("STRATWRIGHT_MODE");
+        .env_remove("STRATWRIGHT_MODE")
+        .env_remove("SW_LIVE_CAPS");
     if let Some(m) = mode {
         c.env("STRATWRIGHT_MODE", m);
     }

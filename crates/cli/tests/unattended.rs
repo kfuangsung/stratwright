@@ -26,6 +26,10 @@ struct Out {
 }
 
 fn sw(dir: &Path, args: &[&str], live: bool) -> Out {
+    sw_with(dir, args, live, &[])
+}
+
+fn sw_with(dir: &Path, args: &[&str], live: bool, env: &[(&str, &str)]) -> Out {
     let mut c = Command::new(env!("CARGO_BIN_EXE_stratwright"));
     c.current_dir(dir).args(args);
     for k in [
@@ -33,12 +37,16 @@ fn sw(dir: &Path, args: &[&str], live: bool) -> Out {
         "APCA_API_SECRET_KEY",
         "STRATWRIGHT_MODE",
         "SW_PAPER_CAPS",
+        "SW_LIVE_CAPS",
         "SW_BLOCKED_SYMBOLS",
     ] {
         c.env_remove(k);
     }
     if live {
         c.env("STRATWRIGHT_MODE", "live");
+    }
+    for (k, v) in env {
+        c.env(k, v);
     }
     let o = c.output().unwrap();
     Out {
@@ -140,6 +148,30 @@ fn an_unattended_start_passes_its_checks_without_a_terminal_or_refuses() {
     );
     assert!(!o.stderr.contains("terminal"), "{}", o.stderr);
     assert_eq!(files(d), before, "nothing written");
+    // Live caps: the journal's, whatever the environment says.
+    let o = sw_with(d, &start, true, &[("SW_LIVE_CAPS", "order=300")]);
+    assert!(
+        o.stderr.contains(
+            "refusing: SW_LIVE_CAPS (order=300,position=250,open_orders=5,daily_loss=100) differs \
+             from the caps this journal began with (order=50,"
+        ),
+        "{}",
+        o.stderr
+    );
+    std::fs::write(
+        d.join("runs/j.caps"),
+        "live:order=300,position=250,open_orders=5,daily_loss=100",
+    )
+    .unwrap();
+    for env in [&[][..], &[("SW_LIVE_CAPS", "order=300")]] {
+        let o = sw_with(d, &start, true, env);
+        assert!(
+            o.stderr.contains("APCA_API_KEY_ID is not set"),
+            "{}",
+            o.stderr
+        );
+    }
+    std::fs::remove_file(d.join("runs/j.caps")).unwrap();
     // The file changed while it was down: refused, naming what.
     std::fs::write(d.join("c.toml"), CONFIG.replace("30", "45")).unwrap();
     let o = sw(d, &start, true);

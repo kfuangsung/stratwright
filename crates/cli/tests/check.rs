@@ -44,6 +44,7 @@ fn sw(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> Out {
         "APCA_API_SECRET_KEY",
         "STRATWRIGHT_MODE",
         "SW_PAPER_CAPS",
+        "SW_LIVE_CAPS",
         "SW_BLOCKED_SYMBOLS",
     ] {
         c.env_remove(k);
@@ -259,7 +260,8 @@ fn a_refusal_is_the_starts_own() {
 }
 
 /// A symbol blocked on the account refuses a paper start, not a dry run's;
-/// live caps are not raised by `SW_PAPER_CAPS`.
+/// live caps are raised by `SW_LIVE_CAPS` alone, and paper's by
+/// `SW_PAPER_CAPS` alone.
 #[test]
 fn blocked_symbols_and_caps_follow_the_kind_of_session() {
     let dir = with_config(CONFIG);
@@ -290,6 +292,30 @@ fn blocked_symbols_and_caps_follow_the_kind_of_session() {
     );
     assert!(o.stdout.contains("\ncaps: "), "{}", o.stdout);
     assert!(!o.stdout.contains("order=2000"), "{}", o.stdout);
+    let live_raised = [("SW_LIVE_CAPS", "order=300,daily_loss=900")];
+    let o = sw(dir.path(), &["check", "c.toml", "--live"], &live_raised);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        o.stdout.contains(
+            "\ncaps (raised by SW_LIVE_CAPS): $40 per order, $250 per position, 5 open orders, \
+             $900 daily loss; hard caps order=300,position=250,open_orders=5,daily_loss=900\n"
+        ),
+        "{}",
+        o.stdout
+    );
+    let o = sw(dir.path(), &["check", "c.toml"], &live_raised);
+    assert!(!o.stdout.contains("raised"), "{}", o.stdout);
+    let o = sw(
+        dir.path(),
+        &["check", "c.toml", "--live"],
+        &[("SW_LIVE_CAPS", "orders=3")],
+    );
+    assert_eq!(o.code, 1);
+    assert!(
+        o.stderr.contains("SW_LIVE_CAPS: unknown key \"orders\""),
+        "{}",
+        o.stderr
+    );
 
     let o = sw(dir.path(), &["check", "c.toml", "--dry-run", "--live"], &[]);
     assert_eq!(o.code, 2, "clap refuses both");
