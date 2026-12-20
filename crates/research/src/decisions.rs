@@ -369,6 +369,102 @@ mod tests {
     }
 
     #[test]
+    fn totals_field_means_and_the_mismatch_list() {
+        let a = vec![
+            row(0, "entry", "taken", 0.30),
+            row(600, "entry", "blocked", 0.31),
+            row(1200, "exit", "hold", 0.0),
+            row(86_400, "entry", "taken", 0.40),
+        ];
+        let b = vec![
+            row(30, "entry", "taken", 0.32),
+            row(590, "entry", "taken", 0.31),
+            row(5000, "exit", "hold", 0.0),
+            row(86_400 + 10, "entry", "taken", 0.40),
+            row(86_400 + 20, "entry", "taken", 0.40),
+        ];
+        let d = diff(&a, &b, DiffOptions::default());
+        let iv = &d.days.values().next().unwrap().fields["iv"];
+        assert!((iv.sum_abs - 0.02).abs() < 1e-12, "{iv:?}");
+        let md = markdown(&d, "here", "there", 2);
+        assert!(
+            md.contains(
+                "2 days. 4 decisions in here, 5 in there; 3 paired, 2 with the same \
+                 outcome (66.7 %), 1 different; 1 only in here, 2 only in there."
+            ),
+            "{md}"
+        );
+        // Three pairs, 0.02 apart in all: a mean of 0.006667.
+        assert!(md.contains("| iv | 3 | 0.006667 | 0.020000 |"), "{md}");
+        assert!(md.contains("## Mismatches (first 2 of 4)"), "{md}");
+        // Agreement throughout: no mismatch section, and no field table
+        // without numbers.
+        let same = vec![Row {
+            fields: BTreeMap::new(),
+            ..row(0, "k", "x", 0.0)
+        }];
+        let md = markdown(&diff(&same, &same, DiffOptions::default()), "a", "b", 5);
+        assert!(
+            !md.contains("Mismatches") && !md.contains("Numeric"),
+            "{md}"
+        );
+        assert!(
+            md.contains("1 paired, 1 with the same outcome (100.0 %)"),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn commands_give_their_decisions_named_with_typed_fields() {
+        use stratwright_core::{OrderIntent, OrderKind, Qty, Side, SymbolId, TimeInForce};
+        let t = Timestamp::from_secs(1_767_621_600);
+        let decision = Command::Decision {
+            strategy: StrategyId(3),
+            decision: Decision {
+                key: "entry/SPY".into(),
+                outcome: "taken".into(),
+                fields: vec![
+                    ("iv".into(), Field::Num(0.25)),
+                    ("bad".into(), Field::Num(f64::NAN)),
+                    ("why".into(), Field::Text("cheap".into())),
+                    ("ok".into(), Field::Flag(true)),
+                ],
+            },
+        };
+        let submit = Command::Submit {
+            strategy: StrategyId(3),
+            cid: stratwright_core::ClientOrderId::from_random_bits(1),
+            intent: OrderIntent {
+                sym: SymbolId(0),
+                side: Side::Buy,
+                qty: Qty(rust_decimal::Decimal::ONE),
+                kind: OrderKind::Market,
+                tif: TimeInForce::Day,
+                extended_hours: false,
+                position_intent: None,
+            },
+        };
+        let rows = from_commands([(t, &submit), (t, &decision)], |id| format!("n{}", id.0));
+        assert_eq!(
+            rows,
+            [Row {
+                ts: t.to_jiff().unwrap(),
+                strategy: "n3".into(),
+                key: "entry/SPY".into(),
+                outcome: "taken".into(),
+                fields: [
+                    ("iv".to_string(), serde_json::json!(0.25)),
+                    ("bad".to_string(), serde_json::Value::Null),
+                    ("why".to_string(), serde_json::json!("cheap")),
+                    ("ok".to_string(), serde_json::json!(true)),
+                ]
+                .into_iter()
+                .collect(),
+            }]
+        );
+    }
+
+    #[test]
     fn day_offset_moves_the_cut_and_jsonl_round_trips() {
         // 14:00Z and 04:00Z next day: the same New York (−5 h) day.
         let a = vec![row(0, "k", "x", 1.0), row(14 * 3600, "k", "x", 1.0)];

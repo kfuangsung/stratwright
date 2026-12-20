@@ -437,3 +437,148 @@ pub fn read_spec(path: &Path) -> Result<(SweepSpec, toml::Table, Config), String
     let cfg = Config::parse(&base_text).map_err(|e| format!("{}: {e}", base_path.display()))?;
     Ok((spec, base, cfg))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outcome(total_return: f64, sharpe: f64, sortino: f64, max_drawdown: f64) -> Outcome {
+        Outcome {
+            total_return,
+            sharpe,
+            sortino,
+            max_drawdown,
+            fills: 2,
+            fees: 1.5,
+            final_equity: 100.0,
+        }
+    }
+
+    fn point(label: &str, result: Result<Outcome, String>) -> Point {
+        Point {
+            params: vec![("fast".into(), label.into()), ("w".into(), "0.5".into())],
+            result,
+        }
+    }
+
+    #[test]
+    fn metrics_read_their_number_and_drawdown_counts_down() {
+        let o = outcome(0.1, 1.5, 2.5, 0.2);
+        assert_eq!(Metric::Sharpe.of(&o), 1.5);
+        assert_eq!(Metric::Sortino.of(&o), 2.5);
+        assert_eq!(Metric::TotalReturn.of(&o), 0.1);
+        assert_eq!(Metric::MaxDrawdown.of(&o), -0.2);
+        assert_eq!(
+            Metric::Sharpe.of(&outcome(0.1, f64::NAN, 0.0, 0.0)),
+            f64::NEG_INFINITY
+        );
+        assert_eq!(point("3", Err("x".into())).label(), "fast=3 w=0.5");
+        assert_eq!(label(&point("3", Err("x".into())).params), "fast=3 w=0.5");
+        assert_eq!(pct(0.0123), "+1.23%");
+        assert_eq!(pct(-0.005), "-0.50%");
+    }
+
+    #[test]
+    fn the_best_is_the_highest_runnable_point_and_ties_go_first() {
+        let pts = [
+            point("1", Err("fast >= slow".into())),
+            point("2", Ok(outcome(0.0, 1.0, 0.0, 0.0))),
+            point("3", Ok(outcome(0.0, 3.0, 0.0, 0.0))),
+            point("4", Ok(outcome(0.0, 3.0, 0.0, 0.0))),
+            point("5", Ok(outcome(0.0, f64::NAN, 0.0, 0.0))),
+        ];
+        assert_eq!(best(&pts, Metric::Sharpe), Some(2));
+        assert_eq!(best(&pts[3..], Metric::Sharpe), Some(0), "over NaN");
+        assert_eq!(best(&pts[..1], Metric::Sharpe), None);
+        // Ranked best first, ties in grid order; an error and a NaN tie at
+        // the bottom.
+        let md = grid_markdown("t", &pts, Metric::Sharpe);
+        let order: Vec<&str> = md
+            .lines()
+            .filter_map(|l| l.strip_prefix("| fast="))
+            .map(|l| &l[..1])
+            .collect();
+        assert_eq!(order, ["3", "4", "2", "1", "5"], "{md}");
+        assert!(
+            md.contains("| fast=1 w=0.5 | error: fast >= slow | | | | | |"),
+            "{md}"
+        );
+        assert!(
+            md.contains("| fast=3 w=0.5 | +0.00% | 3.00 | 0.00 | 0.00% | 2 | 1.50 |"),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn folds_need_both_lengths_and_may_end_exactly_at_the_end() {
+        let d = |m, dd| Date::constant(2025, m, dd);
+        let wf = |train_days, test_days| WalkForward {
+            train_days,
+            test_days,
+        };
+        assert!(folds(d(1, 1), d(3, 1), wf(0, 10)).is_err());
+        assert!(folds(d(1, 1), d(3, 1), wf(10, 0)).is_err());
+        // 20 + 10 days from 1 January ends on 31 January, exactly the end.
+        assert_eq!(
+            folds(d(1, 1), d(1, 31), wf(20, 10)).unwrap(),
+            [((d(1, 1), d(1, 21)), (d(1, 21), d(1, 31)))]
+        );
+        assert!(folds(d(1, 1), d(1, 30), wf(20, 10)).is_err());
+    }
+
+    #[test]
+    fn the_folds_report_compounds_the_test_returns() {
+        let d = |m, dd| Date::constant(2025, m, dd);
+        let fold = |test_result| Fold {
+            train: (d(1, 1), d(1, 21)),
+            test: (d(1, 21), d(1, 31)),
+            chosen: Some(point("3", Ok(outcome(0.2, 1.25, 0.0, 0.0)))),
+            test_result,
+        };
+        let folds = [
+            fold(Some(Ok(outcome(0.10, 0.5, 0.0, 0.0)))),
+            fold(Some(Ok(outcome(-0.05, -0.25, 0.0, 0.0)))),
+            fold(Some(Err("no | data".into()))),
+            Fold {
+                chosen: None,
+                ..fold(None)
+            },
+        ];
+        let md = folds_markdown("t", &folds, Metric::Sharpe);
+        // 1.10 x 0.95 = 1.045.
+        assert!(md.ends_with("Out of sample, compounded: +4.50%\n"), "{md}");
+        assert!(
+            md.contains("| fast=3 w=0.5 | +20.00% | 1.25 | +10.00% | 0.50 |"),
+            "{md}"
+        );
+        assert!(md.contains("| error: no / data |  |"), "{md}");
+        assert!(md.contains("| (no runnable point) |  |  |  |  |"), "{md}");
+    }
+
+    #[test]
+    fn a_typo_in_the_last_part_of_a_path_is_named() {
+        let base: toml::Table = toml::from_str(
+            "start = \"2025-01-01\"\nend = \"2025-02-01\"\ninitial_cash = 1\nquotes = true\n\
+             [[strategy]]\nkind = \"sma_cross\"\nsymbol = \"SPY\"\nfast = 5\nslow = 10\nweight = 0.5\n",
+        )
+        .unwrap();
+        let grid: toml::Table = toml::from_str("seeed = [1]").unwrap();
+        assert_eq!(
+            expand(&base, &grid).unwrap_err(),
+            "grid: seeed: the base config has no seeed"
+        );
+        // A grid too big is refused before anything is built.
+        let big: toml::Table = toml::from_str(&format!(
+            "seed = [{0}]\nlatency_ms = [{0}]",
+            (0..400)
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        ))
+        .unwrap();
+        assert_eq!(
+            expand(&base, &big).unwrap_err(),
+            "grid: 160000 combinations; keep it under 100000"
+        );
+    }
+}

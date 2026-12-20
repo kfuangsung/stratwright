@@ -217,6 +217,35 @@ mod tests {
                 .unwrap_err()
                 .contains("needs kind")
         );
+        // Bounds: 0 < fast < slow, and a weight in (0, 1].
+        let sma = |fast: i64, slow: i64, weight: &str| {
+            r.build(&table(&format!(
+                "kind = \"sma_cross\"\nsymbol = \"SPY\"\nfast = {fast}\nslow = {slow}\nweight = {weight}"
+            )))
+        };
+        assert!(sma(1, 2, "1").is_ok() && sma(1, 2, "0.001").is_ok());
+        for (fast, slow) in [(0, 2), (2, 2)] {
+            let e = sma(fast, slow, "0.5").unwrap_err();
+            assert!(e.contains("need 0 < fast < slow"), "{fast} {slow}: {e}");
+        }
+        for w in ["0", "-0.5", "1.01"] {
+            let e = sma(1, 2, w).unwrap_err();
+            assert!(e.ends_with("weight: in (0, 1]"), "{w}: {e}");
+        }
+        assert!(
+            sma(1, 2, "\"0.5\"")
+                .unwrap_err()
+                .ends_with("weight: a number")
+        );
+        let b = sma(1, 2, "0.5").unwrap();
+        assert_eq!(
+            format!("{b:?}"),
+            format!(
+                "Built {{ instruments: [{:?}], strategy: {:?} }}",
+                InstrumentId::equity("SPY"),
+                b.strategy.name()
+            )
+        );
         let mut mine = Registry::empty();
         mine.add("mine", |_| Err("custom".into()));
         assert!(
