@@ -9,6 +9,17 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **`stratwright check CONFIG [--dry-run | --live]`** checks a config as
+  a start would, without starting. It runs the registry's check, the
+  config, every strategy's factory and the exercisers' checks, the caps,
+  the blocked symbols (not for a dry run), and, on a journal that began,
+  what only a new journal can change. It reads no keys, opens no socket
+  and writes nothing. It reports each strategy in id order with what it
+  trades, the caps and limits in force, and whether the journal began; if
+  it did, it says what in the file differs from the config it began with
+  (the settings a start sends that change something). A refusal exits 1
+  with the start's own message. A program that adds strategy kinds
+  through `main_with` gets it as is.
 - **`journal::records_from(path, offset, index)`**: reads a journal from
   a record in the middle, without reading what comes before it, so a
   reader that tails a journal resumes where it stopped. It resumes from
@@ -435,6 +446,14 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Fixed
 
+- A strategy table whose value its factory refuses was refused at start
+  as "… since <journal> began; start a new journal", even on a new
+  journal, where a new journal would not help. It is now refused in the
+  factory's words. Only what a new journal can change gets that advice.
+- A start now runs every config check before it reads keys or writes
+  anything: the strategies' and exercisers' settings and the data
+  timeouts were checked after the journal's starting-config copy and caps
+  file were written. So a config error comes before a missing-key error.
 - **Quotes requests for more than 100 option contracts.** Alpaca takes
   at most 100 symbols per latest-option-quotes request and refuses a
   larger one outright, so the whole reply was an error. The adapter now

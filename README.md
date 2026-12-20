@@ -97,6 +97,7 @@ SW_BLOCKED_SYMBOLS=        # optional: symbols another bot trades on this accoun
 ```
 
 ```sh
+stratwright check examples/paper/soak.toml                              # would it start? (no keys)
 scripts/paper-env.sh stratwright paper examples/paper/soak.toml          # trade on paper
 scripts/paper-env.sh stratwright paper examples/paper/sma-dry-run.toml --dry-run
 scripts/paper-env.sh stratwright paper examples/paper/sma-adopt.toml --dry-run --seed-account book.json  # from a recorded book

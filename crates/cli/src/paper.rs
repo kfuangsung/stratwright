@@ -490,7 +490,29 @@ pub fn reload_changes(
     old: &PaperConfig,
     new: &PaperConfig,
 ) -> Result<Vec<stratwright_core::ConfigChange>, String> {
-    let fixed = |what: &str| Err(format!("restart needed: {what} changed"));
+    if let Some(e) = needs_restart(old, new) {
+        return Err(e);
+    }
+    Ok(diff(hot_settings(old)?, hot_settings(new)?))
+}
+
+/// The settings of `now` that differ from `was` (both from
+/// [`hot_settings`], so in the same order).
+fn diff(
+    was: Vec<stratwright_core::ConfigChange>,
+    now: Vec<stratwright_core::ConfigChange>,
+) -> Vec<stratwright_core::ConfigChange> {
+    now.into_iter()
+        .zip(was)
+        .filter(|(n, w)| n != w)
+        .map(|(n, _)| n)
+        .collect()
+}
+
+/// What in `new` a session that runs `old` cannot take while it runs, as
+/// "restart needed: … changed"; `None` if nothing.
+fn needs_restart(old: &PaperConfig, new: &PaperConfig) -> Option<String> {
+    let fixed = |what: &str| Some(format!("restart needed: {what} changed"));
     if old.journal != new.journal {
         return fixed("journal");
     }
@@ -528,13 +550,7 @@ pub fn reload_changes(
             return fixed("an exerciser's symbol or tick");
         }
     }
-    let (was, now) = (hot_settings(old)?, hot_settings(new)?);
-    Ok(now
-        .into_iter()
-        .zip(was)
-        .filter(|(n, w)| n != w)
-        .map(|(n, _)| n)
-        .collect())
+    None
 }
 
 /// Every hot setting of `cfg` as absolute config events (the limits, then
@@ -1225,39 +1241,65 @@ fn spawn_reloader(
     });
 }
 
-fn session(
+/// What a session of `cfg` starts from, once every check a start makes
+/// before it reads keys, touches the network or writes a file has passed.
+/// [`check`] stops here; `session` goes on from it.
+struct Planned {
+    /// As the session runs it: the dry run's journal, the hard caps.
+    cfg: PaperConfig,
+    caps: HardCaps,
+    /// The caps are not saved beside the journal yet.
+    unsaved: bool,
+    existed: bool,
+    engine: Engine,
+    blocked: BTreeSet<String>,
+    /// How the file differs from the config the journal began with
+    /// ([`reload_changes`]).
+    changed: Vec<stratwright_core::ConfigChange>,
+    /// What the session sends first: the caps record, then, on a journal
+    /// that began, every hot setting.
+    startup: Vec<stratwright_core::ConfigChange>,
+    lc: LiveConfig,
+    seed_account: Option<stratwright_core::AccountSnapshot>,
+    note: Option<String>,
+}
+
+fn plan(
     mut cfg: PaperConfig,
     mode: Mode,
-    path: PathBuf,
     seed_account: Option<stratwright_core::AccountSnapshot>,
-) -> Result<String, String> {
+) -> Result<Planned, String> {
     seed_allowed(mode, seed_account.is_some())?;
     if mode == Mode::DryRun {
         cfg.journal = dry_journal(&cfg.journal);
     }
     let blocked = blocked()?;
-    let creds = Credentials::from_env()?;
     let existed = journal::seed_of(&cfg.journal)
         .map_err(|e| format!("{}: {e}", cfg.journal.display()))?
         .is_some();
     let (seed_account, note) = seed_for(seed_account, existed, &cfg);
-    if let Some(n) = note {
-        eprintln!("{n}");
-    }
     let (caps, unsaved) = caps_for(mode, &cfg.journal, existed, || {
         std::env::var("SW_PAPER_CAPS").ok()
     })?;
     cfg.hard_caps = caps;
-    let lim = cfg.effective();
     let seed = session_seed(&cfg)?;
     let mut origin = origin_of(&cfg)?;
     origin.hard_caps = caps;
-    reload_changes(&origin, &cfg).map_err(|e| {
-        format!(
+    // What only a new journal can change, then the file's settings as a
+    // start sends them: a value a strategy or exerciser refuses is refused
+    // in its own words, journal or not.
+    if let Some(e) = needs_restart(&origin, &cfg) {
+        return Err(format!(
             "refusing: {e} since {} began; start a new journal",
             cfg.journal.display()
-        )
-    })?;
+        ));
+    }
+    let settings = hot_settings(&cfg)?;
+    let changed = if existed {
+        diff(hot_settings(&origin)?, settings.clone())
+    } else {
+        vec![]
+    };
     let engine = build_engine(&origin, seed)?;
     // A dry run sends no order anywhere, so it may follow any symbol.
     if mode != Mode::DryRun {
@@ -1275,6 +1317,151 @@ fn session(
             }
         }
     }
+    // A journal that existed has been replayed to its own last settings;
+    // this session runs on the file's, sent as absolute values.
+    // First, for the journal's record: the caps this session runs under
+    // (a comment, so it changes nothing).
+    let mut startup = vec![caps_record(&caps)];
+    if existed {
+        startup.extend(settings);
+    }
+    let lc = live_config(&cfg, seed, seed_account.is_some())?;
+    Ok(Planned {
+        cfg,
+        caps,
+        unsaved,
+        existed,
+        engine,
+        blocked,
+        changed,
+        startup,
+        lc,
+        seed_account,
+        note,
+    })
+}
+
+/// `check`: whether a session of `cfg` (read from `path`) would start, and
+/// what it would run, without starting it. It runs every check a start
+/// runs before it reads keys, touches the network or writes a file, in the
+/// same order and with the same messages. `dry_run` and `live` check the
+/// start of that kind of session (the dry run's journal, no blocked-symbol
+/// refusal; live caps, which `SW_PAPER_CAPS` does not raise). It does not
+/// check what is outside the config: keys, `STRATWRIGHT_MODE`, `--live`
+/// and its confirmation.
+///
+/// It reports each strategy (in id order: exercisers, then
+/// `[[strategy]]` tables), the caps and limits in force, and whether the
+/// journal has begun. If it has, it lists what in the file differs from
+/// the config the journal began with: the settings a start sends that
+/// change something ([`reload_changes`]).
+pub fn check(cfg: PaperConfig, path: &Path, dry_run: bool, live: bool) -> Result<String, String> {
+    use std::fmt::Write as _;
+    let mode = match (dry_run, live) {
+        (true, true) => return Err("refusing: --dry-run or --live, not both".into()),
+        (true, false) => Mode::DryRun,
+        (false, true) => Mode::Live,
+        (false, false) => Mode::Paper,
+    };
+    let p = plan(cfg, mode, None)?;
+    let c = &p.cfg;
+    let exercisers = c.exerciser.len();
+    let mut what = std::collections::BTreeMap::new();
+    for (i, e) in c.exerciser.iter().enumerate() {
+        what.insert(i, format!("exerciser on {}", e.symbol));
+    }
+    for (k, t) in c.strategy.iter().enumerate() {
+        let built = crate::registry::registry().build(t)?;
+        let kind = t
+            .get("kind")
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default();
+        let on: Vec<String> = built.instruments.iter().map(ToString::to_string).collect();
+        what.insert(exercisers + k, format!("{kind} on {}", on.join(", ")));
+    }
+    let kind = match mode {
+        Mode::Paper => "paper",
+        Mode::DryRun => "dry-run",
+        Mode::Live => "live",
+    };
+    let mut out = format!("ok: a {kind} session of {} would start\n", path.display());
+    for (id, w) in &what {
+        let _ = writeln!(out, "strategy {id}: {w}");
+    }
+    let lim = c.effective();
+    let _ = writeln!(
+        out,
+        "caps{}: ${} per order, ${} per position, {} open orders, ${} daily loss; hard caps {}",
+        if p.caps == HardCaps::default() {
+            ""
+        } else {
+            " (raised by SW_PAPER_CAPS)"
+        },
+        lim.order,
+        lim.position,
+        lim.open_orders,
+        lim.daily_loss,
+        p.caps.render()
+    );
+    let j = c.journal.display();
+    if !p.existed {
+        let _ = writeln!(
+            out,
+            "journal {j}: new; its first start keeps this file as its starting config"
+        );
+    } else if p.changed.is_empty() {
+        let _ = writeln!(
+            out,
+            "journal {j}: begun; the file changes nothing in the config it began with"
+        );
+    } else {
+        let names: Vec<String> = p
+            .changed
+            .iter()
+            .map(|ch| match ch.target {
+                None => "limits".to_owned(),
+                Some(id) => {
+                    let id = usize::from(id.0);
+                    format!(
+                        "strategy {id} ({})",
+                        what.get(&id).map_or("?", String::as_str)
+                    )
+                }
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "journal {j}: begun; a start changes, from the config it began with: {}",
+            names.join("; ")
+        );
+    }
+    Ok(out)
+}
+
+fn session(
+    cfg: PaperConfig,
+    mode: Mode,
+    path: PathBuf,
+    seed_account: Option<stratwright_core::AccountSnapshot>,
+) -> Result<String, String> {
+    let Planned {
+        cfg,
+        caps,
+        unsaved,
+        existed,
+        engine,
+        blocked,
+        startup,
+        lc,
+        seed_account,
+        note,
+        ..
+    } = plan(cfg, mode, seed_account)?;
+    let creds = Credentials::from_env()?;
+    if let Some(n) = note {
+        eprintln!("{n}");
+    }
+    let lim = cfg.effective();
     if let Some(dir) = cfg.journal.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
@@ -1307,14 +1494,6 @@ fn session(
         lim.daily_loss,
         caps.render()
     );
-    // A journal that existed has been replayed to its own last settings;
-    // this session runs on the file's, sent as absolute values.
-    // First, for the journal's record: the caps this session runs under
-    // (a comment, so it changes nothing).
-    let mut startup = vec![caps_record(&caps)];
-    if existed {
-        startup.extend(hot_settings(&cfg)?);
-    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -1335,7 +1514,6 @@ fn session(
             cfg.journal.display()
         );
     }
-    let lc = live_config(&cfg, seed, seed_account.is_some())?;
     rt.block_on(async move {
         let (h, inputs) = channels(&lc);
         let acfg = AdapterConfig {
@@ -2183,6 +2361,63 @@ fast = 5
 slow = 20
 weight = 0.1
 "#;
+
+    /// `check` numbers strategies as the engine does (exercisers, then
+    /// tables) and names what each trades; it takes one kind of session.
+    #[test]
+    fn check_reports_strategies_in_id_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("j.jsonl");
+        let text = format!(
+            "journal = {journal:?}\nseed = 1\nbudget_usd = 1000\n\
+             [[exerciser]]\nsymbol = \"BTC/USD\"\nqty = \"0.0001\"\nevery_minutes = 30\n\
+             [[exerciser]]\nsymbol = \"ETH/USD\"\nqty = \"0.001\"\nevery_minutes = 30\n\
+             [[strategy]]\nkind = \"sma_cross\"\nsymbol = \"SPY\"\nfast = 5\nslow = 20\nweight = 0.1\n\
+             [[strategy]]\nkind = \"sma_cross\"\nsymbol = \"QQQ\"\nfast = 2\nslow = 9\nweight = 0.2\n"
+        );
+        let c = PaperConfig::parse(&text).unwrap();
+        let out = check(c.clone(), Path::new("c.toml"), true, false).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "ok: a dry-run session of c.toml would start");
+        assert_eq!(
+            lines[1..5],
+            [
+                "strategy 0: exerciser on BTC/USD",
+                "strategy 1: exerciser on ETH/USD",
+                "strategy 2: sma_cross on SPY",
+                "strategy 3: sma_cross on QQQ",
+            ]
+        );
+        assert_eq!(
+            check(c.clone(), Path::new("c.toml"), true, true).unwrap_err(),
+            "refusing: --dry-run or --live, not both"
+        );
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        // What the session would send first: on a new journal only the
+        // caps record (its strategies are built from this file); on one
+        // that began, every setting too, as absolute values.
+        let p = plan(c.clone(), Mode::DryRun, None).unwrap();
+        assert!(!p.existed);
+        assert_eq!(p.startup, [caps_record(&p.caps)]);
+        let dry = dry_journal(&journal);
+        let start = stratwright_live::Record::Start {
+            ts: Timestamp::from_secs(1_800_000_000),
+            seed: 1,
+            target: None,
+            adopted: vec![],
+            cash: None,
+        };
+        std::fs::write(&dry, serde_json::to_string(&start).unwrap() + "\n").unwrap();
+        std::fs::write(origin_path(&dry), &text).unwrap();
+        let p = plan(c.clone(), Mode::DryRun, None).unwrap();
+        assert!(p.existed);
+        let mut want = vec![caps_record(&p.caps)];
+        want.extend(hot_settings(&p.cfg).unwrap());
+        assert_eq!(want.len(), 6, "the limits, 2 exercisers, 2 tables");
+        assert_eq!(p.startup, want);
+        assert_eq!(p.changed, vec![], "the file it began with");
+    }
 
     /// Every start on an existing journal sends each table as its
     /// strategy's setting, after the exercisers', in the table's own types.
