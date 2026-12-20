@@ -68,6 +68,7 @@ mod tests {
             },
             tif: T::Gtc,
             extended_hours: false,
+            position_intent: None,
         };
         assert_eq!(check(&c, i, &o), Ok(()));
         o.tif = T::Day;

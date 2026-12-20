@@ -36,6 +36,7 @@ fn buy(c: u8, limit: rust_decimal::Decimal) -> Record {
                 },
                 tif: TimeInForce::Day,
                 extended_hours: false,
+                position_intent: None,
             },
         }],
     }

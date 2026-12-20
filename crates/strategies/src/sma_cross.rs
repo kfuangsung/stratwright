@@ -96,6 +96,7 @@ impl Strategy for SmaCross {
                     kind: OrderKind::Market,
                     tif: tif(class),
                     extended_hours: false,
+                    position_intent: None,
                 });
                 self.long = true;
                 ctx.decide(
@@ -113,6 +114,7 @@ impl Strategy for SmaCross {
                     kind: OrderKind::Market,
                     tif: tif(self.instrument.asset_class()),
                     extended_hours: false,
+                    position_intent: None,
                 });
             }
             self.long = false;

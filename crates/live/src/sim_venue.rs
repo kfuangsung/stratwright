@@ -345,6 +345,7 @@ mod tests {
                 },
                 tif: TimeInForce::Day,
                 extended_hours: false,
+                position_intent: None,
             },
         };
         v.execute(&buy).await.unwrap();

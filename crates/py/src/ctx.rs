@@ -17,8 +17,8 @@ use pyo3::{
 };
 use rust_decimal::Decimal;
 use stratwright_core::{
-    ClientOrderId, LogLevel, OrderIntent, OrderKind, Price, Qty, Side, SymbolId, TimeInForce,
-    Timestamp,
+    ClientOrderId, LogLevel, OrderIntent, OrderKind, PositionIntent, Price, Qty, Side, SymbolId,
+    TimeInForce, Timestamp,
 };
 use stratwright_engine::Ctx;
 use stratwright_research::instrument_id;
@@ -83,6 +83,20 @@ fn side_of(s: &str) -> PyResult<Side> {
             "side {s:?}: use \"buy\" or \"sell\""
         ))),
     }
+}
+
+fn intent_of(s: &str) -> PyResult<PositionIntent> {
+    Ok(match s {
+        "buy_to_open" => PositionIntent::BuyToOpen,
+        "buy_to_close" => PositionIntent::BuyToClose,
+        "sell_to_open" => PositionIntent::SellToOpen,
+        "sell_to_close" => PositionIntent::SellToClose,
+        _ => {
+            return Err(PyValueError::new_err(format!(
+                "position_intent {s:?}: use buy_to_open, buy_to_close, sell_to_open or sell_to_close"
+            )));
+        }
+    })
 }
 
 fn side_name(s: Side) -> &'static str {
@@ -234,8 +248,11 @@ impl PyCtx {
     /// Queues an order and returns its id. `qty` and prices take a
     /// `Decimal` (exact) or a `float`. `side`: buy or sell; `kind`: market,
     /// limit, stop or stop_limit; `tif`: day, gtc, ioc, fok, opg or cls.
-    /// The risk gate may still reject it: watch for `order` events.
-    #[pyo3(signature = (sym, side, qty, kind="market", limit=None, stop=None, tif="day", extended_hours=false))]
+    /// `position_intent`: buy_to_open, buy_to_close, sell_to_open or
+    /// sell_to_close, agreeing with `side`; a close may only reduce the
+    /// position. The risk gate may still reject it: watch for `order`
+    /// events.
+    #[pyo3(signature = (sym, side, qty, kind="market", limit=None, stop=None, tif="day", extended_hours=false, position_intent=None))]
     #[allow(clippy::too_many_arguments)]
     fn submit(
         &self,
@@ -247,6 +264,7 @@ impl PyCtx {
         stop: Option<&Bound<'_, PyAny>>,
         tif: &str,
         extended_hours: bool,
+        position_intent: Option<&str>,
     ) -> PyResult<String> {
         let px = |v: Option<&Bound<'_, PyAny>>, what: &str| -> PyResult<Price> {
             let v =
@@ -280,6 +298,7 @@ impl PyCtx {
             kind,
             tif: tif_of(tif)?,
             extended_hours,
+            position_intent: position_intent.map(intent_of).transpose()?,
         };
         self.with(|c| c.submit(intent).to_string())
     }

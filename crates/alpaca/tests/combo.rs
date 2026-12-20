@@ -284,6 +284,7 @@ fn spread(a: ClientOrderId, b: ClientOrderId, units: Decimal, low: SymbolId) -> 
         kind: OrderKind::Market,
         tif: TimeInForce::Day,
         extended_hours: false,
+        position_intent: None,
     };
     Command::SubmitCombo {
         strategy: StrategyId(0),

@@ -93,6 +93,7 @@ impl Strategy for PickByDelta {
                         kind: OrderKind::Market,
                         tif: TimeInForce::Day,
                         extended_hours: false,
+                        position_intent: None,
                     });
                 }
             }

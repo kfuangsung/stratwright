@@ -433,6 +433,7 @@ mod tests {
             kind,
             tif: TimeInForce::Day,
             extended_hours: false,
+            position_intent: None,
         }
     }
 

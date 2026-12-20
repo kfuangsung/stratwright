@@ -513,6 +513,7 @@ async fn foreign_orders_are_left_alone() {
         },
         tif: TimeInForce::Gtc,
         extended_hours: false,
+        position_intent: None,
     };
     h.venue
         .execute(&Command::Submit {

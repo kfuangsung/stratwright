@@ -6,8 +6,8 @@ use std::fmt;
 
 use rust_decimal::Decimal;
 use stratwright_core::{
-    ClientOrderId, Instruments, Ledger, Money, OrderIntent, Price, Qty, Side, StrategyId,
-    VenueCapabilities, Violation, capabilities, notional,
+    ClientOrderId, Instruments, Ledger, Money, OrderIntent, PositionIntent, Price, Qty, Side,
+    StrategyId, VenueCapabilities, Violation, capabilities, notional,
 };
 
 use crate::cache::{MarketCache, to_price};
@@ -124,6 +124,18 @@ pub enum RiskReject {
     /// An open order on the same symbol has the opposite side (venues refuse
     /// these as potential wash trades).
     OpposingOrder(ClientOrderId),
+    /// The position intent names the other side.
+    IntentSide {
+        intent: PositionIntent,
+        side: Side,
+    },
+    /// A close larger than the account's position, counting the open
+    /// orders on its side as filled.
+    CloseExceedsPosition {
+        /// Held on the side this order closes (zero or more).
+        held: Qty,
+        closing: Qty,
+    },
 }
 
 impl fmt::Display for RiskReject {
@@ -148,6 +160,13 @@ impl fmt::Display for RiskReject {
             }
             Self::ShortingNotAllowed => f.write_str("shorting not allowed"),
             Self::OpposingOrder(cid) => write!(f, "opposing open order {cid}"),
+            Self::IntentSide { intent, side } => {
+                write!(f, "position intent {intent:?} disagrees with side {side:?}")
+            }
+            Self::CloseExceedsPosition { held, closing } => write!(
+                f,
+                "close of {closing} exceeds the account's position of {held} to close"
+            ),
         }
     }
 }
@@ -175,6 +194,65 @@ fn reference_price(o: &OrderIntent, cache: &MarketCache) -> Option<Price> {
         .or_else(|| cache.touch(o.sym, o.side == Side::Buy).and_then(to_price))
 }
 
+/// A close may only reduce the account's position: with every open order
+/// on its side filled, it may not cross zero.
+///
+/// The account's position is the most it could be by any of three views:
+/// this engine's own fills; the venue's latest `Account` reply; that reply
+/// moved by this engine's fills since. So a position the engine never
+/// traded (an earlier program's, an assignment) can be closed once the
+/// strategy has asked for the account, and a fill racing the reply never
+/// makes a close look too big. A stale view can let through a close the
+/// account no longer covers; the venue still has the final say (Alpaca
+/// refuses an option close of more than is held). The strategy's own
+/// position is not checked: closing what another strategy or program opened
+/// is allowed, and shows up in `Engine::conflicts`.
+///
+/// The order being replaced does not count, so a close stepped by replaces
+/// counts once, at its new size. An order whose replace the venue has not
+/// confirmed yet and its replacement count once, as the larger.
+fn check_close(input: &RiskInput<'_>, o: &OrderIntent) -> Result<(), RiskReject> {
+    let RiskInput {
+        instruments,
+        ledger,
+        book,
+        replacing,
+        ..
+    } = *input;
+    let side: Vec<_> = book
+        .open_orders()
+        .filter(|x| Some(x.cid) != replacing && x.intent.sym == o.sym && x.intent.side == o.side)
+        .collect();
+    let mut pending = Decimal::ZERO;
+    for x in &side {
+        if side.iter().any(|y| y.replaces == Some(x.cid)) {
+            continue; // counted with its replacement
+        }
+        let replaced = x
+            .replaces
+            .and_then(|c| side.iter().find(|y| y.cid == c))
+            .map_or(Decimal::ZERO, |y| y.remaining().0);
+        pending += x.remaining().0.max(replaced);
+    }
+    // What is held on the side this order closes: long for a sell.
+    let held = |q: Decimal| (-o.side.sign() * q).max(Decimal::ZERO);
+    let mut most = held(ledger.qty(o.sym).0);
+    if let (Some(inst), Some(v)) = (instruments.get(o.sym), &book.venue_positions) {
+        let reported = v.reported.get(&inst.id).copied().unwrap_or_default();
+        let since = v.fills_since.get(&inst.id).copied().unwrap_or_default();
+        most = most.max(held(reported)).max(held(reported + since));
+    }
+    let held = most;
+    let closing = pending + o.qty.0;
+    if closing > held {
+        return Err(RiskReject::CloseExceedsPosition {
+            held: Qty(held),
+            closing: Qty(closing),
+        });
+    }
+    Ok(())
+}
+
 pub(crate) fn check(input: &RiskInput<'_>, o: &OrderIntent) -> Result<(), RiskReject> {
     let RiskInput {
         limits,
@@ -194,6 +272,17 @@ pub(crate) fn check(input: &RiskInput<'_>, o: &OrderIntent) -> Result<(), RiskRe
         .get(o.sym)
         .ok_or(RiskReject::UnknownInstrument)?;
     capabilities::check(caps, inst, o).map_err(RiskReject::Capability)?;
+    if let Some(intent) = o.position_intent {
+        if intent.side() != o.side {
+            return Err(RiskReject::IntentSide {
+                intent,
+                side: o.side,
+            });
+        }
+        if intent.is_close() {
+            check_close(input, o)?;
+        }
+    }
 
     let px = reference_price(o, cache).ok_or(RiskReject::NoReferencePrice)?;
     let mult = inst.multiplier;

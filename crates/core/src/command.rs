@@ -185,6 +185,12 @@ pub struct ComboLeg {
     pub sym: SymbolId,
     pub side: Side,
     pub ratio: u32,
+    /// As [`OrderIntent::position_intent`](crate::OrderIntent), for this leg.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub position_intent: Option<crate::PositionIntent>,
 }
 
 /// A multi-leg order: `qty` combo units of `legs`.

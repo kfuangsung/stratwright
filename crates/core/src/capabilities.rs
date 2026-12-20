@@ -188,6 +188,7 @@ mod tests {
             kind,
             tif,
             extended_hours: false,
+            position_intent: None,
         }
     }
 
