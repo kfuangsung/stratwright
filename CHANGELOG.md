@@ -9,6 +9,11 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- `ChainQuote::tradable`: whether the venue takes orders in the
+  contract, from Alpaca's contract list (`None` when it leaves the flag
+  out). It is journaled only when present. `stratwright_alpaca::map`'s
+  `open_interest` is now `contract_info`, which returns both facts, and
+  a failed contract list now reads `contract list: …`.
 - **`Backtest::until(ts)`** ends a run once the next item (market data,
   a report or reply, a timer, a command reaching the venue) is after
   `ts`, and still stops the strategies. Before this, a strategy with a

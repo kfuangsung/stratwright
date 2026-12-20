@@ -322,10 +322,10 @@ impl QuoteAt {
 /// One contract of an option chain with its latest quote. A side with no
 /// quote is 0.
 ///
-/// `ts`, `iv`, `greeks` and `open_interest` are what the source reports
-/// (`None` when it reports nothing). They are journaled only when present,
-/// so a chain journaled before they existed reads back with all four
-/// `None`.
+/// `ts`, `iv`, `greeks`, `open_interest` and `tradable` are what the
+/// source reports (`None` when it reports nothing). They are journaled
+/// only when present, so a chain journaled before they existed reads back
+/// with them all `None`.
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ChainQuote {
@@ -358,10 +358,17 @@ pub struct ChainQuote {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub open_interest: Option<u64>,
+    /// Whether the venue takes orders in the contract now.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub tradable: Option<bool>,
 }
 
 impl ChainQuote {
-    /// A contract with only its quote: no time, IV, Greeks or open interest.
+    /// A contract with only its quote: no time, IV, Greeks, open interest
+    /// or tradability.
     pub fn new(id: crate::InstrumentId, bid: f64, ask: f64, bid_size: f64, ask_size: f64) -> Self {
         Self {
             id,
@@ -373,6 +380,7 @@ impl ChainQuote {
             iv: None,
             greeks: None,
             open_interest: None,
+            tradable: None,
         }
     }
 

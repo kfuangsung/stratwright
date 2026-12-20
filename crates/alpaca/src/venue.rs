@@ -330,12 +330,12 @@ impl AlpacaVenue {
         ))
     }
 
-    /// Open interest per OCC symbol for the contracts `r` asks for, from
-    /// the trading API's contract list, every page of it.
-    async fn open_interest(
+    /// Open interest and tradability per OCC symbol for the contracts `r`
+    /// asks for, from the trading API's contract list, every page of it.
+    async fn contract_info(
         &self,
         r: &stratwright_core::ChainRequest,
-    ) -> Result<BTreeMap<String, u64>, String> {
+    ) -> Result<BTreeMap<String, map::ContractInfo>, String> {
         let bound = |k: Option<stratwright_core::Price>| k.map(|k| k.0.normalize().to_string());
         let mut req = GetOptionContractsRequest {
             underlying_symbols: Some(r.underlying.clone()),
@@ -358,7 +358,7 @@ impl AlpacaVenue {
                 .get_option_contracts(&req)
                 .await
                 .map_err(|e| e.to_string())?;
-            map::open_interest(&mut out, &page.option_contracts);
+            map::contract_info(&mut out, &page.option_contracts);
             match page.next_page_token {
                 Some(t) if !t.is_empty() => {
                     if req.page_token.as_ref() == Some(&t) {
@@ -1510,14 +1510,17 @@ impl Venue for AlpacaVenue {
                 limit: Some(1000),
                 ..Default::default()
             };
-            // Snapshots carry quotes, IV and Greeks; open interest is only on
-            // the trading API's contract list. A chain without the counts it
-            // promises is refused whole, never answered with them missing.
-            let (snaps, oi) = tokio::join!(c.get_option_chain(&q), self.open_interest(r));
-            return match (snaps, oi) {
-                (Ok(m), Ok(oi)) => DataPayload::OptionChain(map::chain_quotes(r, m.values(), &oi)),
+            // Snapshots carry quotes, IV and Greeks; open interest and
+            // tradability are only on the trading API's contract list. A
+            // chain without what it promises is refused whole, never
+            // answered with it missing.
+            let (snaps, info) = tokio::join!(c.get_option_chain(&q), self.contract_info(r));
+            return match (snaps, info) {
+                (Ok(m), Ok(info)) => {
+                    DataPayload::OptionChain(map::chain_quotes(r, m.values(), &info))
+                }
                 (Err(e), _) => DataPayload::Error(e.to_string()),
-                (_, Err(e)) => DataPayload::Error(format!("open interest: {e}")),
+                (_, Err(e)) => DataPayload::Error(format!("contract list: {e}")),
             };
         }
         if matches!(req, DataRequest::Account) {
