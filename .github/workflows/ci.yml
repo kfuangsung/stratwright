@@ -23,6 +23,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-targets --all-features
+      # A program that adds strategy kinds may turn on toml's
+      # preserve_order; strategy tables must reach their strategies as the
+      # same text either way.
+      - run: cargo test -p stratwright-cli --lib --features toml/preserve_order
 
   lint:
     name: fmt + clippy

@@ -460,7 +460,7 @@ fn real_main() -> Result<(), String> {
             dry_run,
             seed_account,
         } => {
-            let cfg = read_paper(&config)?;
+            let cfg = paper::read_checked(registry::registry(), &config)?;
             if dry_run {
                 print!("{}", paper::dry_run(cfg, config, seed_account.as_deref())?);
             } else {
@@ -470,7 +470,7 @@ fn real_main() -> Result<(), String> {
         Cmd::Live { config, live } => {
             // The flag is checked before the config is even read.
             paper::live_preflight(live, Some("live"), true)?;
-            let cfg = read_paper(&config)?;
+            let cfg = paper::read_checked(registry::registry(), &config)?;
             println!("{}", paper::live(cfg, live, config)?);
         }
         Cmd::Decisions(DecisionsCmd::Export {
