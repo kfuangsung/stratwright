@@ -18,6 +18,7 @@ use stratwright_core::{
     AccountEvent, AccountOrder, AccountPosition, AccountSnapshot, ChainGreeks, ChainQuote,
     ChainRequest, ClientOrderId, ExpiryKind, Fill, InstrumentId, Instruments, Money, OrderIntent,
     OrderKind, OrderUpdate, Price, Qty, RejectReason, Side, TimeInForce as Tif, Timestamp,
+    UnmodelledEntry, UnmodelledKind,
 };
 use stratwright_live::{OrderState, VenueError, parse_cid, render_cid};
 
@@ -559,10 +560,21 @@ fn decimal(s: &str) -> Option<Decimal> {
         .ok()
 }
 
+/// An Alpaca enum as Alpaca writes it.
+macro_rules! raw {
+    ($v:expr) => {
+        serde_json::to_value($v)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+    };
+}
+
 /// Alpaca's account, positions and open orders as an [`AccountSnapshot`]
 /// stamped `as_of`. A figure Alpaca leaves out, or writes unreadably, is
-/// `None`. Positions and orders in an asset class or symbol stratwright does
-/// not model are left out.
+/// `None`. A position or order stratwright cannot model (an unparseable
+/// symbol, an unmodelled asset class, an unreadable quantity or side) is
+/// listed in `unmodelled` instead, with Alpaca's symbol unchanged; an asset
+/// class the Alpaca client does not know reads `unknown`.
 ///
 /// Position quantities are signed by `side`, whichever sign Alpaca writes
 /// them with; `qty_available` is signed like `qty`.
@@ -574,33 +586,55 @@ pub fn account_snapshot(
     as_of: Option<Timestamp>,
 ) -> AccountSnapshot {
     let money = |s: &Option<String>| s.as_deref().and_then(decimal).map(Money);
-    let mut out: Vec<AccountPosition> = positions
-        .iter()
-        .filter_map(|p| {
-            let id = instrument(&p.symbol, Class::of(&p.asset_class)?)?;
-            let sign = |q: Decimal| match p.side {
-                PositionSide::Short => -q.abs(),
-                _ => q,
-            };
-            let qty = sign(decimal(&p.qty)?);
-            Some(AccountPosition {
-                sym: instruments.lookup(&id),
-                id,
-                qty: Qty(qty),
-                qty_available: p
-                    .qty_available
-                    .as_deref()
-                    .and_then(decimal)
-                    .map(|q| Qty(sign(q.abs()))),
-                avg_entry_price: decimal(&p.avg_entry_price).map(Price),
-                current_price: p.current_price.as_deref().and_then(decimal).map(Price),
-                market_value: money(&p.market_value),
-                unrealized_pl: money(&p.unrealized_pl),
-                unrealized_plpc: p.unrealized_plpc.as_deref().and_then(decimal),
-            })
-        })
-        .collect();
+    let mut out: Vec<AccountPosition> = vec![];
+    let mut unmodelled: Vec<UnmodelledEntry> = vec![];
+    for p in positions {
+        let sign = |q: Decimal| match p.side {
+            PositionSide::Short => -q.abs(),
+            _ => q,
+        };
+        let qty = decimal(&p.qty).map(sign);
+        let id = Class::of(&p.asset_class)
+            .ok_or("unmodelled asset class")
+            .and_then(|c| instrument(&p.symbol, c).ok_or("unparseable symbol"));
+        let (id, qty) = match (id, qty) {
+            (Ok(id), Some(qty)) => (id, qty),
+            (id, qty) => {
+                unmodelled.push(UnmodelledEntry {
+                    kind: UnmodelledKind::Position,
+                    symbol: p.symbol.clone(),
+                    asset_class: raw!(&p.asset_class),
+                    qty,
+                    side: match p.side {
+                        PositionSide::Long => Some(Side::Buy),
+                        PositionSide::Short => Some(Side::Sell),
+                        _ => None,
+                    },
+                    reason: id.err().unwrap_or("unreadable quantity").into(),
+                });
+                continue;
+            }
+        };
+        out.push(AccountPosition {
+            sym: instruments.lookup(&id),
+            id,
+            qty: Qty(qty),
+            qty_available: p
+                .qty_available
+                .as_deref()
+                .and_then(decimal)
+                .map(|q| Qty(sign(q.abs()))),
+            avg_entry_price: decimal(&p.avg_entry_price).map(Price),
+            current_price: p.current_price.as_deref().and_then(decimal).map(Price),
+            market_value: money(&p.market_value),
+            unrealized_pl: money(&p.unrealized_pl),
+            unrealized_plpc: p.unrealized_plpc.as_deref().and_then(decimal),
+        });
+    }
     out.sort_by(|a, b| a.id.cmp(&b.id));
+    let (orders, more) = account_orders(orders, instruments);
+    unmodelled.extend(more);
+    unmodelled.sort_by(|a, b| (&a.symbol, a.kind).cmp(&(&b.symbol, b.kind)));
     AccountSnapshot {
         as_of,
         cash: money(&acct.cash),
@@ -610,15 +644,24 @@ pub fn account_snapshot(
         options_buying_power: money(&acct.options_buying_power),
         maintenance_margin: money(&acct.maintenance_margin),
         positions: out,
-        orders: account_orders(orders, instruments),
+        orders,
+        unmodelled,
     }
 }
 
 /// Open orders as an account snapshot lists them: a multi-leg order as its
 /// legs, each under our id when the combo is ours, ordered by instrument
-/// then venue id.
-pub fn account_orders(orders: &[Order], instruments: &Instruments) -> Vec<AccountOrder> {
+/// then venue id; and those it cannot model, ordered by symbol.
+pub fn account_orders(
+    orders: &[Order],
+    instruments: &Instruments,
+) -> (Vec<AccountOrder>, Vec<UnmodelledEntry>) {
     let mut out = vec![];
+    let mut unmodelled = vec![];
+    let mut push = |r: Result<AccountOrder, UnmodelledEntry>| match r {
+        Ok(o) => out.push(o),
+        Err(u) => unmodelled.push(u),
+    };
     for o in orders {
         match o.legs.as_deref() {
             Some(legs) if !legs.is_empty() => {
@@ -628,36 +671,46 @@ pub fn account_orders(orders: &[Order], instruments: &Instruments) -> Vec<Accoun
                         .iter()
                         .find(|(_, l)| std::ptr::eq(*l, leg))
                         .map(|(c, _)| *c);
-                    out.extend(account_order(leg, cid, instruments));
+                    push(account_order(leg, cid, instruments));
                 }
             }
-            _ => out.extend(account_order(o, None, instruments)),
+            _ => push(account_order(o, None, instruments)),
         }
     }
     out.sort_by(|a, b| (&a.id, &a.venue_id).cmp(&(&b.id, &b.venue_id)));
-    out
+    unmodelled.sort_by(|a, b| a.symbol.cmp(&b.symbol));
+    (out, unmodelled)
 }
 
 fn account_order(
     o: &Order,
     cid: Option<ClientOrderId>,
     instruments: &Instruments,
-) -> Option<AccountOrder> {
+) -> Result<AccountOrder, UnmodelledEntry> {
     use alpacars::trading::enums::PositionIntent as A;
     use stratwright_core::{PositionIntent as P, VenueOrderStatus as S};
-    let sym = o.symbol.as_deref()?;
-    let class = match o.asset_class.as_ref().and_then(Class::of) {
-        Some(c) => c,
+    let side = match o.side.as_ref() {
+        Some(OrderSide::Buy) => Some(Side::Buy),
+        Some(OrderSide::Sell) => Some(Side::Sell),
+        _ => None,
+    };
+    let left_out = |reason: &str| UnmodelledEntry {
+        kind: UnmodelledKind::Order,
+        symbol: o.symbol.clone().unwrap_or_default(),
+        asset_class: o.asset_class.as_ref().and_then(|a| raw!(a)),
+        qty: o.qty.as_deref().and_then(decimal),
+        side,
+        reason: reason.into(),
+    };
+    let sym = o.symbol.as_deref().ok_or_else(|| left_out("no symbol"))?;
+    let class = match o.asset_class.as_ref() {
+        Some(a) => Class::of(a).ok_or_else(|| left_out("unmodelled asset class"))?,
         None if InstrumentId::parse_occ(sym).is_ok() => Class::Option,
         None if sym.contains('/') => Class::Crypto,
         None => Class::Equity,
     };
-    let id = instrument(sym, class)?;
-    let side = match o.side.as_ref()? {
-        OrderSide::Buy => Side::Buy,
-        OrderSide::Sell => Side::Sell,
-        _ => return None,
-    };
+    let id = instrument(sym, class).ok_or_else(|| left_out("unparseable symbol"))?;
+    let side = side.ok_or_else(|| left_out("unreadable side"))?;
     let status = match &o.status {
         OrderStatus::PendingNew => S::PendingNew,
         OrderStatus::New => S::New,
@@ -672,14 +725,9 @@ fn account_order(
         OrderStatus::Rejected => S::Rejected,
         OrderStatus::Replaced => S::Replaced,
         OrderStatus::DoneForDay => S::DoneForDay,
-        other => S::Other(
-            serde_json::to_value(other)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_owned))
-                .unwrap_or_else(|| "unknown".into()),
-        ),
+        other => S::Other(raw!(other).unwrap_or_else(|| "unknown".into())),
     };
-    Some(AccountOrder {
+    Ok(AccountOrder {
         venue_id: o.id.to_string(),
         client_id: o.client_order_id.clone(),
         cid: cid.or_else(|| parse_cid(&o.client_order_id)),
@@ -1326,7 +1374,7 @@ mod tests {
     }
 
     #[test]
-    fn account_snapshots_sign_positions_by_side_and_skip_the_unmodelled() {
+    fn account_snapshots_sign_positions_by_side_and_list_the_unmodelled() {
         let acct: TradeAccount = serde_json::from_value(serde_json::json!({
             "id": "11111111-1111-4111-8111-111111111111",
             "account_number": "PA0MOCK", "status": "ACTIVE",
@@ -1343,6 +1391,7 @@ mod tests {
             alpaca_position("BTC/USD", "crypto", "long", "0.00029925"),
             alpaca_position("NOT AN OCC", "us_option", "long", "1"),
             alpaca_position("ESZ6", "us_future", "long", "1"),
+            alpaca_position("QQQ", "us_equity", "short", "lots"),
         ]))
         .unwrap();
         let mut inst = Instruments::new();
@@ -1399,6 +1448,55 @@ mod tests {
                 ),
             ],
             "ordered by instrument (equity, crypto, option); unparsed and unmodelled left out"
+        );
+        // ... and listed as Alpaca wrote them, by symbol.
+        type Row<'a> = (
+            &'a str,
+            Option<&'a str>,
+            Option<Decimal>,
+            Option<Side>,
+            &'a str,
+        );
+        let left: Vec<Row> = a
+            .unmodelled
+            .iter()
+            .map(|u| {
+                assert_eq!(u.kind, UnmodelledKind::Position);
+                (
+                    u.symbol.as_str(),
+                    u.asset_class.as_deref(),
+                    u.qty,
+                    u.side,
+                    u.reason.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            left,
+            [
+                // A class the Alpaca client does not know reads "unknown".
+                (
+                    "ESZ6",
+                    Some("unknown"),
+                    Some(dec!(1)),
+                    Some(Side::Buy),
+                    "unmodelled asset class"
+                ),
+                (
+                    "NOT AN OCC",
+                    Some("us_option"),
+                    Some(dec!(1)),
+                    Some(Side::Buy),
+                    "unparseable symbol"
+                ),
+                (
+                    "QQQ",
+                    Some("us_equity"),
+                    None,
+                    Some(Side::Sell),
+                    "unreadable quantity"
+                ),
+            ]
         );
         let p = &a.positions[0];
         assert_eq!(p.avg_entry_price, Some(Price(dec!(1.25))));
@@ -1484,7 +1582,15 @@ mod tests {
         let hi = inst.intern(stratwright_core::Instrument::with_defaults(
             InstrumentId::parse_occ(high).unwrap(),
         ));
-        let got = account_orders(&orders, &inst);
+        let (got, unmodelled) = account_orders(&orders, &inst);
+        // The order whose side Alpaca could not name is listed as left out.
+        assert_eq!(unmodelled.len(), 1);
+        let u = &unmodelled[0];
+        assert_eq!(
+            (u.kind, u.symbol.as_str(), u.side, u.reason.as_str()),
+            (UnmodelledKind::Order, "SPY", None, "unreadable side")
+        );
+        assert_eq!(u.qty, Some(dec!(1)));
         use stratwright_core::{PositionIntent as P, VenueOrderStatus as S};
         type Row = (String, Option<ClientOrderId>, Side, Option<P>, S);
         let view: Vec<Row> = got

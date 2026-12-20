@@ -30,7 +30,7 @@ pub use command::{
 pub use event::{
     AccountOrder, AccountPosition, AccountSnapshot, ChainGreeks, ChainQuote, ConfigChange,
     CustomEvent, DataEvent, DataPayload, Event, EventKind, OrderEvent, QuoteAt, SessionEvent,
-    SessionPhase, TimerEvent, VenueOrderStatus,
+    SessionPhase, TimerEvent, UnmodelledEntry, UnmodelledKind, VenueOrderStatus,
 };
 pub use feed::{Feed, SliceFeed, VecFeed};
 pub use ids::{

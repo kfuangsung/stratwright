@@ -118,6 +118,13 @@ async fn handler(State(m): State<Shared>, uri: Uri) -> Response {
             "avg_entry_price": "0.95", "qty": "-1", "side": "short",
             "market_value": "-45", "cost_basis": "-95", "unrealized_pl": "50",
             "current_price": "0.45", "qty_available": "-1"
+        }, {
+            // A contract under a symbol that is not standard OCC.
+            "asset_id": "aaaaaaaa-0000-4000-8000-000000000010",
+            "symbol": "SPY1X270115P600", "exchange": "", "asset_class": "us_option",
+            "avg_entry_price": "1.10", "qty": "-2", "side": "short",
+            "market_value": "-200", "cost_basis": "-220", "unrealized_pl": "20",
+            "current_price": "1.00", "qty_available": "-2"
         }])),
         "/v1beta1/options/snapshots/SPY" => match (m.mode, page) {
             (Mode::SnapshotsFail, _) => boom(),
@@ -355,6 +362,18 @@ async fn account_requests_answer_balances_and_every_position() {
     assert_eq!(o.status, stratwright_core::VenueOrderStatus::PendingNew);
     assert_eq!(o.limit_price, Some(Price(dec!(0.40))));
     assert_eq!(o.sym, inst.lookup(&id));
+    // The position it cannot model is listed, not dropped.
+    assert_eq!(a.unmodelled.len(), 1);
+    let u = &a.unmodelled[0];
+    assert_eq!(
+        (u.kind, u.symbol.as_str(), u.qty, u.side),
+        (
+            stratwright_core::UnmodelledKind::Position,
+            "SPY1X270115P600",
+            Some(dec!(-2)),
+            Some(stratwright_core::Side::Sell)
+        )
+    );
 }
 
 #[tokio::test]

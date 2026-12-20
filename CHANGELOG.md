@@ -65,6 +65,11 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
     status (`VenueOrderStatus`, whose `is_working` holds only for pending
     new, new, accepted and partially filled). A combo is listed as its
     legs.
+  - `unmodelled` (`UnmodelledEntry`): every position or open order the
+    venue reported that could not be read as a modelled instrument
+    (unparseable symbol, unmodelled asset class, unreadable quantity or
+    side), with the venue's symbol unchanged and the reason. Nothing is
+    dropped silently, so a strategy can fail closed on these.
   
   A figure the venue does not give is `None`, never zero.
   - Live (Alpaca): the account, positions and open orders, fetched
