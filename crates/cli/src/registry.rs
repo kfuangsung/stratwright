@@ -20,6 +20,15 @@
 //!
 //! Replay, shadow and decision export rebuild strategies from the config,
 //! so they must be run by the same program.
+//!
+//! A journal's strategies are built from the config it began with. After
+//! that, each `[[strategy]]` table reaches its strategy as a config event
+//! (`EventKind::Config`, targeted at it): the whole table as TOML, keys
+//! sorted, values as typed, `kind` included. It is sent at every start on
+//! an existing journal (unchanged tables give identical text), and on a
+//! reload for each table that changed. The strategy applies it or refuses
+//! it, and saves what it runs on in its state. Changing the number of
+//! tables, or a table's `kind`, still needs a new journal.
 
 use std::{collections::BTreeMap, sync::OnceLock};
 
@@ -46,9 +55,13 @@ impl std::fmt::Debug for Built {
 /// Builds a strategy from its `[[strategy]]` table (`kind` included).
 pub type Factory = fn(&toml::Table) -> Result<Built, String>;
 
+/// Checks a whole paper config's text: see [`Registry::with_check`].
+pub type Check = fn(&str) -> Result<(), String>;
+
 #[derive(Debug, Clone, Default)]
 pub struct Registry {
     kinds: BTreeMap<String, Factory>,
+    check: Option<Check>,
 }
 
 impl Registry {
@@ -67,6 +80,22 @@ impl Registry {
     pub fn add(&mut self, kind: impl Into<String>, f: Factory) -> &mut Self {
         self.kinds.insert(kind.into(), f);
         self
+    }
+
+    /// Sets (or replaces) a check on the whole config text, run when a
+    /// paper, dry-run or live session starts and before a reload is sent:
+    /// an error refuses the start or the reload. For rules across tables
+    /// (two strategies that must agree on a shared key) that no one
+    /// table's factory can see.
+    pub fn with_check(&mut self, f: Check) -> &mut Self {
+        self.check = Some(f);
+        self
+    }
+
+    /// The check [`with_check`](Self::with_check) set on `text`; `Ok` with
+    /// none.
+    pub fn check(&self, text: &str) -> Result<(), String> {
+        self.check.map_or(Ok(()), |f| f(text))
     }
 
     pub fn kinds(&self) -> impl Iterator<Item = &str> {

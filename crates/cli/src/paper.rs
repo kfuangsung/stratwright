@@ -479,11 +479,13 @@ fn parse_blocked(v: &str) -> Result<BTreeSet<String>, String> {
 
 /// What a reloaded config changes, as engine config events; or why it
 /// needs a restart instead. Hot: the risk limits the engine enforces (still
-/// clamped to the hard caps) and each exerciser's qty, cadence and
-/// distance. Everything else (journal, seed, budget, strategies, symbols,
-/// ticks, the daily loss limit) is fixed for the run. The adapter's own
-/// per-order guard keeps its startup value, so loosening below the hard cap
-/// takes a restart to reach the venue.
+/// clamped to the hard caps), each exerciser's qty, cadence and distance,
+/// and each `[[strategy]]` table, sent whole to its strategy, which applies
+/// or refuses it. Everything else (journal, seed, budget, the number of
+/// strategies, a table's `kind`, symbols, ticks, the daily loss limit) is
+/// fixed for the run. The adapter's own per-order guard keeps its startup
+/// value, so loosening below the hard cap takes a restart to reach the
+/// venue.
 pub fn reload_changes(
     old: &PaperConfig,
     new: &PaperConfig,
@@ -501,8 +503,16 @@ pub fn reload_changes(
     if old.exerciser.len() != new.exerciser.len() {
         return fixed("the list of strategies");
     }
-    if old.strategy != new.strategy {
-        return fixed("a [[strategy]] table");
+    if old.strategy.len() != new.strategy.len() {
+        return fixed("the list of [[strategy]] tables");
+    }
+    if old
+        .strategy
+        .iter()
+        .zip(&new.strategy)
+        .any(|(a, b)| a.get("kind") != b.get("kind"))
+    {
+        return fixed("a [[strategy]] table's kind");
     }
     if old.bar_adjustment != new.bar_adjustment {
         return fixed("bar_adjustment");
@@ -564,7 +574,75 @@ pub fn hot_settings(cfg: &PaperConfig) -> Result<Vec<stratwright_core::ConfigCha
             ),
         });
     }
+    // Registry strategies come after the exercisers (see `build_engine`).
+    for (i, t) in cfg.strategy.iter().enumerate() {
+        let id = u16::try_from(cfg.exerciser.len() + i).map_err(|_| "too many strategies")?;
+        out.push(strategy_setting(StrategyId(id), t)?);
+    }
     Ok(out)
+}
+
+/// A `[[strategy]]` table as its strategy's config event: the whole table,
+/// `kind` included, as TOML (keys sorted, values as typed: the same table
+/// always gives the same text). Only a table its kind's factory builds
+/// from, so startup and reload take the same tables.
+fn strategy_setting(
+    target: stratwright_core::StrategyId,
+    t: &toml::Table,
+) -> Result<stratwright_core::ConfigChange, String> {
+    crate::registry::registry().build(t)?;
+    Ok(stratwright_core::ConfigChange {
+        target: Some(target),
+        text: table_text(t)?,
+    })
+}
+
+/// A table as TOML text: keys sorted, integers, floats and dates as
+/// typed, and reading it back gives the same table.
+fn table_text(t: &toml::Table) -> Result<String, String> {
+    toml::to_string(&sorted_table(t)).map_err(|e| format!("[[strategy]] table: {e}"))
+}
+
+/// `t` with the keys of every table in it in sorted order. A plain
+/// `toml::Table` sorts already, unless a program that links this one turns
+/// on toml's `preserve_order`: then it keeps the file's order, and moving
+/// a line would read as a change.
+fn sorted_table(t: &toml::Table) -> toml::Table {
+    fn sorted(v: &toml::Value) -> toml::Value {
+        match v {
+            toml::Value::Table(t) => toml::Value::Table(sorted_table(t)),
+            toml::Value::Array(a) => toml::Value::Array(a.iter().map(sorted).collect()),
+            other => other.clone(),
+        }
+    }
+    let mut keys: Vec<&String> = t.keys().collect();
+    keys.sort_unstable();
+    keys.into_iter()
+        .map(|k| (k.clone(), sorted(&t[k])))
+        .collect()
+}
+
+/// The config file at `path` for a session that trades (paper, dry run,
+/// live): [`parse_checked`].
+pub fn read_checked(
+    registry: &crate::registry::Registry,
+    path: &Path,
+) -> Result<PaperConfig, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    parse_checked(registry, &text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// `text` as a session's config: the registry's check first (see
+/// [`Registry::with_check`](crate::registry::Registry::with_check)), then
+/// [`PaperConfig::parse`]. At a session's start and before each reload.
+pub fn parse_checked(
+    registry: &crate::registry::Registry,
+    text: &str,
+) -> Result<PaperConfig, String> {
+    registry
+        .check(text)
+        .map_err(|e| format!("config check: {e}"))?;
+    PaperConfig::parse(text)
 }
 
 /// What the exerciser itself would refuse.
@@ -1073,8 +1151,13 @@ pub fn live(cfg: PaperConfig, flag: bool, path: PathBuf) -> Result<String, Strin
 /// The config file's new `text` as the running session reads it: its
 /// journal moved aside for a dry run, and the session's hard caps, which
 /// the file cannot change.
-fn reloaded(text: &str, current: &PaperConfig, mode: Mode) -> Result<PaperConfig, String> {
-    let mut c = PaperConfig::parse(text)?;
+fn reloaded(
+    registry: &crate::registry::Registry,
+    text: &str,
+    current: &PaperConfig,
+    mode: Mode,
+) -> Result<PaperConfig, String> {
+    let mut c = parse_checked(registry, text)?;
     if mode == Mode::DryRun {
         c.journal = dry_journal(&c.journal);
     }
@@ -1113,7 +1196,7 @@ fn spawn_reloader(
                 continue;
             }
             last_text = Some(text.clone());
-            let next = match reloaded(&text, &current, mode) {
+            let next = match reloaded(crate::registry::registry(), &text, &current, mode) {
                 Ok(c) => {
                     if c == current {
                         continue;
@@ -1604,12 +1687,20 @@ every_minutes = 30
 "#;
         let mut current = PaperConfig::parse(text).unwrap();
         current.hard_caps = HardCaps::parse("order=2000").unwrap();
-        let next = reloaded(text, &current, Mode::Paper).unwrap();
+        let reg = crate::registry::Registry::builtin();
+        let next = reloaded(&reg, text, &current, Mode::Paper).unwrap();
         assert_eq!(next, current, "the same file is no change");
         assert!(reload_changes(&current, &next).unwrap().is_empty());
-        let dry = reloaded(text, &current, Mode::DryRun).unwrap();
+        let dry = reloaded(&reg, text, &current, Mode::DryRun).unwrap();
         assert_eq!(dry.journal, dry_journal(&current.journal));
-        assert!(reloaded("seed = ", &current, Mode::Paper).is_err());
+        assert!(reloaded(&reg, "seed = ", &current, Mode::Paper).is_err());
+        // The registry's check refuses a reload before it is read.
+        let mut strict = crate::registry::Registry::builtin();
+        strict.with_check(|_| Err("no".into()));
+        assert_eq!(
+            reloaded(&strict, text, &current, Mode::Paper).unwrap_err(),
+            "config check: no"
+        );
 
         let r = caps_record(&current.hard_caps);
         assert_eq!(r.target, None);
@@ -2093,8 +2184,113 @@ slow = 20
 weight = 0.1
 "#;
 
+    /// Every start on an existing journal sends each table as its
+    /// strategy's setting, after the exercisers', in the table's own types.
     #[test]
-    fn registry_strategies_run_on_their_own_and_need_a_restart_to_change() {
+    fn strategy_tables_follow_the_exercisers_and_keep_their_types() {
+        let text = format!(
+            "{SMA_ONLY}\n[[strategy]]\nkind = \"sma_cross\"\nsymbol = \"QQQ\"\nfast = 2\nslow = 9\nweight = 0.25\n\n[[exerciser]]\nsymbol = \"BTC/USD\"\nqty = \"0.0001\"\nevery_minutes = 30\n"
+        );
+        let c = PaperConfig::parse(&text).unwrap();
+        let hot = hot_settings(&c).unwrap();
+        let targets: Vec<_> = hot.iter().map(|h| h.target).collect();
+        assert_eq!(
+            targets,
+            [
+                None,
+                Some(StrategyId(0)),
+                Some(StrategyId(1)),
+                Some(StrategyId(2))
+            ]
+        );
+        let e = build_engine(&c, 1).unwrap();
+        assert_eq!(e.strategy_name(StrategyId(1)), Some("sma5x20"));
+        assert_eq!(e.strategy_name(StrategyId(2)), Some("sma2x9"));
+        for (h, t) in hot[2..].iter().zip(&c.strategy) {
+            assert_eq!(toml::from_str::<toml::Table>(&h.text).unwrap(), *t);
+        }
+        assert_eq!(
+            hot[3].text,
+            "fast = 2\nkind = \"sma_cross\"\nslow = 9\nsymbol = \"QQQ\"\nweight = 0.25\n"
+        );
+        // Integers, floats, dates and nested tables come back as written,
+        // keys sorted at every depth.
+        let t: toml::Table = toml::from_str(
+            "n = 3\nkind = \"x\"\nrate = 0.0425\nskip = [2027-01-27, 2027-03-01]\nlegs = [{ z = 1, a = 2 }]\n[cap]\nlegs = 2\ndelta = 0.12\n",
+        )
+        .unwrap();
+        let out = table_text(&t).unwrap();
+        assert_eq!(
+            out,
+            "kind = \"x\"\nn = 3\nrate = 0.0425\nskip = [2027-01-27, 2027-03-01]\n\n[cap]\ndelta = 0.12\nlegs = 2\n\n[[legs]]\na = 2\nz = 1\n"
+        );
+        assert_eq!(toml::from_str::<toml::Table>(&out).unwrap(), t);
+        let keys = |t: &toml::Table| t.keys().cloned().collect::<Vec<_>>();
+        let s = sorted_table(&t);
+        assert_eq!(keys(&s), ["cap", "kind", "legs", "n", "rate", "skip"]);
+        assert_eq!(keys(s["cap"].as_table().unwrap()), ["delta", "legs"]);
+        assert_eq!(keys(s["legs"][0].as_table().unwrap()), ["a", "z"]);
+        // Moving lines or adding comments changes nothing on reload.
+        let moved = PaperConfig::parse(
+            &text.replace("fast = 5\nslow = 20", "slow = 20 # slower\nfast = 5"),
+        )
+        .unwrap();
+        assert_eq!(reload_changes(&c, &moved), Ok(vec![]));
+        // Only the table that changed is sent.
+        let one = PaperConfig::parse(&text.replace("weight = 0.25", "weight = 0.3")).unwrap();
+        let sent = reload_changes(&c, &one).unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].target, Some(StrategyId(2)));
+        assert!(sent[0].text.contains("weight = 0.3\n"), "{}", sent[0].text);
+    }
+
+    /// A registry's check sees the whole config text before a session
+    /// starts and before a reload is sent; an error refuses either.
+    #[test]
+    fn a_registry_check_refuses_a_start_or_a_reload() {
+        let mut r = crate::registry::Registry::builtin();
+        assert_eq!(r.check("anything"), Ok(()));
+        assert_eq!(parse_checked(&r, SMA_ONLY), PaperConfig::parse(SMA_ONLY));
+        r.with_check(|t| {
+            if t.contains("slow = 30") {
+                Err("slow must stay 20".into())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(r.check(SMA_ONLY), Ok(()));
+        assert_eq!(parse_checked(&r, SMA_ONLY), PaperConfig::parse(SMA_ONLY));
+        assert_eq!(
+            parse_checked(&r, &SMA_ONLY.replace("slow = 20", "slow = 30")).unwrap_err(),
+            "config check: slow must stay 20"
+        );
+        // The check runs first: a text that would not parse either is
+        // refused by it.
+        assert_eq!(
+            parse_checked(&r, "slow = 30").unwrap_err(),
+            "config check: slow must stay 20"
+        );
+        // From a file, as a session reads its config.
+        let dir = std::env::temp_dir().join(format!("sw-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (ok, refused) = (dir.join("ok.toml"), dir.join("refused.toml"));
+        std::fs::write(&ok, SMA_ONLY).unwrap();
+        std::fs::write(&refused, SMA_ONLY.replace("slow = 20", "slow = 30")).unwrap();
+        assert_eq!(read_checked(&r, &ok), PaperConfig::parse(SMA_ONLY));
+        assert_eq!(
+            read_checked(&r, &refused).unwrap_err(),
+            format!("{}: config check: slow must stay 20", refused.display())
+        );
+        assert!(
+            read_checked(&r, &dir.join("missing.toml"))
+                .unwrap_err()
+                .starts_with(&format!("{}: ", dir.join("missing.toml").display()))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn registry_strategies_run_on_their_own_and_take_their_table_on_reload() {
         let c = PaperConfig::parse(SMA_ONLY).unwrap();
         let e = build_engine(&c, 1).unwrap();
         let ids: Vec<_> = e.instruments().iter().map(|(_, i)| i.id.clone()).collect();
@@ -2104,10 +2300,37 @@ weight = 0.1
         let err = build_engine(&PaperConfig::parse(&bad).unwrap(), 1).unwrap_err();
         assert!(err.contains("unknown strategy kind"), "{err}");
 
+        // A changed value: the whole table, to its strategy, alone.
         let slower = PaperConfig::parse(&SMA_ONLY.replace("slow = 20", "slow = 30")).unwrap();
-        let err = reload_changes(&c, &slower).unwrap_err();
-        assert!(err.contains("[[strategy]]"), "{err}");
+        assert_eq!(
+            reload_changes(&c, &slower).unwrap(),
+            vec![stratwright_core::ConfigChange {
+                target: Some(StrategyId(0)),
+                text: "fast = 5\nkind = \"sma_cross\"\nslow = 30\nsymbol = \"SPY\"\nweight = 0.1\n"
+                    .into(),
+            }]
+        );
         assert_eq!(reload_changes(&c, &c.clone()).unwrap(), vec![]);
+        // Still a restart: another kind, or another number of tables.
+        let other = PaperConfig::parse(&bad).unwrap();
+        assert_eq!(
+            reload_changes(&c, &other).unwrap_err(),
+            "restart needed: a [[strategy]] table's kind changed"
+        );
+        let two = PaperConfig::parse(&format!(
+            "{SMA_ONLY}\n[[strategy]]\nkind = \"sma_cross\"\nsymbol = \"QQQ\"\nfast = 2\nslow = 9\nweight = 0.2\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            reload_changes(&c, &two).unwrap_err(),
+            "restart needed: the list of [[strategy]] tables changed"
+        );
+        // A table its factory would refuse at a journal's start is
+        // refused on reload too.
+        let broken = PaperConfig::parse(&SMA_ONLY.replace("slow = 20", "slow = 3")).unwrap();
+        let err = reload_changes(&c, &broken).unwrap_err();
+        assert_eq!(err, "[[strategy]] sma_cross: need 0 < fast < slow");
+        assert_eq!(hot_settings(&broken).unwrap_err(), err);
 
         let none = "journal = \"x.jsonl\"\nseed = 1\nbudget_usd = 1000\n";
         assert!(

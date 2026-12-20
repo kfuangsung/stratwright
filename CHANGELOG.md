@@ -9,6 +9,21 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **`[[strategy]]` tables reload.** Each registry strategy's table reaches
+  it as a config event targeted at it: the whole table as TOML, keys
+  sorted, values as typed, `kind` included. It goes out at every start
+  on an existing journal, as the limits and exercisers do (an unchanged
+  table gives identical text), and on a reload for each table that
+  changed. The text stays the same if toml's `preserve_order` is on
+  (CI tests both). Before, any change to a table needed a new journal. A
+  table its kind's factory would refuse is refused on reload as at a
+  start. Changing the number of tables, or a table's `kind`, still needs
+  a restart or a new journal. **Breaking:** registry strategies now
+  receive these config events (the built-in ones ignore them).
+- **`Registry::with_check`**: a check on the whole config text, run
+  before a paper, dry-run or live session starts and before each reload
+  is sent. An error refuses the start or the reload. It is for rules
+  across tables that no one table's factory can see.
 - **Seeded dry runs** (`paper --dry-run --seed-account FILE`). On the dry
   journal's first start, a dry run adopts from a recorded account instead
   of the real one, by the same `[[adopt]]` rules and refusals, and takes
