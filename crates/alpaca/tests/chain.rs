@@ -265,6 +265,12 @@ async fn chain_joins_every_page_of_snapshots_and_open_interest() {
         assert_eq!(param(q, "limit"), Some("1000"), "largest page: {q:?}");
         assert_eq!(param(q, "type"), Some("put"));
         assert_eq!(param(q, "feed"), Some("indicative"));
+        // A number here (the client's f64), so by value.
+        let num = |k| param(q, k).and_then(|v| v.parse::<f64>().ok());
+        assert_eq!(num("strike_price_gte"), Some(600.0), "{q:?}");
+        assert_eq!(num("strike_price_lte"), Some(612.5), "{q:?}");
+        assert_eq!(param(q, "expiration_date_gte"), Some("2027-01-01"));
+        assert_eq!(param(q, "expiration_date_lte"), Some("2027-01-31"));
     }
     assert_eq!(param(&snaps[1], "page_token"), Some("s2"));
     let contracts = of("/v2/options/contracts");
@@ -344,7 +350,7 @@ async fn quote_replies_carry_the_venue_quote_time() {
 
 #[tokio::test]
 async fn account_requests_answer_balances_and_every_position() {
-    let (v, _, inst) = venue(Mode::Ok).await;
+    let (v, mock, inst) = venue(Mode::Ok).await;
     let DataPayload::Account(a) = v.answer(&DataRequest::Account).await else {
         panic!("no account");
     };
@@ -382,6 +388,16 @@ async fn account_requests_answer_balances_and_every_position() {
             Some(stratwright_core::Side::Sell)
         )
     );
+    // The open orders, legs included, as one page whose fullness shows.
+    let log = mock.lock().unwrap().log.clone();
+    let q = &log
+        .iter()
+        .find(|(p, _)| p == "/v2/orders")
+        .expect("asked")
+        .1;
+    assert_eq!(param(q, "status"), Some("open"), "{q:?}");
+    assert_eq!(param(q, "limit"), Some("500"), "{q:?}");
+    assert_eq!(param(q, "nested"), Some("true"), "{q:?}");
 }
 
 #[tokio::test]

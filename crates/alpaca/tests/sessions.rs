@@ -272,6 +272,23 @@ async fn at_the_open_it_is_the_open_the_clock_gave_while_shut() {
     );
 }
 
+/// A close within the hour is slept to, then announced.
+#[tokio::test]
+async fn a_close_within_the_hour_is_announced_when_it_comes() {
+    let t = now();
+    let close = t + jiff::SignedDuration::from_secs(1);
+    let (seen, _, _) = run_sessions(
+        Mock {
+            clocks: vec![(true, t + hours(20), close)],
+            ..Mock::default()
+        },
+        |seen, _| seen.iter().any(|s| s.phase == SessionPhase::Close),
+    )
+    .await;
+    let phases: Vec<SessionPhase> = seen.iter().map(|s| s.phase).collect();
+    assert_eq!(phases, [SessionPhase::Open, SessionPhase::Close]);
+}
+
 /// An open the clock gave long ago (the clock unread since) is not this
 /// session's: today's calendar is.
 #[tokio::test]

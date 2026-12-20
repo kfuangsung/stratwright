@@ -510,6 +510,12 @@ fn halt_refuses_new_orders_and_overfill_halts() {
     let cid = submitted(e.step(&Event::new(t(1), bar(SPY, 100.0))).unwrap())[0];
     e.step(&Event::new(t(2), order_ev(cid, OrderUpdate::Accepted)))
         .unwrap();
+    // A bad report of the whole quantity (no price) is refused, not an
+    // overfill: no halt.
+    e.step(&Event::new(t(3), order_ev(cid, fill(dec!(10), dec!(0)))))
+        .unwrap();
+    assert_eq!(e.stats().invalid_order_updates, 1);
+    assert_eq!(e.halted(), None);
     let cmds = e
         .step(&Event::new(t(3), order_ev(cid, fill(dec!(11), dec!(100)))))
         .unwrap();
@@ -780,6 +786,19 @@ fn replace_success_supersedes_the_old_order() {
     assert_eq!(e.order(old).unwrap().status(), OrderStatus::Replaced);
     assert_eq!(e.order(old).unwrap().replaced_by(), Some(new_cid));
     assert_eq!(e.order(new_cid).unwrap().status(), OrderStatus::Accepted);
+    // The replacement has the new terms and keeps the rest of the old.
+    let (was, now) = (
+        &e.order(old).unwrap().intent,
+        &e.order(new_cid).unwrap().intent,
+    );
+    assert_eq!((was.qty, now.qty), (Qty(dec!(10)), Qty(dec!(5))));
+    assert_eq!(
+        now.kind,
+        OrderKind::Limit {
+            limit: Price(dec!(100.5))
+        }
+    );
+    assert_eq!((now.sym, now.side, now.tif), (was.sym, was.side, was.tif));
 }
 
 #[test]
@@ -1768,4 +1787,373 @@ fn automatic_halts_let_reducing_closes_through_and_the_kill_switch_does_not() {
     assert_eq!(e.halted(), Some("operator"), "never softened");
     let err = act(&mut e, now, &a, order(at(dec!(1), dec!(90), SellToClose))).unwrap_err();
     assert!(err.contains("trading halted: operator"), "{err}");
+}
+
+#[test]
+fn timers_and_requests_at_the_same_moment_each_keep_their_own_id() {
+    // Two timers due together both fire; two requests in flight each reach
+    // their own requester.
+    let reqs = Arc::new(Mutex::new(Vec::new()));
+    let (r1, r2) = (reqs.clone(), reqs.clone());
+    let ask = |sym| DataRequest::Bars {
+        sym,
+        timeframe_secs: 60,
+        start: t(-60),
+        end: t(0),
+        adjustment: None,
+    };
+    let (a, seen_a) = script(
+        "a",
+        move |ctx| {
+            ctx.schedule(t(5), 1);
+            ctx.schedule(t(5), 2);
+            r1.lock().unwrap().push(ctx.request(ask(SPY)));
+        },
+        |_, _| {},
+    );
+    let (b, seen_b) = script(
+        "b",
+        move |ctx| r2.lock().unwrap().push(ctx.request(ask(QQQ))),
+        |_, _| {},
+    );
+    let mut e = engine_with(config(), vec![a, b]);
+    let reqs = reqs.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 2);
+    assert_ne!(reqs[0], reqs[1], "a request id is never reused");
+    let reply = |req| {
+        EventKind::Data(DataEvent {
+            req,
+            payload: Arc::new(DataPayload::Bars(vec![])),
+        })
+    };
+    e.step(&Event::new(t(1), reply(reqs[1]))).unwrap();
+    e.step(&Event::new(t(2), reply(reqs[0]))).unwrap();
+    let data = |seen: &Arc<Mutex<Vec<Event>>>| -> Vec<_> {
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter_map(|ev| match &ev.kind {
+                EventKind::Data(d) => Some(d.req),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(
+        (data(&seen_a), data(&seen_b)),
+        (vec![reqs[0]], vec![reqs[1]])
+    );
+    assert_eq!(e.stats().unknown_data_replies, 0);
+
+    e.advance_to(t(6)).unwrap();
+    let tags: Vec<u64> = seen_a
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|ev| match &ev.kind {
+            EventKind::Timer(te) => Some(te.timer.tag),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tags, [1, 2], "both, in the order set");
+}
+
+#[test]
+fn a_halt_is_replaced_only_by_a_stronger_one() {
+    use stratwright_engine::HaltKind;
+    let mut e = engine_with(config(), vec![]);
+    e.halt_automatic("feed dead");
+    e.halt_automatic("loss limit");
+    assert_eq!(
+        e.halted(),
+        Some("feed dead"),
+        "the first automatic halt stays"
+    );
+    e.halt("operator");
+    assert_eq!(
+        (e.halted(), e.halt_kind()),
+        (Some("operator"), Some(HaltKind::Operator))
+    );
+    e.halt("operator again");
+    e.halt_automatic("stuck step");
+    assert_eq!(e.halted(), Some("operator"), "neither replaces it");
+}
+
+#[test]
+fn a_strategy_cannot_cancel_another_strategys_order() {
+    let theirs = Arc::new(Mutex::new(None));
+    let (put, get) = (theirs.clone(), theirs.clone());
+    let mut first = true;
+    let (a, _) = script(
+        "a",
+        |ctx| ctx.subscribe(SPY),
+        move |ev, ctx| {
+            if matches!(ev.kind, EventKind::Bar(_)) && first {
+                first = false;
+                *put.lock().unwrap() = Some(ctx.submit(limit_buy(SPY, dec!(1), dec!(100))));
+            }
+        },
+    );
+    let (b, _) = script(
+        "b",
+        |ctx| ctx.subscribe(QQQ),
+        move |ev, ctx| {
+            if matches!(ev.kind, EventKind::Bar(_)) {
+                ctx.cancel(get.lock().unwrap().expect("a's order"));
+            }
+        },
+    );
+    let mut e = engine_with(config(), vec![a, b]);
+    let cid = submitted(e.step(&Event::new(t(1), bar(SPY, 100.0))).unwrap())[0];
+    e.step(&Event::new(t(2), order_ev(cid, OrderUpdate::Accepted)))
+        .unwrap();
+    let cmds = e.step(&Event::new(t(3), bar(QQQ, 100.0))).unwrap().to_vec();
+    assert!(
+        !cmds.iter().any(|c| matches!(c, Command::Cancel { .. })),
+        "{cmds:?}"
+    );
+    assert!(
+        cmds.iter().any(|c| matches!(
+            c,
+            Command::Log { level: stratwright_core::LogLevel::Warn, msg, .. } if msg.starts_with(&format!("cancel {cid}"))
+        )),
+        "{cmds:?}"
+    );
+    assert_eq!(e.order(cid).unwrap().status(), OrderStatus::Accepted);
+}
+
+#[test]
+fn a_replace_the_risk_gate_refuses_is_counted_and_rejected() {
+    let mut cfg = config();
+    cfg.risk.max_order_notional = Some(Money(dec!(500)));
+    let (s, _) = script(
+        "rep",
+        |ctx| ctx.subscribe(SPY),
+        |ev, ctx| match &ev.kind {
+            EventKind::Bar(_) if ctx.open_orders().count() == 0 => {
+                ctx.submit(limit_buy(SPY, dec!(1), dec!(100)));
+            }
+            EventKind::Order(OrderEvent {
+                cid,
+                update: OrderUpdate::Accepted,
+            }) if ctx.order(*cid).unwrap().replaces.is_none() => {
+                ctx.replace(
+                    *cid,
+                    Qty(dec!(10)),
+                    OrderKind::Limit {
+                        limit: Price(dec!(100)),
+                    },
+                );
+            }
+            _ => {}
+        },
+    );
+    let mut e = engine_with(cfg, vec![s]);
+    let old = submitted(e.step(&Event::new(t(1), bar(SPY, 100.0))).unwrap())[0];
+    let cmds = e
+        .step(&Event::new(t(2), order_ev(old, OrderUpdate::Accepted)))
+        .unwrap()
+        .to_vec();
+    assert!(
+        !cmds.iter().any(|c| matches!(c, Command::Replace { .. })),
+        "{cmds:?}"
+    );
+    assert_eq!(e.stats().risk_rejects, 1);
+    assert_eq!(e.order(old).unwrap().status(), OrderStatus::Accepted);
+}
+
+#[test]
+fn an_expiry_is_shared_by_size_among_the_holders_on_the_net_side() {
+    use stratwright_core::{AccountEvent, ExpiryKind, Fill, StrategyId};
+    let seller = |name: &'static str, qty: Decimal| {
+        let mut sold = false;
+        script(
+            name,
+            |ctx| ctx.subscribe(PUT),
+            move |ev, ctx| {
+                if matches!(ev.kind, EventKind::Quote(_)) && !sold {
+                    sold = true;
+                    ctx.submit(OrderIntent {
+                        side: Side::Sell,
+                        ..limit_buy(PUT, qty, dec!(6))
+                    });
+                }
+            },
+        )
+        .0
+    };
+    let mut e = engine_with(config(), vec![seller("a", dec!(2)), seller("b", dec!(1))]);
+    let cids = submitted(e.step(&Event::new(t(1), quote(PUT, 5.9, 6.1))).unwrap());
+    assert_eq!(cids.len(), 2);
+    e.step(&Event::new(t(2), order_ev(cids[0], fill(dec!(2), dec!(6)))))
+        .unwrap();
+    e.step(&Event::new(t(3), order_ev(cids[1], fill(dec!(1), dec!(6)))))
+        .unwrap();
+    assert_eq!(e.ledger().qty(PUT), Qty(dec!(-3)));
+    // Both assigned: the puts bought back at zero, 300 SPY at 450.
+    e.step(&Event::new(
+        t(4),
+        EventKind::Account(AccountEvent::OptionExpiry {
+            option: PUT,
+            kind: ExpiryKind::Assigned,
+            fills: vec![
+                Fill::at_price(PUT, Side::Buy, Qty(dec!(3)), Price::ZERO, Money::ZERO, 100),
+                Fill::at_price(
+                    SPY,
+                    Side::Buy,
+                    Qty(dec!(300)),
+                    Price(dec!(450)),
+                    Money(dec!(3)),
+                    1,
+                ),
+            ],
+            venue_ref: Some("x1".into()),
+        }),
+    ))
+    .unwrap();
+    let l = |i| e.strategy_ledger(StrategyId(i)).unwrap();
+    assert_eq!((l(0).qty(PUT), l(1).qty(PUT)), (Qty::ZERO, Qty::ZERO));
+    assert_eq!(
+        (l(0).qty(SPY), l(1).qty(SPY)),
+        (Qty(dec!(200)), Qty(dec!(100)))
+    );
+    // Premium in, shares paid for and the fee, each by its share.
+    assert_eq!(l(0).cash(), Money(dec!(1200) - dec!(90000) - dec!(2)));
+    assert_eq!(l(1).cash(), Money(dec!(600) - dec!(45000) - dec!(1)));
+    assert_eq!(e.ledger().qty(SPY), Qty(dec!(300)));
+    assert!(e.conflicts().is_empty());
+}
+
+#[test]
+fn a_long_option_expiring_closes_only_what_is_held() {
+    use stratwright_core::{AccountEvent, ExpiryKind, Fill};
+    let mut bought = false;
+    let (s, _) = script(
+        "long",
+        |ctx| ctx.subscribe(PUT),
+        move |ev, ctx| {
+            if matches!(ev.kind, EventKind::Quote(_)) && !bought {
+                bought = true;
+                ctx.submit(limit_buy(PUT, dec!(2), dec!(6)));
+            }
+        },
+    );
+    let mut e = engine_with(config(), vec![s]);
+    let cid = submitted(e.step(&Event::new(t(1), quote(PUT, 5.9, 6.1))).unwrap())[0];
+    e.step(&Event::new(t(2), order_ev(cid, fill(dec!(2), dec!(6)))))
+        .unwrap();
+    let expired = |r: &str, qty| {
+        EventKind::Account(AccountEvent::OptionExpiry {
+            option: PUT,
+            kind: ExpiryKind::Expired,
+            fills: vec![Fill::at_price(
+                PUT,
+                Side::Sell,
+                Qty(qty),
+                Price::ZERO,
+                Money::ZERO,
+                100,
+            )],
+            venue_ref: Some(r.into()),
+        })
+    };
+    // More than held: someone else's.
+    e.step(&Event::new(t(3), expired("x", dec!(3)))).unwrap();
+    assert_eq!(e.ledger().qty(PUT), Qty(dec!(2)));
+    assert_eq!(e.stats().ignored_expiries, 1);
+    // Exactly what is held: closed.
+    e.step(&Event::new(t(4), expired("e1", dec!(2)))).unwrap();
+    assert_eq!(e.ledger().qty(PUT), Qty::ZERO);
+    assert_eq!(e.stats().ignored_expiries, 1);
+}
+
+#[test]
+fn the_internal_event_limit_allows_exactly_its_number() {
+    // `a` publishes three bus messages: three internal events.
+    let run = |limit: usize| {
+        let (a, _) = script(
+            "a",
+            |ctx| ctx.subscribe(SPY),
+            |ev, ctx| {
+                if matches!(ev.kind, EventKind::Bar(_)) {
+                    for k in 0..3 {
+                        ctx.publish(k, Arc::new(()));
+                    }
+                }
+            },
+        );
+        let (b, seen_b) = script("b", |_| {}, |_, _| {});
+        let mut cfg = config();
+        cfg.max_internal_events = limit;
+        let mut e = engine_with(cfg, vec![a, b]);
+        e.step(&Event::new(t(1), bar(SPY, 100.0))).unwrap();
+        let got = seen_b.lock().unwrap().len();
+        (e.halted().is_some(), got)
+    };
+    assert_eq!(run(3), (false, 3));
+    assert_eq!(run(2), (true, 2), "the third is one too many");
+}
+
+#[test]
+fn the_engine_names_its_strategies_subscriptions_and_registrations() {
+    let (a, _) = script(
+        "first",
+        |ctx| {
+            ctx.subscribe(QQQ);
+            ctx.subscribe(SPY);
+        },
+        |_, _| {},
+    );
+    let (b, _) = script("second", |_| {}, |_, _| {});
+    let mut e = engine_with(config(), vec![a, b]);
+    use stratwright_core::StrategyId;
+    assert_eq!(e.strategy_name(StrategyId(0)), Some("first"));
+    assert_eq!(e.strategy_name(StrategyId(1)), Some("second"));
+    assert_eq!(e.strategy_name(StrategyId(2)), None);
+    let mut subs: Vec<SymbolId> = e.subscribed().collect();
+    subs.sort_unstable();
+    assert_eq!(subs, [SPY, QQQ]);
+    let call = InstrumentId::parse_occ("SPY260116C00500000").unwrap();
+    let sym = e.register_instrument(Instrument::with_defaults(call.clone()));
+    assert_eq!(sym, SymbolId(3), "the next id");
+    assert_eq!(e.instruments().lookup(&call), Some(sym), "interned");
+    assert_eq!(
+        e.register_instrument(Instrument::with_defaults(call)),
+        sym,
+        "the same one again"
+    );
+    let dbg = format!("{e:?}");
+    assert!(
+        dbg.starts_with("Engine") && dbg.contains("\"first\"") && dbg.contains("\"second\""),
+        "{dbg}"
+    );
+}
+
+#[test]
+fn order_ids_are_128_random_bits_fixed_by_the_seed() {
+    // A journal replayed by a later build must draw the same ids.
+    let ids = |seed: u64| {
+        let mut cfg = config();
+        cfg.seed = seed;
+        let (s, _) = script(
+            "ids",
+            |ctx| ctx.subscribe(SPY),
+            |ev, ctx| {
+                if matches!(ev.kind, EventKind::Bar(_)) {
+                    for _ in 0..4 {
+                        ctx.submit(limit_buy(SPY, dec!(1), dec!(100)));
+                    }
+                }
+            },
+        );
+        let mut e = engine_with(cfg, vec![s]);
+        submitted(e.step(&Event::new(t(1), bar(SPY, 100.0))).unwrap())
+    };
+    let a = ids(7);
+    assert_eq!(a[0].to_string(), "28655334-23d7-43bb-ab01-59d32e9b293a");
+    assert_eq!(a, ids(7));
+    assert_ne!(a, ids(8));
+    assert!(
+        a.iter().all(|c| c.as_u128() >> 80 != 0),
+        "high bits drawn too"
+    );
 }

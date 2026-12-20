@@ -81,6 +81,8 @@ struct Ex {
     position: Option<Decimal>,
     /// Requests for one position.
     position_gets: usize,
+    /// Each replace's request body, in turn.
+    patches: Vec<Value>,
 }
 
 type Shared = Arc<Mutex<Ex>>;
@@ -288,6 +290,7 @@ async fn rest(State(ex): State<Shared>, method: Method, uri: Uri, body: Bytes) -
                     StatusCode::NO_CONTENT.into_response()
                 }
                 "PATCH" => {
+                    ex.patches.push(body.clone());
                     if !ex.orders[i].open() {
                         return (
                             StatusCode::UNPROCESSABLE_ENTITY,
@@ -728,4 +731,75 @@ async fn closes_the_live_position_covers_skip_the_notional_cap() {
         .unwrap_err();
     assert!(format!("{e:?}").contains("left to another bot"), "{e:?}");
     assert_eq!(gets(), 7);
+}
+
+/// A replace sends Alpaca the new quantity and limit under the
+/// replacement's id (no stop for a limit order), and the guard judges it
+/// by those new terms.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replace_sends_the_new_terms_and_is_guarded_by_them() {
+    use stratwright_core::{
+        ClientOrderId, Command, OrderIntent, OrderKind, Price, Qty, Side, StrategyId, TimeInForce,
+    };
+    use stratwright_live::{Venue, render_cid};
+    let ex: Shared = Arc::default();
+    let app = Router::new()
+        .route("/stream", get(stream))
+        .fallback(rest)
+        .with_state(ex.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    // $300 an order.
+    let (v, _tasks, _rx) = adapter_capped(addr, Decimal::from(300)).await;
+    let limit = |px: &str| OrderKind::Limit {
+        limit: Price(px.parse().unwrap()),
+    };
+    let old = ClientOrderId::from_random_bits(1);
+    v.execute(&Command::Submit {
+        strategy: StrategyId(0),
+        cid: old,
+        intent: OrderIntent {
+            sym: stratwright_venue_tests::SPY,
+            side: Side::Buy,
+            qty: Qty(Decimal::from(3)),
+            kind: limit("99"),
+            tif: TimeInForce::Day,
+            extended_hours: false,
+            position_intent: None,
+        },
+    })
+    .await
+    .unwrap();
+    let replace = |new: u128, qty: i64, px: &str| Command::Replace {
+        strategy: StrategyId(0),
+        cid: old,
+        new_cid: ClientOrderId::from_random_bits(new),
+        qty: Qty(Decimal::from(qty)),
+        kind: limit(px),
+    };
+
+    // 3 at 101 is $303: refused, nothing sent.
+    let e = format!("{:?}", v.execute(&replace(2, 3, "101")).await.unwrap_err());
+    assert!(e.contains("paper guard: notional"), "{e}");
+    assert!(ex.lock().unwrap().patches.is_empty());
+
+    // 2 at 99.50: sent, as those terms.
+    v.execute(&replace(3, 2, "99.50")).await.unwrap();
+    let patches = ex.lock().unwrap().patches.clone();
+    assert_eq!(patches.len(), 1);
+    let p = &patches[0];
+    assert_eq!(p["qty"], "2", "{p}");
+    assert_eq!(p["limit_price"], "99.5", "{p}");
+    assert!(p.get("stop_price").is_none_or(Value::is_null), "{p}");
+    assert_eq!(
+        p["client_order_id"],
+        render_cid(ClientOrderId::from_random_bits(3)).as_str(),
+        "{p}"
+    );
+    let o = ex.lock().unwrap().orders.last().cloned().unwrap();
+    assert_eq!(
+        (o.qty, o.limit),
+        (Decimal::from(2), Some("99.5".parse().unwrap()))
+    );
 }

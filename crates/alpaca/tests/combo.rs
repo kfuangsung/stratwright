@@ -99,6 +99,8 @@ struct Ex {
     orders: Vec<Mleg>,
     ws: Vec<mpsc::UnboundedSender<String>>,
     next: u64,
+    /// Each order list's query, its pairs sorted.
+    lists: Vec<String>,
 }
 
 type Shared = Arc<Mutex<Ex>>;
@@ -159,6 +161,9 @@ async fn rest(State(ex): State<Shared>, method: Method, uri: Uri, body: Bytes) -
         // Single orders only: a combo's legs are not orders of ours.
         ("GET", "/v2/orders:by_client_order_id") => err(StatusCode::NOT_FOUND, "order not found"),
         ("GET", "/v2/orders") => {
+            let mut pairs: Vec<&str> = query.split('&').collect();
+            pairs.sort_unstable();
+            ex.lists.push(pairs.join("&"));
             let all = query.contains("status=all");
             ok(Value::Array(
                 ex.orders
@@ -417,7 +422,13 @@ async fn combos_trade_as_one_mleg_order_and_report_per_leg() {
         t.abort();
     }
     let (v, _tasks, _rx) = adapter(addr).await;
+    ex.lock().unwrap().lists.clear();
     let snap = v.snapshot().await.unwrap();
+    assert_eq!(
+        ex.lock().unwrap().lists,
+        ["limit=500&nested=true&status=open"],
+        "open orders, legs nested, one page"
+    );
     let ids: Vec<&str> = snap
         .open_orders
         .iter()
@@ -428,6 +439,18 @@ async fn combos_trade_as_one_mleg_order_and_report_per_leg() {
     let s = v.order_state(f).await.unwrap().expect("found by its id");
     assert!(s.open && s.updates == vec![OrderUpdate::Accepted], "{s:?}");
     assert!(v.order_state(cid(42)).await.unwrap().is_none());
+    // A finished combo is found too, among all recent orders.
+    ex.lock().unwrap().lists.clear();
+    let s = v
+        .order_state(a)
+        .await
+        .unwrap()
+        .expect("found though filled");
+    assert!(!s.open, "{s:?}");
+    assert_eq!(
+        ex.lock().unwrap().lists,
+        ["limit=500&nested=true&status=all"]
+    );
     // And can cancel it.
     v.execute(&Command::Cancel {
         strategy: StrategyId(0),
