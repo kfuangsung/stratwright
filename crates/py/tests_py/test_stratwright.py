@@ -117,3 +117,33 @@ def test_position_intents_reach_the_risk_gate():
     assert "exceeds the account's position of 0" in c.reasons[0]
     assert "disagrees with side Buy" in c.reasons[1]
     assert r.fills.height == 0
+
+
+def test_a_repeating_timer_ends_with_the_backtest():
+    if not (DATA / "alpaca" / "bars_60s_split" / "SPY").exists():
+        pytest.skip("no cached data")
+    hour = 3600 * 10**9
+    # 2025-04-01 00:00 UTC: the example config's end, exclusive.
+    end = 1_743_465_600 * 10**9
+
+    class Hourly:
+        def __init__(self):
+            self.timers, self.stopped = [], None
+
+        def on_start(self, ctx):
+            ctx.subscribe(ctx.lookup("SPY"))
+            ctx.schedule(ctx.now() + hour, 0)
+
+        def on_event(self, ev, ctx):
+            if ev.kind == "timer":
+                self.timers.append(ev.ts)
+                ctx.schedule(ev.ts + hour, 0)
+
+        def on_stop(self, ctx):
+            self.stopped = ctx.now()
+
+    h = Hourly()
+    sw.backtest(SPY, data_dir=DATA, strategies=[h])
+    assert len(h.timers) > 1000
+    assert h.timers[-1] < end <= h.timers[-1] + hour
+    assert h.stopped is not None and h.stopped < end

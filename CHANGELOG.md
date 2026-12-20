@@ -9,6 +9,12 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **`Backtest::until(ts)`** ends a run once the next item (market data,
+  a report or reply, a timer, a command reaching the venue) is after
+  `ts`, and still stops the strategies. Before this, a strategy with a
+  repeating timer kept a backtest going forever. Config backtests (CLI,
+  Python, sweeps and walk-forward folds) end at the config's `end` date,
+  or the fold's end, exclusive.
 - **Option chains carry the source's IV, Greeks, open interest and quote
   time.** `ChainQuote` gains `ts`, `iv`, `greeks` (`ChainGreeks`) and
   `open_interest`, each `None` when the source reports nothing.
