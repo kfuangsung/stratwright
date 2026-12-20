@@ -55,6 +55,12 @@ pub struct PaperConfig {
     /// history). No default: without it, equity bar requests are refused.
     #[serde(default)]
     pub bar_adjustment: Option<BarAdjustment>,
+    /// `[[adopt]]` rules: on a journal's first start, the positions the
+    /// account holds that they cover go to the strategies they name, or the
+    /// start is refused (see `stratwright_live::adopt`). Read only then, so
+    /// a reload may change them freely.
+    #[serde(default)]
+    pub adopt: Vec<stratwright_live::adopt::AdoptRule>,
     /// The ceilings `limits` can only tighten below. Never read from the
     /// file: the session sets them (see [`session_caps`]).
     #[serde(skip)]
@@ -1014,6 +1020,7 @@ fn session(mut cfg: PaperConfig, mode: Mode, path: PathBuf) -> Result<String, St
     rt.block_on(async move {
         let mut lc = LiveConfig::new(seed, cfg.journal.clone());
         lc.max_daily_loss = Some(Money(lim.daily_loss));
+        lc.adopt = cfg.adopt.clone();
         lc.log = Some(log_line);
         let (h, inputs) = channels(&lc);
         let acfg = AdapterConfig {
@@ -1327,6 +1334,21 @@ every_minutes = 30
     }
 
     #[test]
+    fn adopt_rules_parse_strictly_and_a_reload_may_change_them() {
+        let base = "journal = \"x.jsonl\"\nseed = 1\nbudget_usd = 1000\n\
+                    [[strategy]]\nkind = \"sma_cross\"\nsymbol = \"SPY\"\nfast = 5\nslow = 20\nweight = 0.1\n";
+        let rule = "[[adopt]]\nroot = \"SPY\"\nasset = \"equity\"\ndirection = \"long\"\nstrategy = \"s\"\n";
+        let c = PaperConfig::parse(&format!("{base}{rule}")).unwrap();
+        assert_eq!(c.adopt.len(), 1);
+        assert_eq!(c.adopt[0].root, "SPY");
+        assert!(PaperConfig::parse(&format!("{base}{rule}size = 1\n")).is_err());
+        let without = PaperConfig::parse(base).unwrap();
+        assert!(without.adopt.is_empty());
+        // Read only on a journal's first start: nothing to restart for.
+        assert_eq!(reload_changes(&without, &c), Ok(vec![]));
+    }
+
+    #[test]
     fn reloads_keep_the_sessions_caps_and_the_record_changes_nothing() {
         let text = r#"
 journal = "x.jsonl"
@@ -1588,7 +1610,28 @@ mod example_tests {
             if p.extension().is_some_and(|x| x == "toml") {
                 let c = super::PaperConfig::parse(&std::fs::read_to_string(&p).unwrap())
                     .unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-                super::build_engine(&c, 1).unwrap();
+                let e = super::build_engine(&c, 1).unwrap();
+                // Every rule names a strategy the config builds.
+                let names: Vec<String> = (0..)
+                    .map_while(|i| {
+                        e.strategy_name(stratwright_core::StrategyId(i))
+                            .map(str::to_owned)
+                    })
+                    .collect();
+                let none = stratwright_core::AccountSnapshot {
+                    as_of: None,
+                    cash: None,
+                    equity: None,
+                    last_equity: None,
+                    buying_power: None,
+                    options_buying_power: None,
+                    maintenance_margin: None,
+                    positions: vec![],
+                    orders: vec![],
+                    unmodelled: vec![],
+                };
+                stratwright_live::adopt::plan(&c.adopt, &none, e.instruments(), &names)
+                    .unwrap_or_else(|e| panic!("{}: {e:?}", p.display()));
                 n += 1;
             }
         }
@@ -1701,6 +1744,7 @@ every_minutes = 30
             ts,
             seed: 5,
             target: Some(journal::build_target()),
+            adopted: vec![],
         }];
         let cmds = e.start(ts).unwrap().to_vec();
         records.push(journal::Record::Out { cmds });
@@ -1827,6 +1871,7 @@ every_minutes = 30
             ts: t(0),
             seed: 9,
             target: Some(journal::build_target()),
+            adopted: vec![],
         }];
         let cmds = e.start(t(0)).unwrap().to_vec();
         records.push(journal::Record::Out { cmds });

@@ -15,6 +15,7 @@
 //!   halt the engine (no new orders) as a journaled input. Shutdown leaves
 //!   open orders open.
 
+pub mod adopt;
 pub mod clock;
 pub mod exec;
 pub mod journal;

@@ -9,6 +9,33 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **Adopting positions the account already holds.** When a journal first
+  starts, `[[adopt]]` rules in a paper config (`LiveConfig::adopt`) take
+  positions another program opened into the books of the strategy each
+  rule names. They are booked at the venue's average entry price, with no
+  cash moving and no event to strategies, so each strategy sees them from
+  `on_start`. A rule names a `root` (an equity's ticker or an option's
+  underlying), an `asset` (`equity` or `option`), a `direction` (`long` or
+  `short`), for options optionally a `right` (`call` or `put`), and a
+  `strategy`. Example: `examples/paper/sma-adopt.toml`.
+  - Positions on a rule's root must each match exactly one rule. Otherwise
+    the start is refused, naming every problem, and nothing is journaled.
+    It is also refused for an open order on a rule's root, for a position
+    there that the venue reported but that could not be read, for a
+    missing average entry price, for a market value that implies a
+    multiplier other than the contract's, and when the account cannot be
+    read in `data_timeout`. Positions on other roots are left alone.
+  - The adoptions are journaled in the journal's first `Record::Start`
+    (`adopted`; older journals read unchanged). Replays book them again
+    without a venue. No restart asks again: not a clean restart, a resume
+    after a crash, or a checkpoint restore. `Summary::adopted` and a log
+    line report them.
+  - A dry run reads its own in-process account, which starts empty, so it
+    adopts nothing.
+  - Building blocks: `adopt::plan` (rules and an `AccountSnapshot` give
+    `Adoption`s or every reason not to), `Engine::adopt` (before the
+    first start only; a new contract is registered with the venue), and
+    `Ledger::adopt`.
 - **Journal checkpoints.** The live runtime journals the engine's whole
   state (`Record::Checkpoint`: an `EngineSnapshot` as JSON text, with its
   SHA-256). It writes one once `LiveConfig::checkpoint_every` (default

@@ -75,3 +75,17 @@ pub enum AccountEvent {
     /// fee is valued at the average cost.
     AssetFee { sym: SymbolId, qty: crate::Qty },
 }
+
+/// A position the venue held before this engine's journal began, taken into
+/// the books for one strategy. A transfer, not a trade: cash does not move.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct Adoption {
+    /// The strategy that holds it from now on, by its name.
+    pub strategy: String,
+    pub instrument: crate::Instrument,
+    /// Signed: negative is short.
+    pub qty: crate::Qty,
+    /// The venue's average entry price, per unit.
+    pub avg_cost: crate::Price,
+}

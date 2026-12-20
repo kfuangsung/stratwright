@@ -69,6 +69,10 @@ pub struct LiveConfig {
     /// (say, mid-task) is asked again at each input until it does. `None`:
     /// never.
     pub checkpoint_every: Option<Duration>,
+    /// `[[adopt]]` rules: on a journal's first start, the positions the
+    /// venue holds that they cover are taken into the books (see
+    /// [`crate::adopt`]), or the start is refused. Empty: nothing is.
+    pub adopt: Vec<crate::adopt::AdoptRule>,
     /// Called with each `Log` command (they are journaled regardless), and
     /// with the runtime's own notes (strategy `None`): how a restart
     /// resumed.
@@ -87,6 +91,7 @@ impl LiveConfig {
             stale_after: Some(Duration::from_secs(300)),
             reconcile_every: Some(Duration::from_secs(60)),
             checkpoint_every: Some(Duration::from_secs(15 * 60)),
+            adopt: Vec::new(),
             log: None,
         }
     }
@@ -250,6 +255,9 @@ impl Inputs {
 pub enum LiveError {
     Journal(io::Error),
     Engine(EngineError),
+    /// The venue's account does not allow the `[[adopt]]` rules: every
+    /// reason. Nothing was journaled.
+    Adopt(Vec<String>),
     /// The journal does not replay through this engine: different
     /// strategies, config or code. Start a new journal file.
     Replay(String),
@@ -259,6 +267,7 @@ impl std::fmt::Display for LiveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Journal(e) => write!(f, "journal: {e}"),
+            Self::Adopt(why) => write!(f, "adoption refused:\n  - {}", why.join("\n  - ")),
             Self::Engine(e) => write!(f, "engine: {e}"),
             Self::Replay(s) => write!(f, "journal replay: {s}"),
         }
@@ -294,6 +303,9 @@ pub struct Summary {
     pub checkpoint_skipped: Option<String>,
     /// Checkpoints this session journaled.
     pub checkpoints: u64,
+    /// Positions this session took in from the venue: only a journal's
+    /// first.
+    pub adopted: usize,
     pub inputs: u64,
     pub commands: u64,
     pub halted: Option<String>,
@@ -681,6 +693,24 @@ fn open_journal(engine: &mut Engine, cfg: &LiveConfig) -> Result<Resume, LiveErr
     })
 }
 
+/// The venue's account, for adoption (see [`crate::adopt`]).
+async fn venue_account<V: Venue>(
+    venue: &V,
+    limit: Duration,
+) -> Result<stratwright_core::AccountSnapshot, LiveError> {
+    let refuse = |why: &str| {
+        Err(LiveError::Adopt(vec![format!(
+            "the venue's account: {why}"
+        )]))
+    };
+    match timeout(limit, venue.answer(&stratwright_core::DataRequest::Account)).await {
+        Ok(DataPayload::Account(a)) => Ok(a),
+        Ok(DataPayload::Error(e)) => refuse(&e),
+        Ok(_) => refuse("another kind of reply"),
+        Err(_) => refuse("no reply in time"),
+    }
+}
+
 /// Runs a live session until [`Control::Stop`] or until every handle is
 /// dropped.
 ///
@@ -705,6 +735,18 @@ pub async fn run<V: Venue>(
         valid,
         session_open,
     } = open_journal(&mut engine, &cfg)?;
+    // A journal's first start takes in what the venue holds, before
+    // anything is written: a refusal leaves the journal as it was.
+    let adopted = if replayed || cfg.adopt.is_empty() {
+        vec![]
+    } else {
+        let account = venue_account(venue.as_ref(), cfg.data_timeout).await?;
+        let names: Vec<String> = (0..)
+            .map_while(|i| engine.strategy_name(StrategyId(i)).map(str::to_owned))
+            .collect();
+        crate::adopt::plan(&cfg.adopt, &account, engine.instruments(), &names)
+            .map_err(LiveError::Adopt)?
+    };
     let journal = Journal::open(&cfg.journal, valid)?;
     let (exec_tx, exec_rx) = mpsc::unbounded_channel();
     let exec_task: JoinHandle<()> = tokio::spawn(exec::run(
@@ -803,8 +845,27 @@ pub async fn run<V: Venue>(
             ts,
             seed: core.cfg.seed,
             target: Some(crate::journal::build_target()),
+            adopted: adopted.clone(),
         })?;
-        let cmds = core.engine.start(ts)?.to_vec();
+        let mut cmds = vec![];
+        for a in &adopted {
+            cmds.extend(core.engine.adopt(a)?);
+        }
+        cmds.extend_from_slice(core.engine.start(ts)?);
+        if let Some(log) = core.cfg.log
+            && !adopted.is_empty()
+        {
+            let list: Vec<String> = adopted
+                .iter()
+                .map(|a| format!("{} {} to {}", a.instrument.id, a.qty.0, a.strategy))
+                .collect();
+            log(
+                ts,
+                None,
+                LogLevel::Info,
+                &format!("adopted {} positions: {}", adopted.len(), list.join(", ")),
+            );
+        }
         core.emit(ts, cmds)?;
     }
     // Whatever the last process left open, after a crash or a clean stop:
@@ -899,6 +960,7 @@ pub async fn run<V: Venue>(
     let _ = timeout(Duration::from_secs(30), exec_task).await;
     Ok(Summary {
         resumed,
+        adopted: adopted.len(),
         replayed_inputs: rep.inputs,
         restored_from: rep.restored_from,
         checkpoint_skipped: rep.checkpoint_skipped.map(|(_, why)| why),

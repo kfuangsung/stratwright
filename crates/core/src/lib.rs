@@ -22,7 +22,7 @@ pub mod num;
 pub mod order;
 pub mod time;
 
-pub use account::{AccountEvent, CashReason, CorporateAction, ExpiryKind};
+pub use account::{AccountEvent, Adoption, CashReason, CorporateAction, ExpiryKind};
 pub use capabilities::{AccountModel, AssetCaps, Hours, VenueCapabilities, Violation};
 pub use command::{
     ChainRequest, ComboIntent, ComboLeg, Command, DataRequest, Decision, Field, LogLevel, Timer,

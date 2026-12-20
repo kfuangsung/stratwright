@@ -2499,6 +2499,7 @@ dependencies = [
  "stratwright-sim",
  "tempfile",
  "tokio",
+ "toml",
 ]
 
 [[package]]

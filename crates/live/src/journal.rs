@@ -25,8 +25,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use stratwright_core::{
-    AccountEvent, Bar, Command, ConfigChange, CorporateAction, DataEvent, DataPayload, Event,
-    EventKind, OrderEvent, Quote, RequestId, SessionEvent, Timestamp, Trade,
+    AccountEvent, Adoption, Bar, Command, ConfigChange, CorporateAction, DataEvent, DataPayload,
+    Event, EventKind, OrderEvent, Quote, RequestId, SessionEvent, Timestamp, Trade,
 };
 use stratwright_engine::{Engine, EngineError, EngineSnapshot};
 
@@ -111,6 +111,11 @@ pub enum Record {
         seed: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target: Option<String>,
+        /// Positions the venue held when the journal began, taken into the
+        /// books before the first start ([`Engine::adopt`]; see
+        /// [`crate::adopt`]). Only ever in a journal's first `Start`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        adopted: Vec<Adoption>,
     },
     In {
         ts: Timestamp,
@@ -534,9 +539,14 @@ fn replay_records(
             check(rep, at, got, &[]);
         }
         match r {
-            Record::Start { ts, .. } => {
+            Record::Start { ts, adopted, .. } => {
+                let mut got = vec![];
+                for a in adopted {
+                    got.extend(engine.adopt(a).map_err(ReplayError::Engine)?);
+                }
                 // A later session restarts the same engine after its `Stop`.
-                pending = Some((i, engine.start(*ts).map_err(ReplayError::Engine)?.to_vec()));
+                got.extend_from_slice(engine.start(*ts).map_err(ReplayError::Engine)?);
+                pending = Some((i, got));
                 rep.stopped = false;
             }
             Record::In { ts, input } => {
@@ -603,7 +613,72 @@ mod tests {
             ts: Timestamp::from_secs(ts),
             seed: 9,
             target: target.map(str::to_owned),
+            adopted: vec![],
         }
+    }
+
+    /// A first `Start`'s adoptions read back exactly and replay into the
+    /// books, with no venue; one the engine refuses fails the replay.
+    #[test]
+    fn adoptions_journaled_in_a_start_replay_into_the_books() {
+        use stratwright_core::{Adoption, Instrument, Price, Qty};
+        let put = Instrument::with_defaults(InstrumentId::parse_occ("SPY270115P00500000").unwrap());
+        let adopted = vec![Adoption {
+            strategy: "s".into(),
+            instrument: put.clone(),
+            qty: Qty(rust_decimal_macros::dec!(-2)),
+            avg_cost: Price(rust_decimal_macros::dec!(4.2)),
+        }];
+        let rec = Record::Start {
+            ts: Timestamp::from_secs(1000),
+            seed: 9,
+            target: None,
+            adopted: adopted.clone(),
+        };
+        let line = serde_json::to_string(&rec).unwrap();
+        assert!(line.contains(r#""adopted":[{"strategy":"s","#), "{line}");
+        assert_eq!(serde_json::from_str::<Record>(&line).unwrap(), rec);
+
+        struct Idle;
+        impl stratwright_engine::Strategy for Idle {
+            fn name(&self) -> &str {
+                "s"
+            }
+            fn on_event(&mut self, _: &Event, _: &mut stratwright_engine::Ctx<'_>) {}
+        }
+        let engine = || {
+            let mut e = bare_engine();
+            e.add_strategy(Box::new(Idle)).unwrap();
+            e
+        };
+        // The adoption's registration is the session's first output.
+        let out = Record::Out {
+            cmds: vec![Command::Register {
+                sym: stratwright_core::SymbolId(0),
+                instrument: put,
+            }],
+        };
+        let mut e = engine();
+        let rep = replay(&mut e, 9, &[rec.clone(), out.clone()]).unwrap();
+        assert_eq!(rep.first_mismatch, None);
+        assert_eq!(
+            e.ledger().qty(stratwright_core::SymbolId(0)),
+            Qty(rust_decimal_macros::dec!(-2))
+        );
+        // Without the registration journaled, the replay diverges.
+        let rep = replay(
+            &mut engine(),
+            9,
+            &[rec.clone(), Record::Out { cmds: vec![] }],
+        )
+        .unwrap();
+        // Reported at the input whose output differs: the `Start`.
+        assert_eq!(rep.first_mismatch.map(|(at, ..)| at), Some(0));
+        // An adoption for a strategy this engine lacks is refused.
+        assert!(matches!(
+            replay(&mut bare_engine(), 9, &[rec]),
+            Err(ReplayError::Engine(EngineError::Adoption(_)))
+        ));
     }
 
     /// Journals from before the target was recorded still read and replay;
