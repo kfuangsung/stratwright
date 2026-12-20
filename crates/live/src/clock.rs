@@ -48,3 +48,26 @@ impl Clock {
         ts.since(self.now()).unwrap_or_default()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A started clock runs on tokio's time: `now` moves with it, and
+    /// `until` and `instant_at` agree with it, before and after.
+    #[tokio::test(start_paused = true)]
+    async fn a_started_clock_follows_tokio_time() {
+        let t = Timestamp::from_secs(1_800_000_000);
+        let c = Clock::starting_at(t);
+        let later = t.saturating_add(Duration::from_secs(5));
+        assert_eq!(c.now(), t);
+        assert_eq!(c.until(later), Duration::from_secs(5));
+        assert_eq!(c.instant_at(later), Instant::now() + Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert_eq!(c.now(), t.saturating_add(Duration::from_secs(2)));
+        assert_eq!(c.until(later), Duration::from_secs(3));
+        // A time already past: now, not before.
+        assert_eq!(c.until(t), Duration::ZERO);
+        assert_eq!(c.instant_at(Timestamp::from_secs(1)), c.instant_at(t));
+    }
+}

@@ -1130,4 +1130,30 @@ mod tests {
         }
         assert!(!h.kill_flag.load(Relaxed));
     }
+
+    /// No halt while idle, nor while a step has run exactly its allowance;
+    /// at the first tick past it, a halt.
+    #[tokio::test(start_paused = true)]
+    async fn the_watchdog_halts_only_a_step_that_runs_over() {
+        let lc = LiveConfig::new(0, std::env::temp_dir().join("unused.jsonl"));
+        let (h, mut inputs) = channels(&lc);
+        let clock = Clock::starting_at(Timestamp::from_secs(1_800_000_000));
+        let dog = spawn_watchdog(h.clone(), clock, Duration::from_secs(2));
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        assert!(inputs.ctrl.try_recv().is_err(), "idle: no step runs");
+        // A step begins on one of the watchdog's ticks (once a second):
+        // the tick 2 s later sees exactly 2 s.
+        h.health
+            .busy_since_ns
+            .store(clock.now().as_nanos(), Relaxed);
+        tokio::time::sleep(Duration::from_millis(2_500)).await;
+        assert!(inputs.ctrl.try_recv().is_err(), "2 s is not over 2 s");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let got = inputs.ctrl.try_recv();
+        dog.abort();
+        assert!(
+            matches!(&got, Ok(Control::AutoHalt(why)) if why == "watchdog: one engine step ran over 2s"),
+            "{got:?}"
+        );
+    }
 }
