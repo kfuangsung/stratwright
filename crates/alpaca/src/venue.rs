@@ -656,7 +656,7 @@ impl AlpacaVenue {
         let mut tasks = vec![tokio::spawn(self.clone().trade_updates())];
         if self.cfg.market_data {
             tasks.push(tokio::spawn(self.clone().market_streams()));
-            tasks.push(tokio::spawn(self.clone().sessions()));
+            tasks.push(self.spawn_sessions());
             tasks.push(self.spawn_option_activities());
         }
         tasks
@@ -668,6 +668,13 @@ impl AlpacaVenue {
     /// starts it with market data.
     pub fn spawn_option_activities(self: &Arc<Self>) -> JoinHandle<()> {
         tokio::spawn(self.clone().option_activities())
+    }
+
+    /// The session events alone, from Alpaca's clock and calendar (PreOpen,
+    /// Open with its scheduled open and close, Close), as market events.
+    /// [`spawn`](Self::spawn) starts them with market data.
+    pub fn spawn_sessions(self: &Arc<Self>) -> JoinHandle<()> {
+        tokio::spawn(self.clone().sessions())
     }
 
     /// Order reports only: no market data streams (which another session
@@ -1272,10 +1279,12 @@ impl AlpacaVenue {
     }
 
     /// US equity session events from Alpaca's clock: PreOpen 30 minutes
-    /// before the open, Open (with the scheduled close), Close.
+    /// before the open, Open (with the scheduled open and close), Close.
     async fn sessions(self: Arc<Self>) {
         let mut announced_open = false;
         let mut announced_pre: Option<Timestamp> = None;
+        // The open the clock last said was next, while the market was shut.
+        let mut next_open: Option<Timestamp> = None;
         loop {
             // An Open is announced once per session, also when the process
             // starts mid-session.
@@ -1287,9 +1296,20 @@ impl AlpacaVenue {
             let until = |t: Timestamp| t.since(now_ts()).unwrap_or_default();
             if c.is_open {
                 if !announced_open {
+                    let closes_at = ts(c.next_close);
+                    // This session's open: the one the clock gave while
+                    // shut, if within a day before this close; else
+                    // (started mid-session, or asleep through a session)
+                    // today's calendar.
+                    let day = Duration::from_secs(86_400);
+                    let opens_at = match next_open {
+                        Some(o) if closes_at.since(o).is_some_and(|d| d < day) => Some(o),
+                        _ => self.todays_open(ts(c.timestamp)).await,
+                    };
                     self.market.event(EventKind::Session(SessionEvent {
                         phase: SessionPhase::Open,
-                        closes_at: Some(ts(c.next_close)),
+                        closes_at: Some(closes_at),
+                        opens_at,
                     }));
                     announced_open = true;
                 }
@@ -1304,6 +1324,7 @@ impl AlpacaVenue {
                 tokio::time::sleep(Duration::from_secs(60)).await;
             } else {
                 let open = ts(c.next_open);
+                next_open = Some(open);
                 let pre = open.saturating_sub(Duration::from_secs(1800));
                 let wait = until(pre);
                 if wait > Duration::from_secs(3600) {
@@ -1322,6 +1343,25 @@ impl AlpacaVenue {
                 tokio::time::sleep(until(open).max(Duration::from_secs(1))).await;
             }
         }
+    }
+
+    /// The scheduled open of the US equity session on `now`'s Eastern date,
+    /// from the calendar; `None` if it cannot be read.
+    async fn todays_open(&self, now: Timestamp) -> Option<Timestamp> {
+        let eastern = jiff::tz::TimeZone::get("America/New_York").ok()?;
+        let today = eastern.to_datetime(now.to_jiff().ok()?).date();
+        let days = self
+            .trading
+            .get_calendar(Some(&alpacars::trading::requests::GetCalendarRequest {
+                start: Some(today),
+                end: Some(today),
+                ..Default::default()
+            }))
+            .await
+            .ok()?;
+        let day = days.into_iter().find(|d| d.date == today)?;
+        let open: jiff::civil::Time = day.open.parse().ok()?;
+        Timestamp::from_jiff(eastern.to_timestamp(today.to_datetime(open)).ok()?)
     }
 
     /// The paper guard on `intent`. A close the account's live position

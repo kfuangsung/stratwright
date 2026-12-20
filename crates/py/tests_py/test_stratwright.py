@@ -147,3 +147,25 @@ def test_a_repeating_timer_ends_with_the_backtest():
     assert len(h.timers) > 1000
     assert h.timers[-1] < end <= h.timers[-1] + hour
     assert h.stopped is not None and h.stopped < end
+
+
+@needs_data
+def test_session_opens_carry_their_scheduled_open_and_close():
+    class Sessions:
+        def __init__(self):
+            self.opens = []
+
+        def on_start(self, ctx):
+            ctx.subscribe(ctx.lookup("SPY"))
+
+        def on_event(self, ev, ctx):
+            if ev.kind == "session":
+                self.opens.append((ev.phase, ev.ts, ev.opens_at, ev.closes_at))
+
+    s = Sessions()
+    sw.backtest(SPY, data_dir=DATA, strategies=[s])
+    opens = [o for o in s.opens if o[0] == "open"]
+    assert len(opens) > 20
+    # A backtest's open comes on time: its scheduled open is its own time.
+    assert all(at == ts and close > ts for _, ts, at, close in opens)
+    assert all(at is None for p, _, at, _ in s.opens if p != "open")

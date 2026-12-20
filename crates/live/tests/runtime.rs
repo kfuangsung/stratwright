@@ -747,10 +747,8 @@ async fn a_new_session_after_a_clean_stop_is_unhalted_with_one_timer_chain() {
 }
 
 fn open_session(h: &stratwright_live::Handles) {
-    h.market.event(EventKind::Session(SessionEvent {
-        phase: SessionPhase::Open,
-        closes_at: None,
-    }));
+    h.market
+        .event(EventKind::Session(SessionEvent::new(SessionPhase::Open)));
 }
 
 #[tokio::test(start_paused = true)]
