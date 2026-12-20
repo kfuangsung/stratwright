@@ -9,6 +9,16 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **Dry runs start from the real account.** A `--dry-run` with
+  `[[adopt]]` rules reads the account (only reads it), and on its
+  journal's first start its in-process venue takes the positions they
+  adopt. A restart starts that venue from the replayed books. Before, it
+  came back with the budget and no positions, so its account replies and
+  reconciliation disagreed with the engine. The hooks are
+  `Venue::adoption_account` and `Venue::seed`, which are no-ops for a real
+  venue, plus `SimBroker::seed`. A venue that cannot take the books
+  refuses the start (`LiveError::Seed`) with nothing journaled. The first
+  start's `Start` record is now written after its adoptions are booked.
 - **Venue quotes in backtests** (`DataProvider::venue_quotes`). A
   strategy that never subscribes, reading quotes only through requests,
   can now trade in a backtest as it does live. Once per feed event the

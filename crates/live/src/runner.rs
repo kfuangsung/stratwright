@@ -258,6 +258,9 @@ pub enum LiveError {
     /// The venue's account does not allow the `[[adopt]]` rules: every
     /// reason. Nothing was journaled.
     Adopt(Vec<String>),
+    /// The venue could not take over the engine's books at startup (see
+    /// [`Venue::seed`]). Nothing was sent.
+    Seed(String),
     /// The journal does not replay through this engine: different
     /// strategies, config or code. Start a new journal file.
     Replay(String),
@@ -270,6 +273,7 @@ impl std::fmt::Display for LiveError {
             Self::Adopt(why) => write!(f, "adoption refused:\n  - {}", why.join("\n  - ")),
             Self::Engine(e) => write!(f, "engine: {e}"),
             Self::Replay(s) => write!(f, "journal replay: {s}"),
+            Self::Seed(s) => write!(f, "the venue could not take the engine's books: {s}"),
         }
     }
 }
@@ -705,7 +709,7 @@ async fn venue_account<V: Venue>(
             "the venue's account: {why}"
         )]))
     };
-    match timeout(limit, venue.answer(&stratwright_core::DataRequest::Account)).await {
+    match timeout(limit, venue.adoption_account()).await {
         Ok(DataPayload::Account(a)) => Ok(a),
         Ok(DataPayload::Error(e)) => refuse(&e),
         Ok(_) => refuse("another kind of reply"),
@@ -749,6 +753,12 @@ pub async fn run<V: Venue>(
         crate::adopt::plan(&cfg.adopt, &account, engine.instruments(), &names)
             .map_err(LiveError::Adopt)?
     };
+    // A rebuilt engine's books, to a venue that keeps its own in-process.
+    if replayed {
+        venue
+            .seed(engine.ledger(), engine.instruments())
+            .map_err(LiveError::Seed)?;
+    }
     let journal = Journal::open(&cfg.journal, valid)?;
     let (exec_tx, exec_rx) = mpsc::unbounded_channel();
     let exec_task: JoinHandle<()> = tokio::spawn(exec::run(
@@ -843,16 +853,21 @@ pub async fn run<V: Venue>(
     } else {
         let ts = core.stamp(&clock);
         core.last_checkpoint = ts;
+        // Booked, and taken by the venue, before anything is journaled:
+        // a refusal leaves the journal as it was.
+        let mut cmds = vec![];
+        for a in &adopted {
+            cmds.extend(core.engine.adopt(a)?);
+        }
+        venue
+            .seed(core.engine.ledger(), core.engine.instruments())
+            .map_err(LiveError::Seed)?;
         core.journal.write(&Record::Start {
             ts,
             seed: core.cfg.seed,
             target: Some(crate::journal::build_target()),
             adopted: adopted.clone(),
         })?;
-        let mut cmds = vec![];
-        for a in &adopted {
-            cmds.extend(core.engine.adopt(a)?);
-        }
         cmds.extend_from_slice(core.engine.start(ts)?);
         if let Some(log) = core.cfg.log
             && !adopted.is_empty()

@@ -4,7 +4,9 @@
 # average entry price. The start is refused, with every reason, if a SPY
 # position matches no rule (a short, say) or the old program still has an
 # open SPY order. Positions on other symbols are left alone. Restarts never
-# adopt again: the journal holds the adoption.
+# adopt again: the journal holds the adoption. A --dry-run reads the
+# account the same way and adopts into its in-process venue, never
+# touching the account.
 #
 #   scripts/paper-env.sh stratwright paper examples/paper/sma-adopt.toml
 journal = "runs/paper/sma-adopt.jsonl"

@@ -58,7 +58,8 @@ pub struct PaperConfig {
     /// `[[adopt]]` rules: on a journal's first start, the positions the
     /// account holds that they cover go to the strategies they name, or the
     /// start is refused (see `stratwright_live::adopt`). Read only then, so
-    /// a reload may change them freely.
+    /// a reload may change them freely. A dry run adopts from the account
+    /// too, into its in-process venue.
     #[serde(default)]
     pub adopt: Vec<stratwright_live::adopt::AdoptRule>,
     /// The ceilings `limits` can only tighten below. Never read from the
@@ -785,7 +786,10 @@ pub fn paper(cfg: PaperConfig, path: PathBuf) -> Result<String, String> {
 /// REST every 5 s, so it can run beside a session that holds the key's
 /// stream), with orders filled in-process by SimBroker (QuoteTouch,
 /// Alpaca's fees). Nothing is sent to the account; the journal is
-/// `<journal>.dry.jsonl`.
+/// `<journal>.dry.jsonl`. `[[adopt]]` rules read the account (only read
+/// it): on the dry journal's first start, the in-process venue takes the
+/// positions they adopt, and every restart starts it from the replayed
+/// books.
 pub fn dry_run(cfg: PaperConfig, path: PathBuf) -> Result<String, String> {
     if std::env::var("STRATWRIGHT_MODE").as_deref() != Ok("paper") {
         return Err("refusing: run under scripts/paper-env.sh (paper keys only)".into());
@@ -1070,7 +1074,9 @@ fn session(mut cfg: PaperConfig, mode: Mode, path: PathBuf) -> Result<String, St
                     clock,
                 )
                 .with_fees(Box::new(stratwright_alpaca::AlpacaFees::default()))
-                // The in-process account starts with the engine's budget.
+                // The in-process account starts with the engine's budget,
+                // then takes the engine's books as the session starts:
+                // what it adopted, or the replayed ones on a restart.
                 .with_cash(Money(cfg.budget_usd));
                 let v = Arc::new(stratwright_live::DryRun::new(data.clone(), sim));
                 drive(engine, v, data, tasks, h, inputs, clock, lc, cfg, path, mode, startup).await

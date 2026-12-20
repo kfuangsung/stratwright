@@ -162,6 +162,35 @@ impl SimBroker {
         self.book = Ledger::new(cash);
     }
 
+    /// Starts the venue's books as `ledger`'s: its cash, and its positions
+    /// at their average costs, with the instruments numbered as in
+    /// `instruments` (which must extend this venue's). For a venue that
+    /// takes over an engine's books (a dry run restarted, or one that
+    /// adopted positions). Only before anything fills; refused, changing
+    /// nothing, otherwise.
+    pub fn seed(&mut self, ledger: &Ledger, instruments: &Instruments) -> Result<(), String> {
+        if !self.fills.is_empty() {
+            return Err("the venue has filled orders already".into());
+        }
+        let mut numbered = self.instruments.clone();
+        for (sym, i) in instruments.iter() {
+            let got = numbered.intern(i.clone());
+            if got != sym {
+                return Err(format!("{} is {got} here, {sym} in the engine", i.id));
+            }
+        }
+        let mut book = Ledger::new(ledger.cash());
+        let mut positions = BTreeMap::new();
+        for (sym, p) in ledger.positions().filter(|(_, p)| !p.qty.is_zero()) {
+            book.adopt(sym, p.qty, p.avg_cost, p.multiplier)?;
+            positions.insert(sym, p.qty.0);
+        }
+        self.instruments = numbered;
+        self.book = book;
+        self.positions = positions;
+        Ok(())
+    }
+
     /// The venue's books: cash, positions and cost basis, from what it has
     /// reported.
     pub fn book(&self) -> &Ledger {
@@ -1572,6 +1601,123 @@ mod tests {
 
     /// The account answer: the venue's own books, marked at its quotes,
     /// with open orders holding buying power and position.
+    /// An engine's books: 9,000 cash, 10 SPY at 480, a short put at 4.20
+    /// (an instrument this venue has not seen), and a closed position.
+    fn engine_books(venue: &Instruments) -> (Ledger, Instruments, SymbolId) {
+        let mut inst = venue.clone();
+        let put = inst.intern(Instrument::with_defaults(
+            InstrumentId::parse_occ("SPY270115P00500000").unwrap(),
+        ));
+        let gone = inst.intern(Instrument::with_defaults(InstrumentId::equity("QQQ")));
+        let mut l = Ledger::new(Money(dec!(9000)));
+        let spy = SymbolId(0);
+        l.adopt(spy, Qty(dec!(10)), Price(dec!(480)), 1).unwrap();
+        l.adopt(put, Qty(dec!(-1)), Price(dec!(4.2)), 100).unwrap();
+        for side in [Side::Buy, Side::Sell] {
+            l.apply(&stratwright_core::Fill::at_price(
+                gone,
+                side,
+                Qty(dec!(2)),
+                Price(dec!(400)),
+                Money::ZERO,
+                1,
+            ))
+            .unwrap();
+        }
+        assert_eq!(l.cash(), Money(dec!(9000)));
+        (l, inst, put)
+    }
+
+    #[test]
+    fn seed_starts_the_books_from_an_engines_and_a_close_realizes_against_its_cost() {
+        let (b, spy) = setup();
+        let mut b = b.with_cash(Money(dec!(1)));
+        let (ledger, inst, put) = engine_books(b.instruments());
+        b.seed(&ledger, &inst).unwrap();
+        assert_eq!(
+            b.instruments().lookup(&inst.get(put).unwrap().id),
+            Some(put)
+        );
+        assert_eq!((b.position(spy), b.position(put)), (dec!(10), dec!(-1)));
+        assert_eq!(b.position(SymbolId(2)), Decimal::ZERO);
+        let a = b.account_snapshot(Timestamp::from_secs(0));
+        assert_eq!(a.cash, Some(Money(dec!(9000))));
+        let held: Vec<(Option<SymbolId>, Qty, Option<Price>)> = a
+            .positions
+            .iter()
+            .map(|p| (p.sym, p.qty, p.avg_entry_price))
+            .collect();
+        assert_eq!(
+            held,
+            vec![
+                (Some(spy), Qty(dec!(10)), Some(Price(dec!(480)))),
+                (Some(put), Qty(dec!(-1)), Some(Price(dec!(4.2)))),
+            ],
+            "the closed position is not carried"
+        );
+        // Unmarked: at cost, the put's ×100 included.
+        assert_eq!(a.equity, Some(Money(dec!(9000) + dec!(4800) - dec!(420))));
+        assert_eq!(b.book().position(put).unwrap().multiplier, 100);
+        assert!(b.book().position(SymbolId(2)).is_none());
+
+        // Selling the 10 at 500 realizes 20 a share over the seeded cost.
+        b.on_market(&quote(10, spy, 500.0, 501.0));
+        b.send(
+            Timestamp::from_secs(10),
+            &submit(
+                1,
+                spy,
+                Side::Sell,
+                dec!(10),
+                OrderKind::Market,
+                TimeInForce::Day,
+            ),
+        );
+        b.arrive_until(Timestamp::from_secs(11));
+        drain(&mut b);
+        assert_eq!(b.position(spy), Decimal::ZERO);
+        assert_eq!(b.book().realized(), Money(dec!(200)));
+        // 5,000 in, less 1 bp.
+        assert_eq!(b.book().cash(), Money(dec!(9000) + dec!(5000) - dec!(0.5)));
+    }
+
+    #[test]
+    fn seed_is_refused_after_a_fill_or_for_another_numbering_and_changes_nothing() {
+        let (b, spy) = setup();
+        let mut b = b.with_cash(Money(dec!(10000)));
+        let (ledger, inst, _) = engine_books(b.instruments());
+
+        // Numbered otherwise: QQQ is the engine's first instrument.
+        let mut other = Instruments::default();
+        other.intern(Instrument::with_defaults(InstrumentId::equity("QQQ")));
+        other.intern(Instrument::with_defaults(InstrumentId::equity("SPY")));
+        let err = b.seed(&ledger, &other).unwrap_err();
+        assert_eq!(err, "QQQ is 1 here, 0 in the engine");
+        assert_eq!(b.instruments().len(), 1, "nothing interned");
+        assert_eq!(b.book().cash(), Money(dec!(10000)));
+        assert!(b.book().positions().next().is_none());
+
+        b.on_market(&quote(10, spy, 99.0, 101.0));
+        b.send(
+            Timestamp::from_secs(10),
+            &submit(
+                1,
+                spy,
+                Side::Buy,
+                dec!(1),
+                OrderKind::Market,
+                TimeInForce::Day,
+            ),
+        );
+        b.arrive_until(Timestamp::from_secs(11));
+        drain(&mut b);
+        let (cash, n) = (b.book().cash(), b.instruments().len());
+        let err = b.seed(&ledger, &inst).unwrap_err();
+        assert!(err.contains("filled"), "{err}");
+        assert_eq!((b.book().cash(), b.position(spy)), (cash, dec!(1)));
+        assert_eq!(b.instruments().len(), n);
+    }
+
     #[test]
     fn account_snapshots_book_fills_mark_positions_and_count_open_orders() {
         let (b, spy) = setup();
