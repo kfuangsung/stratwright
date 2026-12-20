@@ -147,6 +147,13 @@ fn an_unattended_start_passes_its_checks_without_a_terminal_or_refuses() {
         o.stderr
     );
     assert!(!o.stderr.contains("terminal"), "{}", o.stderr);
+    assert!(
+        o.stderr.contains(
+            "LIVE TRADING: REAL MONEY ====================\nconfig c.toml, 1 strategies, journal runs/j.jsonl\ncaps: $50 per order, $250 per position, 5 open orders, $100 daily loss\n"
+        ),
+        "the banner, before the keys: {}",
+        o.stderr
+    );
     assert_eq!(files(d), before, "nothing written");
     // Live caps: the journal's, whatever the environment says.
     let o = sw_with(d, &start, true, &[("SW_LIVE_CAPS", "order=300")]);
@@ -167,6 +174,12 @@ fn an_unattended_start_passes_its_checks_without_a_terminal_or_refuses() {
         let o = sw_with(d, &start, true, env);
         assert!(
             o.stderr.contains("APCA_API_KEY_ID is not set"),
+            "{}",
+            o.stderr
+        );
+        assert!(
+            o.stderr
+                .contains("\ncaps (raised by SW_LIVE_CAPS): $300 per order, "),
             "{}",
             o.stderr
         );
