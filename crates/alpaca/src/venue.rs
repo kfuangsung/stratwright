@@ -73,23 +73,16 @@ pub struct PaperGuard {
 }
 
 impl PaperGuard {
-    /// `px`: the limit price, else the latest quote's far touch.
+    /// Every check: the blocked roots, the position intent's side, and the
+    /// notional cap. `px`: the limit price, else the latest quote's far
+    /// touch.
     pub fn check(
         &self,
         inst: &Instrument,
         intent: &OrderIntent,
         px: Option<Decimal>,
     ) -> Result<(), RejectReason> {
-        let root = match &inst.id {
-            InstrumentId::Equity { ticker } => ticker.as_str(),
-            InstrumentId::EquityOption { underlying, .. } => underlying.as_str(),
-            InstrumentId::Crypto { base, .. } => base.as_str(),
-        };
-        if self.blocked.contains(root) {
-            return Err(RejectReason::Risk(format!(
-                "paper guard: {root} is left to another bot"
-            )));
-        }
+        self.check_covered_close(inst, intent)?;
         let Some(px) = intent.kind.limit().map(|p| p.0).or(px) else {
             return Err(RejectReason::Risk(
                 "paper guard: no price to size the order against".into(),
@@ -101,6 +94,36 @@ impl PaperGuard {
                 "paper guard: notional {} over {}",
                 notional.round_dp(2),
                 self.max_order_notional.0
+            )));
+        }
+        Ok(())
+    }
+
+    /// The checks a close the account's live position covers still takes
+    /// (the adapter decides that): the blocked roots and the position
+    /// intent's side. No notional cap, so a position can always be closed,
+    /// however far the price has moved.
+    pub fn check_covered_close(
+        &self,
+        inst: &Instrument,
+        intent: &OrderIntent,
+    ) -> Result<(), RejectReason> {
+        let root = match &inst.id {
+            InstrumentId::Equity { ticker } => ticker.as_str(),
+            InstrumentId::EquityOption { underlying, .. } => underlying.as_str(),
+            InstrumentId::Crypto { base, .. } => base.as_str(),
+        };
+        if self.blocked.contains(root) {
+            return Err(RejectReason::Risk(format!(
+                "paper guard: {root} is left to another bot"
+            )));
+        }
+        if let Some(pi) = intent.position_intent
+            && pi.side() != intent.side
+        {
+            return Err(RejectReason::Risk(format!(
+                "paper guard: position intent {pi:?} disagrees with side {:?}",
+                intent.side
             )));
         }
         Ok(())
@@ -587,11 +610,7 @@ impl AlpacaVenue {
                         "unknown instrument".into(),
                     )))?;
             // Every leg on its own, at its far touch: the gross, not the net.
-            let buy = intent.side == stratwright_core::Side::Buy;
-            self.cfg
-                .guard
-                .check(&inst, intent, self.far_touch(intent.sym, buy))
-                .map_err(VenueError::Rejected)?;
+            self.guard(&inst, intent, Decimal::ZERO).await?;
             full.push((*cid, *intent, inst.id));
         }
         let (req, _) =
@@ -1284,6 +1303,47 @@ impl AlpacaVenue {
         }
     }
 
+    /// The paper guard on `intent`. A close the account's live position
+    /// covers skips the notional cap ([`PaperGuard::check_covered_close`]);
+    /// `held` is what an order it replaces already holds of the position.
+    async fn guard(
+        &self,
+        inst: &Instrument,
+        intent: &OrderIntent,
+        held: Decimal,
+    ) -> Result<(), VenueError> {
+        if intent.is_close() {
+            self.cfg
+                .guard
+                .check_covered_close(inst, intent)
+                .map_err(VenueError::Rejected)?;
+            if self.covers(inst, intent, held).await {
+                return Ok(());
+            }
+        }
+        let buy = intent.side == stratwright_core::Side::Buy;
+        self.cfg
+            .guard
+            .check(inst, intent, self.far_touch(intent.sym, buy))
+            .map_err(VenueError::Rejected)
+    }
+
+    /// Whether the account's position in `inst`, as Alpaca shows it now,
+    /// covers `intent`, a close: on the side it closes, with
+    /// `qty_available` (the position less what working orders hold) plus
+    /// `held` at least the order's quantity. Any doubt (no position, a
+    /// failed request, an unreadable figure) is no.
+    async fn covers(&self, inst: &Instrument, intent: &OrderIntent, held: Decimal) -> bool {
+        // Alpaca names crypto positions without the slash.
+        let Some(sym) = map::symbol(&inst.id).map(|s| s.replace('/', "")) else {
+            return false;
+        };
+        match self.trading.get_open_position(&sym).await {
+            Ok(p) => map::close_cover(&p, intent.side).is_some_and(|a| intent.qty.0 <= a + held),
+            Err(_) => false,
+        }
+    }
+
     async fn submit(&self, cid: ClientOrderId, intent: &OrderIntent) -> Result<(), VenueError> {
         let inst = self
             .lock()
@@ -1293,11 +1353,7 @@ impl AlpacaVenue {
             .ok_or(VenueError::Rejected(RejectReason::Other(
                 "unknown instrument".into(),
             )))?;
-        let buy = intent.side == stratwright_core::Side::Buy;
-        self.cfg
-            .guard
-            .check(&inst, intent, self.far_touch(intent.sym, buy))
-            .map_err(VenueError::Rejected)?;
+        self.guard(&inst, intent, Decimal::ZERO).await?;
         let req = map::order_request(cid, intent, &inst.id).map_err(VenueError::Rejected)?;
         {
             let mut st = self.lock();
@@ -1369,7 +1425,9 @@ impl Venue for AlpacaVenue {
                     )));
                 }
                 let id = self.uuid_of(*cid).await?;
-                let (inst, intent) = {
+                // `held`: what the old order still holds of the position,
+                // which the replacement takes over.
+                let (inst, intent, held) = {
                     let st = self.lock();
                     let Some(old) = st.intents.get(cid) else {
                         return Err(VenueError::Rejected(RejectReason::Other(
@@ -1381,16 +1439,14 @@ impl Venue for AlpacaVenue {
                         kind: *kind,
                         ..*old
                     };
-                    (st.instruments.get(intent.sym).cloned(), intent)
+                    let filled = st.cum.get(cid).copied().unwrap_or_default();
+                    let held = (old.qty.0 - filled).max(Decimal::ZERO);
+                    (st.instruments.get(intent.sym).cloned(), intent, held)
                 };
                 let inst = inst.ok_or(VenueError::Rejected(RejectReason::Other(
                     "unknown instrument".into(),
                 )))?;
-                let buy = intent.side == stratwright_core::Side::Buy;
-                self.cfg
-                    .guard
-                    .check(&inst, &intent, self.far_touch(intent.sym, buy))
-                    .map_err(VenueError::Rejected)?;
+                self.guard(&inst, &intent, held).await?;
                 let req = ReplaceOrderRequest {
                     qty: Some(qty.0.normalize().to_string()),
                     limit_price: kind.limit().map(|p| p.0.normalize().to_string()),
@@ -1652,5 +1708,82 @@ impl Venue for AlpacaVenue {
             });
         }
         Ok(Some(s))
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use rust_decimal_macros::dec;
+    use stratwright_core::{OrderKind, PositionIntent, Price, Qty, Side, SymbolId, TimeInForce};
+
+    use super::*;
+
+    fn guard() -> PaperGuard {
+        PaperGuard {
+            max_order_notional: Money(dec!(50)),
+            blocked: ["IWM".to_owned()].into(),
+        }
+    }
+
+    fn option(underlying: &str) -> Instrument {
+        let mut i = Instrument::with_defaults(
+            map::instrument(&format!("{underlying}270115P00600000"), Class::Option).unwrap(),
+        );
+        i.multiplier = 100;
+        i
+    }
+
+    fn buy(qty: Decimal, limit: Decimal) -> OrderIntent {
+        OrderIntent {
+            sym: SymbolId(0),
+            side: Side::Buy,
+            qty: Qty(qty),
+            kind: OrderKind::Limit {
+                limit: Price(limit),
+            },
+            tif: TimeInForce::Day,
+            extended_hours: false,
+            position_intent: None,
+        }
+    }
+
+    #[test]
+    fn the_notional_cap_binds_unless_the_close_is_covered() {
+        let g = guard();
+        let spy = option("SPY");
+        // $15 to buy back one contract: $1500, far over the $50 cap.
+        let close = buy(dec!(1), dec!(15)).with_position_intent(PositionIntent::BuyToClose);
+        let e = g.check(&spy, &close, None).unwrap_err();
+        assert!(e.to_string().contains("notional 1500"), "{e}");
+        assert_eq!(g.check_covered_close(&spy, &close), Ok(()));
+        // Within the cap, either way.
+        assert_eq!(g.check(&spy, &buy(dec!(1), dec!(0.5)), None), Ok(()));
+        // No price at all: refused.
+        let mkt = OrderIntent {
+            kind: OrderKind::Market,
+            ..buy(dec!(1), dec!(1))
+        };
+        assert!(g.check(&spy, &mkt, None).is_err());
+        assert_eq!(g.check(&spy, &mkt, Some(dec!(0.25))), Ok(()));
+    }
+
+    #[test]
+    fn a_covered_close_still_takes_the_blocked_roots_and_the_intent_side() {
+        let g = guard();
+        let close = buy(dec!(1), dec!(15)).with_position_intent(PositionIntent::BuyToClose);
+        let e = g.check_covered_close(&option("IWM"), &close).unwrap_err();
+        assert!(e.to_string().contains("left to another bot"), "{e}");
+        // A sell-to-close sent as a buy.
+        let wrong = OrderIntent {
+            position_intent: Some(PositionIntent::SellToClose),
+            ..buy(dec!(1), dec!(0.1))
+        };
+        for r in [
+            g.check_covered_close(&option("SPY"), &wrong),
+            g.check(&option("SPY"), &wrong, None),
+        ] {
+            let e = r.unwrap_err();
+            assert!(e.to_string().contains("disagrees with side Buy"), "{e}");
+        }
     }
 }

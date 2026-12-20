@@ -77,6 +77,10 @@ struct Ex {
     ws: Vec<mpsc::UnboundedSender<String>>,
     ws_down: bool,
     next_id: u64,
+    /// The account's SPY position (signed), for `/v2/positions/SPY`.
+    position: Option<Decimal>,
+    /// Requests for one position.
+    position_gets: usize,
 }
 
 type Shared = Arc<Mutex<Ex>>;
@@ -203,6 +207,35 @@ async fn rest(State(ex): State<Shared>, method: Method, uri: Uri, body: Bytes) -
             "equity": "100000"
         })),
         ("GET", "/v2/positions") => ok(json!([])),
+        ("GET", p) if p.starts_with("/v2/positions/") => {
+            ex.position_gets += 1;
+            let Some(q) = ex.position.filter(|_| p == "/v2/positions/SPY") else {
+                return (
+                    StatusCode::NOT_FOUND,
+                    axum::Json(json!({"code": 40410000, "message": "position does not exist"})),
+                )
+                    .into_response();
+            };
+            // Alpaca's qty_available: the position less what working
+            // orders on the closing side still hold.
+            let short = q < Decimal::ZERO;
+            let held: Decimal = ex
+                .orders
+                .iter()
+                .filter(|o| o.open() && o.buy == short)
+                .map(|o| o.qty - o.filled)
+                .sum();
+            let avail = q.abs() - held;
+            ok(json!({
+                "asset_id": "b28f4066-5c6d-479b-a2af-85dc1a8f16fb",
+                "symbol": "SPY", "exchange": "ARCA", "asset_class": "us_equity",
+                "avg_entry_price": "450", "qty": q.to_string(),
+                "side": if short { "short" } else { "long" },
+                "qty_available": (if short { -avail } else { avail }).to_string(),
+                "market_value": "0", "cost_basis": "0", "unrealized_pl": "0",
+                "unrealized_plpc": "0", "current_price": "450"
+            }))
+        }
         ("POST", "/v2/orders") => {
             let buy = body["side"] == "buy";
             let (Some(qty), Some(cid)) = (dec(&body["qty"]), body["client_order_id"].as_str())
@@ -335,21 +368,33 @@ fn creds() -> Credentials {
     Credentials::new("PKMOCKMOCKMOCK", "mock-secret")
 }
 
-async fn adapter(
-    addr: SocketAddr,
-) -> (
+type Adapter = (
     Arc<AlpacaVenue>,
     Vec<tokio::task::JoinHandle<()>>,
     mpsc::UnboundedReceiver<EventKind>,
-) {
+);
+
+async fn adapter(addr: SocketAddr) -> Adapter {
+    adapter_capped(addr, Decimal::from(1_000_000)).await
+}
+
+async fn adapter_capped(addr: SocketAddr, cap: Decimal) -> Adapter {
+    adapter_guarded(
+        addr,
+        PaperGuard {
+            max_order_notional: Money(cap),
+            blocked: Default::default(),
+        },
+    )
+    .await
+}
+
+async fn adapter_guarded(addr: SocketAddr, guard: PaperGuard) -> Adapter {
     let (tx, rx) = mpsc::unbounded_channel();
     let lc = LiveConfig::new(0, std::env::temp_dir().join("unused.jsonl"));
     let (h, _inputs) = channels(&lc);
     let cfg = AdapterConfig {
-        guard: PaperGuard {
-            max_order_notional: Money(Decimal::from(1_000_000)),
-            blocked: Default::default(),
-        },
+        guard,
         stock_feed: alpacars::data::enums::DataFeed::Iex,
         trading_url: Some(format!("http://{addr}")),
         trading_stream_url: Some(format!("ws://{addr}/stream")),
@@ -533,4 +578,154 @@ async fn live_mode_refuses_paper_keys_paper_accounts_and_no_confirmation() {
     // Only "yes" connects (to the mock).
     let (r, _) = connect(live_key(), Some(url), true).await;
     r.unwrap();
+}
+
+/// The paper guard's notional cap binds every order but a close the
+/// account's live position covers: on the side it closes, within what
+/// working orders (less the one a replace takes over) leave available.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closes_the_live_position_covers_skip_the_notional_cap() {
+    use stratwright_core::{
+        ClientOrderId, Command, OrderIntent, OrderKind, OrderUpdate, PositionIntent, Price, Qty,
+        Side, StrategyId, TimeInForce,
+    };
+    use stratwright_live::Venue;
+    let ex: Shared = Arc::default();
+    ex.lock().unwrap().position = Some(Decimal::from(100));
+    let app = Router::new()
+        .route("/stream", get(stream))
+        .fallback(rest)
+        .with_state(ex.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    // $50 a order; every order here is $500 a share.
+    let (v, _tasks, mut rx) = adapter_capped(addr, Decimal::from(50)).await;
+    let s = StrategyId(0);
+    let order = |side: Side, qty: i64, pi: PositionIntent| {
+        OrderIntent {
+            sym: stratwright_venue_tests::SPY,
+            side,
+            qty: Qty(Decimal::from(qty)),
+            kind: OrderKind::Limit {
+                limit: Price(Decimal::from(500)),
+            },
+            tif: TimeInForce::Day,
+            extended_hours: false,
+            position_intent: None,
+        }
+        .with_position_intent(pi)
+    };
+    let mut n = 0;
+    let mut submit = async |intent: OrderIntent| {
+        n += 1;
+        let cid = ClientOrderId::from_random_bits(n);
+        let r = v
+            .execute(&Command::Submit {
+                strategy: s,
+                cid,
+                intent,
+            })
+            .await;
+        (cid, r)
+    };
+    let refused = |r: Result<(), stratwright_live::VenueError>| {
+        let e = format!("{:?}", r.expect_err("the guard must refuse"));
+        assert!(e.contains("paper guard: notional"), "{e}");
+    };
+    let gets = || ex.lock().unwrap().position_gets;
+
+    // An open is held to the cap, and costs no position lookup.
+    refused(
+        submit(order(Side::Sell, 10, PositionIntent::SellToOpen))
+            .await
+            .1,
+    );
+    assert_eq!(gets(), 0);
+    // Closes within the long 100: through, whatever the notional.
+    let (a, r) = submit(order(Side::Sell, 10, PositionIntent::SellToClose)).await;
+    r.unwrap();
+    // 90 left available: 91 is not covered.
+    refused(
+        submit(order(Side::Sell, 91, PositionIntent::SellToClose))
+            .await
+            .1,
+    );
+    submit(order(Side::Sell, 90, PositionIntent::SellToClose))
+        .await
+        .1
+        .unwrap();
+    assert_eq!(gets(), 3);
+
+    // `a` fills 4 of its 10; the position is 96, all of it held by
+    // working orders.
+    {
+        let mut e = ex.lock().unwrap();
+        (e.bid, e.ask, e.size) = (500.0, 501.0, 4.0);
+        let mine = stratwright_live::render_cid(a);
+        let i = e.orders.iter().position(|o| o.cid == mine).unwrap();
+        e.match_one(i);
+        (e.bid, e.ask, e.size) = (0.0, 0.0, 0.0);
+        e.position = Some(Decimal::from(96));
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(k) = rx.recv().await {
+            if let EventKind::Order(o) = k
+                && o.cid == a
+                && matches!(o.update, OrderUpdate::Fill { .. })
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("a's fill");
+    // A replace takes over what `a` still holds, 6, and no more.
+    let replace = |new: u128, qty: i64| Command::Replace {
+        strategy: s,
+        cid: a,
+        new_cid: ClientOrderId::from_random_bits(new),
+        qty: Qty(Decimal::from(qty)),
+        kind: OrderKind::Limit {
+            limit: Price(Decimal::from(501)),
+        },
+    };
+    refused(v.execute(&replace(100, 7)).await);
+    v.execute(&replace(101, 6)).await.unwrap();
+    assert_eq!(gets(), 5);
+
+    // A buy does not close a long position; no position covers nothing.
+    refused(
+        submit(order(Side::Buy, 1, PositionIntent::BuyToClose))
+            .await
+            .1,
+    );
+    ex.lock().unwrap().position = None;
+    refused(
+        submit(order(Side::Sell, 1, PositionIntent::SellToClose))
+            .await
+            .1,
+    );
+    assert_eq!(gets(), 7);
+
+    // A blocked root is refused before any lookup, covered or not.
+    ex.lock().unwrap().position = Some(Decimal::from(1000));
+    let (b, _btasks, _brx) = adapter_guarded(
+        addr,
+        PaperGuard {
+            max_order_notional: Money(Decimal::from(1_000_000)),
+            blocked: ["SPY".to_owned()].into(),
+        },
+    )
+    .await;
+    let e = b
+        .execute(&Command::Submit {
+            strategy: s,
+            cid: ClientOrderId::from_random_bits(200),
+            intent: order(Side::Sell, 1, PositionIntent::SellToClose),
+        })
+        .await
+        .unwrap_err();
+    assert!(format!("{e:?}").contains("left to another bot"), "{e:?}");
+    assert_eq!(gets(), 7);
 }

@@ -569,6 +569,25 @@ macro_rules! raw {
     };
 }
 
+/// How much of `p` an order on `side` can close: its `qty_available`
+/// (what working orders do not already hold) when `side` closes it (a sell
+/// for a long position, a buy for a short one), else `None`. `None` too
+/// when the side or the figure is missing or unreadable.
+pub fn close_cover(p: &AlpacaPosition, side: Side) -> Option<Decimal> {
+    let long = match p.side {
+        PositionSide::Long => true,
+        PositionSide::Short => false,
+        _ => return None,
+    };
+    if long != (side == Side::Sell) {
+        return None;
+    }
+    p.qty_available
+        .as_deref()
+        .and_then(decimal)
+        .map(|q| q.abs())
+}
+
 /// Alpaca's account, positions and open orders as an [`AccountSnapshot`]
 /// stamped `as_of`. A figure Alpaca leaves out, or writes unreadably, is
 /// `None`. A position or order stratwright cannot model (an unparseable
@@ -1371,6 +1390,45 @@ mod tests {
             "unrealized_plpc": "0.05",
             "current_price": "1.125", "qty_available": qty
         })
+    }
+
+    #[test]
+    fn a_close_is_covered_by_the_positions_available_quantity_on_its_side() {
+        let pos = |side: &str, qty: &str, avail: Option<&str>| {
+            let mut v = alpaca_position("SPY270115P00600000", "us_option", side, qty);
+            v["qty_available"] = avail.map_or(serde_json::Value::Null, Into::into);
+            serde_json::from_value::<AlpacaPosition>(v).unwrap()
+        };
+        // Short 3, 1 held by a working buy: a buy closes up to 2.
+        let short = pos("short", "-3", Some("-2"));
+        assert_eq!(close_cover(&short, Side::Buy), Some(dec!(2)));
+        assert_eq!(
+            close_cover(&short, Side::Sell),
+            None,
+            "a sell adds to a short"
+        );
+        // Unsigned the other way round: the side decides.
+        assert_eq!(
+            close_cover(&pos("short", "3", Some("2")), Side::Buy),
+            Some(dec!(2))
+        );
+        let long = pos("long", "100", Some("100"));
+        assert_eq!(close_cover(&long, Side::Sell), Some(dec!(100)));
+        assert_eq!(close_cover(&long, Side::Buy), None);
+        // Doubt is no cover.
+        assert_eq!(close_cover(&pos("long", "100", None), Side::Sell), None);
+        assert_eq!(
+            close_cover(&pos("long", "100", Some("lots")), Side::Sell),
+            None
+        );
+        assert_eq!(
+            close_cover(&pos("sideways", "100", Some("100")), Side::Sell),
+            None
+        );
+        assert_eq!(
+            close_cover(&pos("sideways", "100", Some("100")), Side::Buy),
+            None
+        );
     }
 
     #[test]
