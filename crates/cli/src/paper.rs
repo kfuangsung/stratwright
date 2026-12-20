@@ -55,6 +55,164 @@ pub struct PaperConfig {
     /// history). No default: without it, equity bar requests are refused.
     #[serde(default)]
     pub bar_adjustment: Option<BarAdjustment>,
+    /// The ceilings `limits` can only tighten below. Never read from the
+    /// file: the session sets them (see [`session_caps`]).
+    #[serde(skip)]
+    pub hard_caps: HardCaps,
+}
+
+impl PaperConfig {
+    /// The limits in force: the config's, never above the hard caps.
+    pub fn effective(&self) -> Effective {
+        self.limits.effective_under(&self.hard_caps)
+    }
+}
+
+/// The ceilings a session's `[limits]` can only tighten below: by default
+/// the `MAX_*` constants. An operator can raise them for one paper (or dry
+/// run) journal with `SW_PAPER_CAPS`, e.g.
+/// `order=2000,position=60000,open_orders=20,daily_loss=1000`; keys left
+/// out keep the default. `live` never reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HardCaps {
+    /// Notional per order, USD.
+    pub order: Decimal,
+    /// Notional per symbol's position, USD.
+    pub position: Decimal,
+    /// Open orders, per strategy and in all.
+    pub open_orders: usize,
+    /// Loss in a day before trading halts (automatically), USD.
+    pub daily_loss: Decimal,
+}
+
+impl Default for HardCaps {
+    fn default() -> Self {
+        Self {
+            order: Decimal::from(MAX_ORDER_USD),
+            position: Decimal::from(MAX_POSITION_USD),
+            open_orders: MAX_OPEN_ORDERS,
+            daily_loss: Decimal::from(MAX_DAILY_LOSS_USD),
+        }
+    }
+}
+
+impl HardCaps {
+    /// `key=value` pairs separated by commas or blanks; every value
+    /// positive; an unknown key or bad value refuses the whole thing.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let mut c = Self::default();
+        for pair in s.split(|ch: char| ch == ',' || ch.is_whitespace()) {
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = pair
+                .split_once('=')
+                .ok_or_else(|| format!("SW_PAPER_CAPS: {pair:?} is not key=value"))?;
+            let bad = || format!("SW_PAPER_CAPS: {k}={v} is not a positive number");
+            let usd = || {
+                v.parse::<Decimal>()
+                    .ok()
+                    .filter(|d| *d > Decimal::ZERO)
+                    .ok_or_else(bad)
+            };
+            match k {
+                "order" => c.order = usd()?,
+                "position" => c.position = usd()?,
+                "daily_loss" => c.daily_loss = usd()?,
+                "open_orders" => {
+                    c.open_orders = v.parse().ok().filter(|n| *n > 0).ok_or_else(bad)?;
+                }
+                _ => {
+                    return Err(format!(
+                        "SW_PAPER_CAPS: unknown key {k:?} (order, position, open_orders, daily_loss)"
+                    ));
+                }
+            }
+        }
+        Ok(c)
+    }
+
+    /// The form [`HardCaps::parse`] reads back.
+    pub fn render(&self) -> String {
+        format!(
+            "order={},position={},open_orders={},daily_loss={}",
+            self.order, self.position, self.open_orders, self.daily_loss
+        )
+    }
+}
+
+/// The hard caps a session runs under.
+///
+/// - `live`: always the defaults; `SW_PAPER_CAPS` is not read, and a
+///   journal that ran under other caps is refused.
+/// - paper and dry runs: a journal keeps the caps it began with (`saved`,
+///   its `.caps` file). `env` sets them for a new journal and must agree
+///   with an existing one's. A journal from before caps were saved ran
+///   under the defaults.
+pub fn session_caps(
+    live: bool,
+    env: Option<&str>,
+    saved: Option<&str>,
+    existed: bool,
+) -> Result<HardCaps, String> {
+    let saved = saved.map(HardCaps::parse).transpose()?;
+    if live {
+        return match saved {
+            Some(c) if c != HardCaps::default() => Err(format!(
+                "refusing: this journal ran under raised paper caps ({}); live takes only the defaults",
+                c.render()
+            )),
+            _ => Ok(HardCaps::default()),
+        };
+    }
+    let want = env.map(HardCaps::parse).transpose()?;
+    let have = match (saved, existed) {
+        (Some(c), _) => c,
+        (None, true) => HardCaps::default(),
+        (None, false) => return Ok(want.unwrap_or_default()),
+    };
+    match want {
+        Some(w) if w != have => Err(format!(
+            "refusing: SW_PAPER_CAPS ({}) differs from the caps this journal began with ({}); start a new journal",
+            w.render(),
+            have.render()
+        )),
+        _ => Ok(have),
+    }
+}
+
+fn caps_path(journal: &Path) -> PathBuf {
+    journal.with_extension("caps")
+}
+
+/// The hard caps a session in `mode` on `journal` runs under (see
+/// [`session_caps`]), and whether the journal's `.caps` file is still to
+/// be written. `env` reads `SW_PAPER_CAPS`; `live` never calls it.
+fn caps_for(
+    mode: Mode,
+    journal: &Path,
+    existed: bool,
+    env: impl FnOnce() -> Option<String>,
+) -> Result<(HardCaps, bool), String> {
+    let saved = match std::fs::read_to_string(caps_path(journal)) {
+        Ok(t) => Some(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", caps_path(journal).display())),
+    };
+    let live = mode == Mode::Live;
+    let env = if live { None } else { env() };
+    let caps = session_caps(live, env.as_deref(), saved.as_deref(), existed)?;
+    Ok((caps, saved.is_none()))
+}
+
+/// The caps a journal began with, from its `.caps` file; the defaults for
+/// one from before they were saved.
+pub fn journal_caps(journal: &Path) -> Result<HardCaps, String> {
+    match std::fs::read_to_string(caps_path(journal)) {
+        Ok(t) => HardCaps::parse(&t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HardCaps::default()),
+        Err(e) => Err(format!("{}: {e}", caps_path(journal).display())),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -147,17 +305,21 @@ pub struct Effective {
 }
 
 impl Limits {
+    /// Under the default hard caps.
     pub fn effective(&self) -> Effective {
-        let cap = |v: Option<Decimal>, hard: i64| {
-            v.map_or(Decimal::from(hard), |v| v.min(Decimal::from(hard)))
-        };
+        self.effective_under(&HardCaps::default())
+    }
+
+    /// The config's limits, never above `hard`.
+    pub fn effective_under(&self, hard: &HardCaps) -> Effective {
+        let cap = |v: Option<Decimal>, hard: Decimal| v.map_or(hard, |v| v.min(hard));
         Effective {
-            order: cap(self.max_order_usd, MAX_ORDER_USD),
-            position: cap(self.max_position_usd, MAX_POSITION_USD),
+            order: cap(self.max_order_usd, hard.order),
+            position: cap(self.max_position_usd, hard.position),
             open_orders: self
                 .max_open_orders
-                .map_or(MAX_OPEN_ORDERS, |v| v.min(MAX_OPEN_ORDERS)),
-            daily_loss: cap(self.max_daily_loss_usd, MAX_DAILY_LOSS_USD),
+                .map_or(hard.open_orders, |v| v.min(hard.open_orders)),
+            daily_loss: cap(self.max_daily_loss_usd, hard.daily_loss),
             price_band: match &self.price_band {
                 None => stratwright_engine::RiskLimits::default().price_band,
                 // `parse` refused a bad band.
@@ -247,7 +409,7 @@ pub fn reload_changes(
     if old.bar_adjustment != new.bar_adjustment {
         return fixed("bar_adjustment");
     }
-    if old.limits.effective().daily_loss != new.limits.effective().daily_loss {
+    if old.effective().daily_loss != new.effective().daily_loss {
         return fixed("max_daily_loss_usd");
     }
     for (a, b) in old.exerciser.iter().zip(&new.exerciser) {
@@ -269,7 +431,7 @@ pub fn reload_changes(
 /// startup takes is never refused on reload and the reverse.
 pub fn hot_settings(cfg: &PaperConfig) -> Result<Vec<stratwright_core::ConfigChange>, String> {
     use stratwright_core::{ConfigChange, StrategyId};
-    let l = cfg.limits.effective();
+    let l = cfg.effective();
     let mut out = vec![ConfigChange {
         target: None,
         text: format!(
@@ -316,19 +478,22 @@ fn origin_path(journal: &Path) -> PathBuf {
 
 /// The config `cfg.journal` began with: the journal's saved copy, or `cfg`
 /// when there is none (a new journal, or one from before copies were
-/// kept). Replays build from this; journaled config events carry it
-/// forward to the present.
+/// kept), under the journal's hard caps ([`journal_caps`]). Replays build
+/// from this; journaled config events carry it forward to the present.
 pub fn origin_of(cfg: &PaperConfig) -> Result<PaperConfig, String> {
     let p = origin_path(&cfg.journal);
-    match std::fs::read_to_string(&p) {
+    let mut c = match std::fs::read_to_string(&p) {
         Ok(t) => {
             let mut c = PaperConfig::parse(&t).map_err(|e| format!("{}: {e}", p.display()))?;
             c.journal = cfg.journal.clone();
-            Ok(c)
+            c
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(cfg.clone()),
-        Err(e) => Err(format!("{}: {e}", p.display())),
-    }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => cfg.clone(),
+        Err(e) => return Err(format!("{}: {e}", p.display())),
+    };
+    // Under the caps the journal began with.
+    c.hard_caps = journal_caps(&cfg.journal)?;
+    Ok(c)
 }
 
 /// The seed for this config's journal: the journal's own if it exists,
@@ -353,7 +518,7 @@ pub fn session_seed(cfg: &PaperConfig) -> Result<u64, String> {
 
 /// The engine a config describes; `paper` and `replay` build the same one.
 pub fn build_engine(cfg: &PaperConfig, seed: u64) -> Result<Engine, String> {
-    let lim = cfg.limits.effective();
+    let lim = cfg.effective();
     let mut inst = Instruments::new();
     for e in &cfg.exerciser {
         let id = instrument_of(&e.symbol);
@@ -602,6 +767,27 @@ pub fn live(cfg: PaperConfig, flag: bool, path: PathBuf) -> Result<String, Strin
     session(cfg, Mode::Live, path)
 }
 
+/// The config file's new `text` as the running session reads it: its
+/// journal moved aside for a dry run, and the session's hard caps, which
+/// the file cannot change.
+fn reloaded(text: &str, current: &PaperConfig, mode: Mode) -> Result<PaperConfig, String> {
+    let mut c = PaperConfig::parse(text)?;
+    if mode == Mode::DryRun {
+        c.journal = dry_journal(&c.journal);
+    }
+    c.hard_caps = current.hard_caps;
+    Ok(c)
+}
+
+/// The journal's record of the caps a session runs under: a config change
+/// of one comment line, which changes nothing.
+pub fn caps_record(caps: &HardCaps) -> stratwright_core::ConfigChange {
+    stratwright_core::ConfigChange {
+        target: None,
+        text: format!("# hard caps: {}", caps.render()),
+    }
+}
+
 /// Polls `path` every 10 s; a changed, valid config is sent to the engine
 /// as config events (see [`reload_changes`]). Refusals are logged and the
 /// running config stays.
@@ -624,11 +810,8 @@ fn spawn_reloader(
                 continue;
             }
             last_text = Some(text.clone());
-            let next = match PaperConfig::parse(&text) {
-                Ok(mut c) => {
-                    if mode == Mode::DryRun {
-                        c.journal = dry_journal(&c.journal);
-                    }
+            let next = match reloaded(&text, &current, mode) {
+                Ok(c) => {
                     if c == current {
                         continue;
                     }
@@ -662,12 +845,17 @@ fn session(mut cfg: PaperConfig, mode: Mode, path: PathBuf) -> Result<String, St
     }
     let blocked = blocked()?;
     let creds = Credentials::from_env()?;
-    let lim = cfg.limits.effective();
     let existed = journal::seed_of(&cfg.journal)
         .map_err(|e| format!("{}: {e}", cfg.journal.display()))?
         .is_some();
+    let (caps, unsaved) = caps_for(mode, &cfg.journal, existed, || {
+        std::env::var("SW_PAPER_CAPS").ok()
+    })?;
+    cfg.hard_caps = caps;
+    let lim = cfg.effective();
     let seed = session_seed(&cfg)?;
-    let origin = origin_of(&cfg)?;
+    let mut origin = origin_of(&cfg)?;
+    origin.hard_caps = caps;
     reload_changes(&origin, &cfg).map_err(|e| {
         format!(
             "refusing: {e} since {} began; start a new journal",
@@ -706,13 +894,31 @@ fn session(mut cfg: PaperConfig, mode: Mode, path: PathBuf) -> Result<String, St
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         std::fs::write(&op, text).map_err(|e| format!("{}: {e}", op.display()))?;
     }
+    if unsaved {
+        let cp = caps_path(&cfg.journal);
+        std::fs::write(&cp, caps.render()).map_err(|e| format!("{}: {e}", cp.display()))?;
+    }
+    eprintln!(
+        "caps{}: ${} per order, ${} per position, {} open orders, ${} daily loss; hard caps {}",
+        if caps == HardCaps::default() {
+            ""
+        } else {
+            " (raised by SW_PAPER_CAPS)"
+        },
+        lim.order,
+        lim.position,
+        lim.open_orders,
+        lim.daily_loss,
+        caps.render()
+    );
     // A journal that existed has been replayed to its own last settings;
     // this session runs on the file's, sent as absolute values.
-    let startup = if existed {
-        hot_settings(&cfg)?
-    } else {
-        Vec::new()
-    };
+    // First, for the journal's record: the caps this session runs under
+    // (a comment, so it changes nothing).
+    let mut startup = vec![caps_record(&caps)];
+    if existed {
+        startup.extend(hot_settings(&cfg)?);
+    }
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -895,6 +1101,12 @@ async fn drive<V: stratwright_live::Venue>(
 mod tests {
     use super::*;
 
+    macro_rules! dec {
+        ($e:literal) => {
+            stringify!($e).parse::<Decimal>().unwrap()
+        };
+    }
+
     fn cfg(limits: &str) -> PaperConfig {
         PaperConfig::parse(&format!(
             r#"
@@ -926,6 +1138,178 @@ every_minutes = 30
         assert_eq!(tight.order, Decimal::from(10));
         assert_eq!(tight.open_orders, 2);
         assert_eq!(tight.position, Decimal::from(MAX_POSITION_USD));
+    }
+
+    #[test]
+    fn hard_caps_parse_every_key_or_refuse_the_lot() {
+        let d = HardCaps::default();
+        assert_eq!(HardCaps::parse("").unwrap(), d);
+        let c = HardCaps::parse("order=2000, position=60000\topen_orders=20,daily_loss=1000.5")
+            .unwrap();
+        assert_eq!(c.order, dec!(2000));
+        assert_eq!(c.position, dec!(60000));
+        assert_eq!(c.open_orders, 20);
+        assert_eq!(c.daily_loss, dec!(1000.5));
+        assert_eq!(
+            HardCaps::parse(&c.render()).unwrap(),
+            c,
+            "render reads back"
+        );
+        // Keys left out keep the default.
+        let o = HardCaps::parse("order=75").unwrap();
+        assert_eq!((o.order, o.position), (dec!(75), d.position));
+        for bad in [
+            "order",
+            "order=",
+            "order=0",
+            "order=-5",
+            "order=lots",
+            "open_orders=1.5",
+            "open_orders=0",
+            "orders=10",
+            "order=10,max=1",
+        ] {
+            assert!(HardCaps::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn raised_caps_raise_the_ceiling_and_limits_still_only_tighten() {
+        let mut c = cfg("");
+        assert_eq!(c.effective(), c.limits.effective(), "the defaults");
+        c.hard_caps =
+            HardCaps::parse("order=2000,position=60000,open_orders=20,daily_loss=1000").unwrap();
+        let e = c.effective();
+        assert_eq!(
+            (e.order, e.position, e.open_orders, e.daily_loss),
+            (dec!(2000), dec!(60000), 20, dec!(1000))
+        );
+        let mut t = cfg("[limits]\nmax_order_usd = 500\nmax_open_orders = 50");
+        t.hard_caps = c.hard_caps;
+        let e = t.effective();
+        assert_eq!(
+            (e.order, e.open_orders),
+            (dec!(500), 20),
+            "below, and capped"
+        );
+        let eng = build_engine(&c, 1).unwrap();
+        assert_eq!(eng.risk().max_order_notional, Some(Money(dec!(2000))));
+        assert_eq!(eng.risk().max_open_orders_total, Some(20));
+        // A reload under the same caps keeps them.
+        let mut lower = c.clone();
+        lower.limits.max_order_usd = Some(dec!(900));
+        let ch = reload_changes(&c, &lower).unwrap();
+        assert!(
+            ch.iter().any(|x| x.text.contains("max_order_notional=900")),
+            "{ch:?}"
+        );
+    }
+
+    #[test]
+    fn a_journal_keeps_the_caps_it_began_with_and_live_takes_only_the_defaults() {
+        let d = HardCaps::default();
+        let raised = "order=2000,position=60000,open_orders=20,daily_loss=1000";
+        let r = HardCaps::parse(raised).unwrap();
+        // A new journal takes the override, or the defaults.
+        assert_eq!(session_caps(false, Some(raised), None, false).unwrap(), r);
+        assert_eq!(session_caps(false, None, None, false).unwrap(), d);
+        // A journal keeps its own; the override must agree or be absent.
+        assert_eq!(session_caps(false, None, Some(raised), true).unwrap(), r);
+        assert_eq!(
+            session_caps(false, Some(raised), Some(raised), true).unwrap(),
+            r
+        );
+        let e = session_caps(false, Some("order=3000"), Some(raised), true).unwrap_err();
+        assert!(e.contains("start a new journal"), "{e}");
+        // One from before caps were saved ran under the defaults.
+        assert_eq!(session_caps(false, None, None, true).unwrap(), d);
+        assert!(session_caps(false, Some(raised), None, true).is_err());
+        assert!(session_caps(false, Some("order=nope"), None, false).is_err());
+        // Live: the defaults, whatever the override, and never a journal
+        // that ran raised.
+        assert_eq!(session_caps(true, Some(raised), None, false).unwrap(), d);
+        assert_eq!(
+            session_caps(true, None, Some(&d.render()), true).unwrap(),
+            d
+        );
+        let e = session_caps(true, None, Some(raised), true).unwrap_err();
+        assert!(e.contains("live takes only the defaults"), "{e}");
+    }
+
+    #[test]
+    fn replays_build_under_the_caps_the_journal_began_with() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg("");
+        c.journal = dir.path().join("j.jsonl");
+        assert_eq!(origin_of(&c).unwrap().hard_caps, HardCaps::default());
+        std::fs::write(caps_path(&c.journal), "order=2000,open_orders=20").unwrap();
+        let o = origin_of(&c).unwrap();
+        assert_eq!(
+            (o.hard_caps.order, o.hard_caps.open_orders),
+            (dec!(2000), 20)
+        );
+        let e = build_engine(&o, 1).unwrap();
+        assert_eq!(e.risk().max_order_notional, Some(Money(dec!(2000))));
+        std::fs::write(caps_path(&c.journal), "order=zero").unwrap();
+        assert!(origin_of(&c).is_err(), "an unreadable caps file refuses");
+    }
+
+    #[test]
+    fn reloads_keep_the_sessions_caps_and_the_record_changes_nothing() {
+        let text = r#"
+journal = "x.jsonl"
+seed = 1
+budget_usd = 1000
+[limits]
+max_order_usd = 900
+[[exerciser]]
+symbol = "BTC/USD"
+qty = "0.0001"
+every_minutes = 30
+"#;
+        let mut current = PaperConfig::parse(text).unwrap();
+        current.hard_caps = HardCaps::parse("order=2000").unwrap();
+        let next = reloaded(text, &current, Mode::Paper).unwrap();
+        assert_eq!(next, current, "the same file is no change");
+        assert!(reload_changes(&current, &next).unwrap().is_empty());
+        let dry = reloaded(text, &current, Mode::DryRun).unwrap();
+        assert_eq!(dry.journal, dry_journal(&current.journal));
+        assert!(reloaded("seed = ", &current, Mode::Paper).is_err());
+
+        let r = caps_record(&current.hard_caps);
+        assert_eq!(r.target, None);
+        assert!(r.text.starts_with("# hard caps: order=2000,"), "{}", r.text);
+        assert_eq!(r.pairs().unwrap(), vec![], "a comment only");
+        let e = build_engine(&current, 1).unwrap();
+        assert_eq!(e.risk().with_changes(&r).unwrap(), *e.risk());
+    }
+
+    #[test]
+    fn live_never_reads_the_paper_caps_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let j = dir.path().join("j.jsonl");
+        let raised = || Some("order=2000".to_owned());
+        let (c, unsaved) =
+            caps_for(Mode::Live, &j, false, || panic!("live read SW_PAPER_CAPS")).unwrap();
+        assert_eq!((c, unsaved), (HardCaps::default(), true));
+        for mode in [Mode::Paper, Mode::DryRun] {
+            let (c, unsaved) = caps_for(mode, &j, false, raised).unwrap();
+            assert_eq!((c.order, unsaved), (dec!(2000), true));
+        }
+        // Saved with the journal: kept, and live refuses it.
+        std::fs::write(
+            caps_path(&j),
+            HardCaps::parse("order=2000").unwrap().render(),
+        )
+        .unwrap();
+        let (c, unsaved) = caps_for(Mode::Paper, &j, true, || None).unwrap();
+        assert_eq!((c.order, unsaved), (dec!(2000), false));
+        assert_eq!(journal_caps(&j).unwrap().order, dec!(2000));
+        assert!(caps_for(Mode::Live, &j, true, || panic!("read")).is_err());
+        assert_eq!(
+            journal_caps(&dir.path().join("none.jsonl")).unwrap(),
+            HardCaps::default()
+        );
     }
 
     #[test]

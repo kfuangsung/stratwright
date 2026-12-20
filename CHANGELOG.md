@@ -24,6 +24,26 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
   holds `QuoteAt { quote, ts }`, with `QuoteAt::age_secs`. Live, `ts` is
   Alpaca's quote time; in backtests, when SimBroker received the quote.
 - `bsm::Greeks::rho`, `ChainQuote::new` and `ChainQuote::mid`.
+- **Paper caps an operator can raise.** `SW_PAPER_CAPS`, for example
+  `order=2000,position=60000,open_orders=20,daily_loss=1000`, raises the
+  hard caps for a `paper` or `--dry-run` journal. Keys left out keep the
+  default.
+  - `[limits]` can still only tighten below the caps.
+  - The journal keeps the caps it began with, in a `.caps` file beside
+    it. A later session that sets different caps is refused, and replays
+    build under the saved caps.
+  - Each session prints the caps it runs under and journals them as a
+    comment-only config change.
+  - `live` never reads the variable, and it refuses a journal that ran
+    under raised caps. The public defaults are unchanged.
+- **Covered closes skip the Alpaca guard's notional cap.** A close is
+  checked against the account's live position (one lookup per close or
+  replace). If the position is on the side the close reduces, and its
+  `qty_available` plus what a replaced order already held covers the
+  quantity, the close skips the per-order notional cap. Blocked roots and
+  the position intent's side are still checked. Anything else, including
+  any doubt (no position, a failed lookup), is held to the cap. The guard
+  also now refuses a position intent that disagrees with the side.
 - **Automatic halts let closes out; the kill switch does not.** Halts
   have a kind (`HaltKind`):
   - `Automatic`: the daily loss limit, a dead feed, a reconcile mismatch,

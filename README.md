@@ -124,7 +124,10 @@ See the [Python guide](crates/py/README.md) and the
 
 - **Paper first.** Hard caps on paper: $50 per order, $250 per position, 5
   open orders, $100 daily loss. A config may tighten them, never loosen
-  them.
+  them. For one paper journal, the operator can raise them with
+  `SW_PAPER_CAPS` (e.g. `order=2000,position=60000`). The journal keeps
+  those caps, and `live` never reads the variable. A close that the
+  account's live position covers is never held to the per-order cap.
 - **Shared accounts.** Orders are cancelled one by one and only if they
   carry stratwright's id prefix. Bulk cancel and close-all are banned by a
   CI check. Positions stratwright did not open are left alone.
