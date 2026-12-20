@@ -157,6 +157,10 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Fixed
 
+- `SimBroker`'s account snapshots report each open order's position
+  intent, as Alpaca does. Before, they always reported none. That covers
+  orders in flight, working and mid-replace, replacements, and combo
+  legs.
 - **Journals now read back the exact floats they wrote.** serde_json's
   default float parser is off by one bit for about one 17-digit float in
   ten, so a replay could see different numbers from the live run it

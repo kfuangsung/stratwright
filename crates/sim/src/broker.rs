@@ -319,7 +319,7 @@ impl SimBroker {
                 id: inst.id.clone(),
                 sym: Some(intent.sym),
                 side: intent.side,
-                position_intent: None,
+                position_intent: intent.position_intent,
                 qty: Some(intent.qty),
                 filled_qty: filled,
                 limit_price: intent.kind.limit(),
@@ -1829,6 +1829,142 @@ mod tests {
         );
         let cost = dec!(101);
         assert_eq!(a.equity, Some(Money(a.cash.unwrap().0 + cost)), "at cost");
+    }
+
+    /// Like Alpaca's, the venue's open orders carry the position intent
+    /// they were sent with: in flight, working, mid-replace and replaced,
+    /// and on combo legs. An order sent without one has none.
+    #[test]
+    fn account_snapshots_carry_each_orders_position_intent() {
+        use stratwright_core::PositionIntent::*;
+        let (b, spy) = setup();
+        let mut b = b.with_cash(Money(dec!(10000)));
+        let t = Timestamp::from_secs;
+        let limit = |px: Decimal| OrderKind::Limit { limit: Price(px) };
+        let mut buy = submit(
+            1,
+            spy,
+            Side::Buy,
+            dec!(2),
+            limit(dec!(90)),
+            TimeInForce::Gtc,
+        );
+        if let Command::Submit { intent, .. } = &mut buy {
+            intent.position_intent = Some(BuyToOpen);
+        }
+        let plain = submit(
+            9,
+            spy,
+            Side::Buy,
+            dec!(1),
+            limit(dec!(80)),
+            TimeInForce::Gtc,
+        );
+        b.send(t(1), &buy);
+        b.send(t(1), &plain);
+        let intents = |b: &SimBroker, at| {
+            let mut v: Vec<_> = b
+                .account_snapshot(t(at))
+                .orders
+                .into_iter()
+                .map(|o| (o.cid.unwrap(), o.position_intent, o.status))
+                .collect();
+            v.sort_by_key(|(c, ..)| *c);
+            v
+        };
+        let (c1, c2, c9) = (
+            ClientOrderId::from_random_bits(1),
+            ClientOrderId::from_random_bits(2),
+            ClientOrderId::from_random_bits(9),
+        );
+        assert_eq!(
+            intents(&b, 1),
+            vec![
+                (c1, Some(BuyToOpen), VenueOrderStatus::PendingNew),
+                (c9, None, VenueOrderStatus::PendingNew),
+            ]
+        );
+        b.arrive_until(t(2));
+        drain(&mut b);
+        assert_eq!(
+            intents(&b, 2)[0],
+            (c1, Some(BuyToOpen), VenueOrderStatus::Accepted)
+        );
+        b.send(
+            t(3),
+            &Command::Replace {
+                strategy: StrategyId(0),
+                cid: c1,
+                new_cid: c2,
+                qty: Qty(dec!(2)),
+                kind: limit(dec!(91)),
+            },
+        );
+        assert_eq!(
+            intents(&b, 3)[0],
+            (c1, Some(BuyToOpen), VenueOrderStatus::PendingReplace),
+            "the order being replaced keeps its own"
+        );
+        b.arrive_until(t(4));
+        drain(&mut b);
+        assert_eq!(
+            intents(&b, 4),
+            vec![
+                (c2, Some(BuyToOpen), VenueOrderStatus::Accepted),
+                (c9, None, VenueOrderStatus::Accepted),
+            ],
+            "the replacement takes it over"
+        );
+        b.send(
+            t(5),
+            &Command::Cancel {
+                strategy: StrategyId(0),
+                cid: c2,
+            },
+        );
+        assert_eq!(
+            intents(&b, 5)[0],
+            (c2, Some(BuyToOpen), VenueOrderStatus::PendingCancel)
+        );
+        b.arrive_until(t(6));
+        drain(&mut b);
+
+        // Combo legs, in flight and resting.
+        let qqq = SymbolId(1);
+        b.send(
+            t(7),
+            &Command::Register {
+                sym: qqq,
+                instrument: Instrument::with_defaults(InstrumentId::equity("QQQ")),
+            },
+        );
+        let (l1, mut i1) = leg(50, spy, Side::Buy, dec!(1));
+        let (l2, mut i2) = leg(51, qqq, Side::Sell, dec!(1));
+        i1.position_intent = Some(BuyToOpen);
+        i2.position_intent = Some(SellToOpen);
+        b.send(
+            t(7),
+            &Command::SubmitCombo {
+                strategy: StrategyId(0),
+                combo: l1,
+                legs: vec![(l1, i1), (l2, i2)],
+                units: Qty(dec!(1)),
+                net_limit: Some(Price(dec!(0.01))),
+                tif: TimeInForce::Day,
+            },
+        );
+        let legs = |v: Vec<(ClientOrderId, _, VenueOrderStatus)>| {
+            v.into_iter()
+                .filter(|(c, ..)| *c == l1 || *c == l2)
+                .map(|(c, pi, _)| (c, pi))
+                .collect::<Vec<_>>()
+        };
+        // Ids 50 and 51: already in order.
+        let want = vec![(l1, Some(BuyToOpen)), (l2, Some(SellToOpen))];
+        assert_eq!(legs(intents(&b, 7)), want);
+        b.arrive_until(t(8));
+        drain(&mut b);
+        assert_eq!(legs(intents(&b, 8)), want, "resting");
     }
 
     /// Like Alpaca, the venue refuses an intent naming the other side, and
