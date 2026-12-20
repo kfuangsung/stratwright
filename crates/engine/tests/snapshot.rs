@@ -432,3 +432,13 @@ fn ids_after_a_restore_continue_the_stream() {
     uniq.dedup();
     assert_eq!(uniq.len(), all.len(), "never an id twice");
 }
+
+#[test]
+fn a_restorable_snapshot_is_the_snapshot_or_names_who_saved_nothing() {
+    let mut e = engine(5, true);
+    e.start(t(0)).unwrap();
+    assert_eq!(e.restorable_snapshot(), Ok(e.snapshot()));
+    let mut none = engine(5, false);
+    none.start(t(0)).unwrap();
+    assert_eq!(none.restorable_snapshot(), Err(vec!["busy".to_owned()]));
+}

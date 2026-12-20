@@ -9,6 +9,11 @@
 //! told. Replaying the inputs through a fresh engine with the same strategies
 //! and seed reproduces the commands exactly ([`replay`]), which both checks
 //! determinism and rebuilds the engine's state on restart.
+//!
+//! Checkpoints ([`Record::Checkpoint`]) hold the engine's whole state between
+//! two inputs. A restart restores the latest one and replays only what
+//! follows it ([`resume`]); a replay from the start checks each one against
+//! the engine it rebuilt.
 
 use std::{
     fs::{File, OpenOptions},
@@ -18,11 +23,12 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use stratwright_core::{
     AccountEvent, Bar, Command, ConfigChange, CorporateAction, DataEvent, DataPayload, Event,
     EventKind, OrderEvent, Quote, RequestId, SessionEvent, Timestamp, Trade,
 };
-use stratwright_engine::{Engine, EngineError};
+use stratwright_engine::{Engine, EngineError, EngineSnapshot};
 
 /// One thing from outside that the engine acted on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -117,6 +123,19 @@ pub enum Record {
     },
     Stop {
         ts: Timestamp,
+    },
+    /// The engine's whole state at `ts`, between two inputs: an
+    /// [`EngineSnapshot`] as JSON text, and the SHA-256 of that text in
+    /// hex. The text is kept as written (a string, not nested JSON), so the
+    /// hash covers exactly these bytes, and a state another version wrote
+    /// is skipped rather than making the journal unreadable.
+    ///
+    /// Written by the runtime at intervals and at a clean stop, only when
+    /// every strategy saves its state (see [`checkpoint`]).
+    Checkpoint {
+        ts: Timestamp,
+        hash: String,
+        state: String,
     },
 }
 
@@ -284,6 +303,56 @@ pub fn seed_of(path: &Path) -> io::Result<Option<u64>> {
     }
 }
 
+/// The SHA-256 of a checkpoint's state text, in lowercase hex.
+pub fn state_hash(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(64);
+    for b in Sha256::digest(text.as_bytes()) {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// A checkpoint of `engine` at `ts`, or `None` when it could not be
+/// restored: a strategy saves no state ([`Strategy::save`] returns `None`,
+/// always or just now). Declining costs only the strategies' `save` calls.
+///
+/// [`Strategy::save`]: stratwright_engine::Strategy::save
+pub fn checkpoint(engine: &Engine, ts: Timestamp) -> Option<Record> {
+    let snap = engine.restorable_snapshot().ok()?;
+    let state = serde_json::to_string(&snap).ok()?;
+    Some(Record::Checkpoint {
+        ts,
+        hash: state_hash(&state),
+        state,
+    })
+}
+
+/// The snapshot a checkpoint holds, if an engine can be restored from it:
+/// its text hashes to `hash`, reads as an [`EngineSnapshot`] and writes back
+/// byte for byte (a state from another version, with a field this one lacks
+/// or does not know, does not), and every strategy saved its state.
+pub fn checkpoint_snapshot(hash: &str, state: &str) -> Result<EngineSnapshot, String> {
+    if state_hash(state) != hash {
+        return Err("its state does not match its hash".into());
+    }
+    let snap: EngineSnapshot =
+        serde_json::from_str(state).map_err(|e| format!("its state does not read: {e}"))?;
+    if serde_json::to_string(&snap).ok().as_deref() != Some(state) {
+        return Err("its state was written by another version".into());
+    }
+    let missing: Vec<&str> = snap.unrestorable().collect();
+    if !missing.is_empty() {
+        return Err(format!("strategies saved no state: {missing:?}"));
+    }
+    Ok(snap)
+}
+
+/// Whether `engine`'s state is the one `hash` was taken of.
+fn state_matches(engine: &Engine, hash: &str) -> bool {
+    serde_json::to_string(&engine.snapshot()).is_ok_and(|t| state_hash(&t) == hash)
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub struct ReplayReport {
     pub inputs: u64,
@@ -296,6 +365,19 @@ pub struct ReplayReport {
     pub torn: Vec<Command>,
     /// The last session ended with `Stop` (or there was none).
     pub stopped: bool,
+    /// Checkpoints compared with the engine the replay rebuilt (the one it
+    /// began from included).
+    pub checkpoints: u64,
+    /// The first checkpoint (record index) whose hash is not of the rebuilt
+    /// engine's state there. For the checkpoint a replay began from: a
+    /// strategy's state did not survive save, load, save.
+    pub checkpoint_mismatch: Option<usize>,
+    /// The checkpoint (record index) the replay began from, restoring the
+    /// engine, instead of the journal's start.
+    pub restored_from: Option<usize>,
+    /// [`resume`]: the latest checkpoint (record index), and why the replay
+    /// did not begin from it.
+    pub checkpoint_skipped: Option<(usize, String)>,
 }
 
 #[derive(Debug)]
@@ -304,6 +386,9 @@ pub enum ReplayError {
     /// The journal does not start with `Start`, or the seed or the build
     /// target differs.
     Header(String),
+    /// [`replay_from`]: the engine cannot be restored from that record.
+    /// The engine is unchanged.
+    Checkpoint(String),
 }
 
 impl std::fmt::Display for ReplayError {
@@ -311,24 +396,129 @@ impl std::fmt::Display for ReplayError {
         match self {
             Self::Engine(e) => write!(f, "replay: {e}"),
             Self::Header(s) => write!(f, "replay: {s}"),
+            Self::Checkpoint(s) => write!(f, "replay: checkpoint {s}"),
         }
     }
 }
 
 impl std::error::Error for ReplayError {}
 
+/// Every session's header: the journal begins with one, each was written
+/// with `seed`, and on this platform.
+fn check_headers(seed: u64, records: &[Record]) -> Result<(), ReplayError> {
+    if !matches!(records.first(), Some(Record::Start { .. })) {
+        return Err(ReplayError::Header(
+            "journal does not begin with start".into(),
+        ));
+    }
+    let here = build_target();
+    for r in records {
+        let Record::Start {
+            seed: s, target, ..
+        } = r
+        else {
+            continue;
+        };
+        if *s != seed {
+            return Err(ReplayError::Header(format!(
+                "journal seed {s}, engine seed {seed}"
+            )));
+        }
+        if let Some(t) = target
+            && *t != here
+        {
+            return Err(ReplayError::Header(format!(
+                "journal written on {t}, replaying on {here}: floating-point results \
+                 may differ, so it replays only where it was written"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Feeds a journal's inputs through `engine` (built like the recorded one,
 /// not started) and compares every batch of commands with the recorded
-/// batch. Afterwards the engine holds the recorded session's state.
+/// batch, and every checkpoint with the engine's state there. Afterwards
+/// the engine holds the recorded session's state.
 pub fn replay(
     engine: &mut Engine,
     seed: u64,
     records: &[Record],
 ) -> Result<ReplayReport, ReplayError> {
+    check_headers(seed, records)?;
     let mut rep = ReplayReport {
         stopped: true,
         ..ReplayReport::default()
     };
+    replay_records(engine, records, 0, &mut rep)?;
+    Ok(rep)
+}
+
+/// [`replay`], beginning at the checkpoint `records[at]`: restores `engine`
+/// (built like the recorded one, not started) from it, then replays only
+/// the records after it. Refused, leaving the engine unchanged, when the
+/// checkpoint cannot be restored (see [`checkpoint_snapshot`] and
+/// [`Engine::restore`]).
+pub fn replay_from(
+    engine: &mut Engine,
+    seed: u64,
+    records: &[Record],
+    at: usize,
+) -> Result<ReplayReport, ReplayError> {
+    check_headers(seed, records)?;
+    let Some(Record::Checkpoint { hash, state, .. }) = records.get(at) else {
+        return Err(ReplayError::Checkpoint(format!(
+            "record {at}: not a checkpoint"
+        )));
+    };
+    let snap = checkpoint_snapshot(hash, state)
+        .map_err(|e| ReplayError::Checkpoint(format!("record {at}: {e}")))?;
+    let started = snap.started();
+    engine
+        .restore(snap)
+        .map_err(|e| ReplayError::Checkpoint(format!("record {at}: {e}")))?;
+    let mut rep = ReplayReport {
+        stopped: !started,
+        checkpoints: 1,
+        checkpoint_mismatch: (!state_matches(engine, hash)).then_some(at),
+        restored_from: Some(at),
+        ..ReplayReport::default()
+    };
+    replay_records(engine, records, at + 1, &mut rep)?;
+    Ok(rep)
+}
+
+/// How a restart continues a journal: from its latest checkpoint when the
+/// engine can be restored from it ([`replay_from`]), else from the start
+/// ([`replay`]), saying why in [`ReplayReport::checkpoint_skipped`].
+pub fn resume(
+    engine: &mut Engine,
+    seed: u64,
+    records: &[Record],
+) -> Result<ReplayReport, ReplayError> {
+    let Some(at) = records
+        .iter()
+        .rposition(|r| matches!(r, Record::Checkpoint { .. }))
+    else {
+        return replay(engine, seed, records);
+    };
+    match replay_from(engine, seed, records, at) {
+        Err(ReplayError::Checkpoint(why)) => {
+            let mut rep = replay(engine, seed, records)?;
+            rep.checkpoint_skipped = Some((at, why));
+            Ok(rep)
+        }
+        r => r,
+    }
+}
+
+/// Replays `records[from..]` into `rep`.
+fn replay_records(
+    engine: &mut Engine,
+    records: &[Record],
+    from: usize,
+    rep: &mut ReplayReport,
+) -> Result<(), ReplayError> {
     let mut pending: Option<(usize, Vec<Command>)> = None;
     let check = |rep: &mut ReplayReport, at: usize, got: Vec<Command>, want: &[Command]| {
         rep.commands += want.len() as u64;
@@ -336,45 +526,15 @@ pub fn replay(
             rep.first_mismatch = Some((at, want.to_vec(), got));
         }
     };
-    let here = build_target();
-    let header = |s: u64, target: &Option<String>| -> Result<(), ReplayError> {
-        if s != seed {
-            return Err(ReplayError::Header(format!(
-                "journal seed {s}, engine seed {seed}"
-            )));
-        }
-        match target {
-            Some(t) if *t != here => Err(ReplayError::Header(format!(
-                "journal written on {t}, replaying on {here}: floating-point results \
-                 may differ, so it replays only where it was written"
-            ))),
-            _ => Ok(()),
-        }
-    };
-    match records.first() {
-        Some(Record::Start {
-            seed: s, target, ..
-        }) => header(*s, target)?,
-        _ => {
-            return Err(ReplayError::Header(
-                "journal does not begin with start".into(),
-            ));
-        }
-    }
-    for (i, r) in records.iter().enumerate() {
+    for (i, r) in records.iter().enumerate().skip(from) {
         // A batch with no `Out` after it produced no commands.
         if !matches!(r, Record::Out { .. })
             && let Some((at, got)) = pending.take()
         {
-            check(&mut rep, at, got, &[]);
+            check(rep, at, got, &[]);
         }
         match r {
-            Record::Start {
-                ts,
-                seed: s,
-                target,
-            } => {
-                header(*s, target)?;
+            Record::Start { ts, .. } => {
                 // A later session restarts the same engine after its `Stop`.
                 pending = Some((i, engine.start(*ts).map_err(ReplayError::Engine)?.to_vec()));
                 rep.stopped = false;
@@ -393,14 +553,20 @@ pub fn replay(
                         "output at record {i} without input"
                     )));
                 };
-                check(&mut rep, at, got, cmds);
+                check(rep, at, got, cmds);
+            }
+            Record::Checkpoint { hash, .. } => {
+                rep.checkpoints += 1;
+                if rep.checkpoint_mismatch.is_none() && !state_matches(engine, hash) {
+                    rep.checkpoint_mismatch = Some(i);
+                }
             }
         }
     }
     // The last batch's commands were computed but never written, so never
     // sent (orders are synced before they leave).
     rep.torn = pending.map(|(_, got)| got).unwrap_or_default();
-    Ok(rep)
+    Ok(())
 }
 
 #[cfg(test)]

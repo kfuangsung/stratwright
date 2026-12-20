@@ -146,6 +146,38 @@ impl Engine {
     /// Each strategy's part is its
     /// [`Strategy::save`](crate::Strategy::save).
     pub fn snapshot(&self) -> EngineSnapshot {
+        self.snapshot_with(self.strategy_states())
+    }
+
+    /// [`Engine::snapshot`], if an engine can be restored from it. If not,
+    /// the strategies whose [`Strategy::save`](crate::Strategy::save)
+    /// returned `None`, and nothing else is copied: cheap enough to try at
+    /// every step.
+    pub fn restorable_snapshot(&self) -> Result<EngineSnapshot, Vec<String>> {
+        let states = self.strategy_states();
+        let missing: Vec<String> = states
+            .iter()
+            .filter(|s| s.state.is_none())
+            .map(|s| s.name.clone())
+            .collect();
+        if missing.is_empty() {
+            Ok(self.snapshot_with(states))
+        } else {
+            Err(missing)
+        }
+    }
+
+    fn strategy_states(&self) -> Vec<StrategyState> {
+        self.strategies
+            .iter()
+            .map(|s| StrategyState {
+                name: s.name().to_owned(),
+                state: s.save(),
+            })
+            .collect()
+    }
+
+    fn snapshot_with(&self, strategies: Vec<StrategyState>) -> EngineSnapshot {
         let st = &self.st;
         let b = &st.book;
         let pairs = |m: &std::collections::BTreeMap<InstrumentId, Decimal>| {
@@ -158,14 +190,7 @@ impl Engine {
             next_req: st.ids.next_req,
             now: st.now,
             started: st.started,
-            strategies: self
-                .strategies
-                .iter()
-                .map(|s| StrategyState {
-                    name: s.name().to_owned(),
-                    state: s.save(),
-                })
-                .collect(),
+            strategies,
             instruments: b.instruments.clone(),
             ledger: b.ledger.clone(),
             strategy_ledgers: b.strategy_ledgers.clone(),

@@ -9,6 +9,27 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **Journal checkpoints.** The live runtime journals the engine's whole
+  state (`Record::Checkpoint`: an `EngineSnapshot` as JSON text, with its
+  SHA-256). It writes one once `LiveConfig::checkpoint_every` (default
+  15 minutes of engine time) has passed, at the next input, and one at
+  every clean stop. It writes them only when every strategy saves its
+  state. A strategy that declines (`save()` returns `None`, say mid-task)
+  is asked again at each input until it saves.
+  `Engine::restorable_snapshot()` makes declining cheap: it asks the
+  strategies first and copies nothing else when one declines.
+  - A restart restores the latest checkpoint and replays only the records
+    after it (`journal::resume`). `Summary::restored_from` and a log line
+    say so.
+  - If that checkpoint cannot be restored (damaged, from another version,
+    a strategy saved nothing), the restart replays the whole journal.
+    `Summary::checkpoint_skipped` and a warning say why.
+  - `journal::replay` checks each checkpoint against the state it
+    rebuilt. `journal::replay_from` begins at any checkpoint.
+  - `stratwright replay` reports the checkpoints.
+    `--verify-checkpoints` restores from each one and requires the same
+    commands and the same end state as the replay from the start.
+  - `Strategy::save` and `load` document what restoring needs.
 - **Engine snapshots.** `Engine::snapshot()` returns the engine's whole
   decision state between two steps: the books, every order, the
   instruments, the market cache, pending timers, subscriptions and data

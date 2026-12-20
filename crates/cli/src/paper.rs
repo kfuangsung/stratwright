@@ -644,6 +644,7 @@ pub fn decisions(cfg: &PaperConfig) -> Result<Vec<stratwright_research::decision
             | journal::Record::In { ts, .. }
             | journal::Record::Stop { ts } => at = *ts,
             journal::Record::Out { cmds: out } => cmds.extend(out.iter().map(|c| (at, c))),
+            journal::Record::Checkpoint { .. } => {}
         }
     }
     Ok(stratwright_research::decisions::from_commands(cmds, |id| {
@@ -653,16 +654,19 @@ pub fn decisions(cfg: &PaperConfig) -> Result<Vec<stratwright_research::decision
     }))
 }
 
-pub fn replay(cfg: &PaperConfig) -> Result<String, String> {
+/// Replays the journal (see `stratwright replay`): with `verify`, also from
+/// each of its checkpoints.
+pub fn replay(cfg: &PaperConfig, verify: bool) -> Result<String, String> {
     let seed = journal::seed_of(&cfg.journal)
         .map_err(|e| format!("{}: {e}", cfg.journal.display()))?
         .ok_or_else(|| format!("{}: no journal to replay", cfg.journal.display()))?;
-    let mut engine = build_engine(&origin_of(cfg)?, seed)?;
+    let origin = origin_of(cfg)?;
+    let mut engine = build_engine(&origin, seed)?;
     let records =
         journal::read(&cfg.journal).map_err(|e| format!("{}: {e}", cfg.journal.display()))?;
     let rep = journal::replay(&mut engine, seed, &records).map_err(|e| e.to_string())?;
     let st = engine.stats();
-    Ok(format!(
+    let mut out = format!(
         "{} records, {} inputs, {} commands; {}; last session {}{}\nengine: {} orders, cash {}, {} risk rejects\n",
         records.len(),
         rep.inputs,
@@ -685,7 +689,75 @@ pub fn replay(cfg: &PaperConfig) -> Result<String, String> {
         engine.orders().count(),
         engine.ledger().cash().0,
         st.risk_rejects,
-    ))
+    );
+    if rep.checkpoints > 0 {
+        out.push_str(&match rep.checkpoint_mismatch {
+            None => format!(
+                "checkpoints: {}, each the replayed state\n",
+                rep.checkpoints
+            ),
+            Some(at) => format!(
+                "checkpoints: {}; MISMATCH at record {at}: not the replayed state\n",
+                rep.checkpoints
+            ),
+        });
+    }
+    if verify {
+        out.push_str(&verify_checkpoints(
+            &records,
+            seed,
+            &engine.snapshot(),
+            || build_engine(&origin, seed),
+        )?);
+    }
+    Ok(out)
+}
+
+/// `replay --verify-checkpoints`: restores an engine from `build` at each
+/// checkpoint and replays the rest of the journal; each must make the
+/// journal's commands, rebuild every later checkpoint's state, and end in
+/// `end` (the replay from the start's final state).
+fn verify_checkpoints(
+    records: &[journal::Record],
+    seed: u64,
+    end: &stratwright_engine::EngineSnapshot,
+    build: impl Fn() -> Result<Engine, String>,
+) -> Result<String, String> {
+    let at: Vec<usize> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| matches!(r, journal::Record::Checkpoint { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    let mut failed = vec![];
+    for &i in &at {
+        let mut e = build()?;
+        let why = match journal::replay_from(&mut e, seed, records, i) {
+            Err(err) => Some(err.to_string()),
+            Ok(r) => match (r.first_mismatch, r.checkpoint_mismatch) {
+                (Some((m, _, _)), _) => Some(format!("commands differ at record {m}")),
+                (None, Some(c)) => Some(format!("state differs at checkpoint record {c}")),
+                (None, None) if e.snapshot() != *end => Some("ends in another state".into()),
+                (None, None) => None,
+            },
+        };
+        if let Some(why) = why {
+            failed.push(format!("record {i}: {why}"));
+        }
+    }
+    Ok(if failed.is_empty() {
+        format!(
+            "restored from each of {} checkpoints: same commands, same end state\n",
+            at.len()
+        )
+    } else {
+        format!(
+            "restored from {} checkpoints, {} FAILED:\n  {}\n",
+            at.len(),
+            failed.len(),
+            failed.join("\n  ")
+        )
+    })
 }
 
 fn write_status(path: &Path, v: &serde_json::Value) {
@@ -1570,5 +1642,241 @@ weight = 0.1
             origin_path(&dry_journal(Path::new("runs/a.jsonl"))),
             PathBuf::from("runs/a.dry.config0.toml")
         );
+    }
+}
+
+/// `replay`'s checkpoint report and `--verify-checkpoints`.
+#[cfg(test)]
+mod checkpoint_tests {
+    use stratwright_core::SymbolId;
+
+    use super::*;
+
+    macro_rules! dec {
+        ($e:literal) => {
+            stringify!($e).parse::<Decimal>().unwrap()
+        };
+    }
+
+    fn cfg() -> PaperConfig {
+        PaperConfig::parse(
+            r#"
+journal = "x.jsonl"
+seed = 1
+budget_usd = 1000
+[[exerciser]]
+symbol = "BTC/USD"
+qty = "0.0001"
+every_minutes = 30
+"#,
+        )
+        .unwrap()
+    }
+
+    fn write_journal(path: &Path, records: &[journal::Record]) {
+        let mut j = journal::Journal::open(path, None).unwrap();
+        for r in records {
+            j.write(r).unwrap();
+        }
+        j.sync().unwrap();
+    }
+
+    fn checkpoint_lines(records: &[journal::Record]) -> Vec<usize> {
+        records
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| matches!(r, journal::Record::Checkpoint { .. }))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    #[test]
+    fn replay_reports_checkpoints_and_what_verifying_them_finds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg();
+        c.journal = dir.path().join("j.jsonl");
+        let ts = Timestamp::from_secs(1_790_000_000);
+        let mut e = build_engine(&c, 5).unwrap();
+        let mut records = vec![journal::Record::Start {
+            ts,
+            seed: 5,
+            target: Some(journal::build_target()),
+        }];
+        let cmds = e.start(ts).unwrap().to_vec();
+        records.push(journal::Record::Out { cmds });
+        // The exerciser saves no state, so the runtime would write no
+        // checkpoint; this one is its state all the same.
+        let state = serde_json::to_string(&e.snapshot()).unwrap();
+        records.push(journal::Record::Checkpoint {
+            ts,
+            hash: journal::state_hash(&state),
+            state,
+        });
+        let at = records.len() - 1;
+        records.push(journal::Record::Stop { ts });
+        let cmds = e.stop(ts).unwrap().to_vec();
+        if !cmds.is_empty() {
+            records.push(journal::Record::Out { cmds });
+        }
+        write_journal(&c.journal, &records);
+
+        let out = replay(&c, false).unwrap();
+        assert!(out.contains("commands identical"), "{out}");
+        assert!(
+            out.contains("checkpoints: 1, each the replayed state\n"),
+            "{out}"
+        );
+        assert!(!out.contains("restored from"), "{out}");
+        let out = replay(&c, true).unwrap();
+        assert!(
+            out.contains(&format!(
+                "restored from 1 checkpoints, 1 FAILED:\n  record {at}: replay: checkpoint record {at}: strategies saved no state: "
+            )),
+            "{out}"
+        );
+
+        // Its hash damaged: the replay says so.
+        if let journal::Record::Checkpoint { hash, .. } = &mut records[at] {
+            *hash = "0".repeat(64);
+        }
+        std::fs::remove_file(&c.journal).unwrap();
+        write_journal(&c.journal, &records);
+        let out = replay(&c, false).unwrap();
+        assert!(
+            out.contains(&format!(
+                "checkpoints: 1; MISMATCH at record {at}: not the replayed state\n"
+            )),
+            "{out}"
+        );
+
+        // No checkpoints: nothing said of them, nothing to verify.
+        records.remove(at);
+        std::fs::remove_file(&c.journal).unwrap();
+        write_journal(&c.journal, &records);
+        let out = replay(&c, true).unwrap();
+        assert!(!out.lines().any(|l| l.starts_with("checkpoints:")), "{out}");
+        assert!(
+            out.contains("restored from each of 0 checkpoints: same commands, same end state\n"),
+            "{out}"
+        );
+    }
+
+    /// Counts bars; buys on every third. Its count is its state; `leaks`
+    /// loses one on load.
+    struct Counting {
+        bars: u64,
+        leaks: bool,
+    }
+
+    impl stratwright_engine::Strategy for Counting {
+        fn name(&self) -> &str {
+            "counting"
+        }
+        fn on_start(&mut self, ctx: &mut stratwright_engine::Ctx<'_>) {
+            ctx.subscribe(SymbolId(0));
+        }
+        fn on_event(
+            &mut self,
+            ev: &stratwright_core::Event,
+            ctx: &mut stratwright_engine::Ctx<'_>,
+        ) {
+            if let EventKind::Bar(_) = ev.kind {
+                self.bars += 1;
+                if self.bars.is_multiple_of(3) {
+                    ctx.submit(stratwright_core::OrderIntent {
+                        sym: SymbolId(0),
+                        side: stratwright_core::Side::Buy,
+                        qty: stratwright_core::Qty(dec!(1)),
+                        kind: stratwright_core::OrderKind::Market,
+                        tif: stratwright_core::TimeInForce::Day,
+                        extended_hours: false,
+                        position_intent: None,
+                    });
+                }
+            }
+        }
+        fn save(&self) -> Option<String> {
+            Some(self.bars.to_string())
+        }
+        fn load(&mut self, state: &str) {
+            self.bars = state.parse::<u64>().unwrap() - u64::from(self.leaks);
+        }
+    }
+
+    fn counting(leaks: bool) -> Engine {
+        let mut inst = Instruments::new();
+        inst.intern(Instrument::with_defaults(
+            stratwright_core::InstrumentId::equity("SPY"),
+        ));
+        let mut ec = EngineConfig::new(
+            stratwright_core::VenueCapabilities::permissive(),
+            Money(dec!(100000)),
+        );
+        ec.seed = 9;
+        let mut e = Engine::new(ec, inst);
+        e.add_strategy(Box::new(Counting { bars: 0, leaks }))
+            .unwrap();
+        e
+    }
+
+    #[test]
+    fn verifying_checkpoints_restores_from_each_and_names_what_differs() {
+        let t = |s: i64| Timestamp::from_secs(1_790_000_000 + s);
+        let mut e = counting(false);
+        let mut records = vec![journal::Record::Start {
+            ts: t(0),
+            seed: 9,
+            target: Some(journal::build_target()),
+        }];
+        let cmds = e.start(t(0)).unwrap().to_vec();
+        records.push(journal::Record::Out { cmds });
+        for i in 1..=12 {
+            let input = journal::Input::Bar(stratwright_core::Bar {
+                sym: SymbolId(0),
+                span_secs: 60,
+                open: 500.0,
+                high: 501.0,
+                low: 499.0,
+                close: 500.0 + i as f64,
+                volume: 100.0,
+            });
+            records.push(journal::Record::In {
+                ts: t(i),
+                input: input.clone(),
+            });
+            let cmds = journal::apply(&mut e, t(i), &input).unwrap();
+            if !cmds.is_empty() {
+                records.push(journal::Record::Out { cmds });
+            }
+            if i % 4 == 0 {
+                records.push(journal::checkpoint(&e, t(i)).unwrap());
+            }
+        }
+        let at = checkpoint_lines(&records);
+        assert_eq!(at.len(), 3);
+        let end = e.snapshot();
+        let ok = verify_checkpoints(&records, 9, &end, || Ok(counting(false))).unwrap();
+        assert_eq!(
+            ok,
+            "restored from each of 3 checkpoints: same commands, same end state\n"
+        );
+        // A strategy that loses state on load: caught at each checkpoint.
+        let leaky = verify_checkpoints(&records, 9, &end, || Ok(counting(true))).unwrap();
+        assert!(
+            leaky.starts_with("restored from 3 checkpoints, 3 FAILED:\n"),
+            "{leaky}"
+        );
+        for i in &at {
+            assert!(leaky.contains(&format!("record {i}: ")), "{leaky}");
+        }
+        // The replay from the start ended elsewhere.
+        let other = counting(false).snapshot();
+        let elsewhere = verify_checkpoints(&records, 9, &other, || Ok(counting(false))).unwrap();
+        assert_eq!(
+            elsewhere.matches(": ends in another state").count(),
+            3,
+            "{elsewhere}"
+        );
+        assert!(verify_checkpoints(&records, 9, &end, || Err("no engine".into())).is_err());
     }
 }
