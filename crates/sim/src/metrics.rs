@@ -2,8 +2,7 @@
 
 use std::fmt::Write as _;
 
-use stratwright_core::{Ledger, Price, Side, Timestamp};
-use stratwright_engine::Engine;
+use stratwright_core::{Ledger, Price, Side, SymbolId, Timestamp};
 
 use crate::broker::FillRecord;
 
@@ -15,7 +14,8 @@ fn utc_day(t: Timestamp) -> i64 {
 
 /// Samples equity once per session (at the end of the instant that closed
 /// it) and once per UTC day. Sessions win when the data has them; 24/7
-/// markets fall back to UTC days.
+/// markets fall back to UTC days. A sample is NaN when a position has no
+/// mark at all.
 #[derive(Debug, Default, Clone)]
 pub struct Recorder {
     pub sessions: Vec<(Timestamp, f64)>,
@@ -28,17 +28,19 @@ impl Recorder {
         self.close_pending = true;
     }
 
-    pub(crate) fn end_instant(&mut self, at: Timestamp, next: Timestamp, engine: &Engine) {
+    /// Values `ledger` with `mark` if `at` closed a session or a UTC day.
+    pub(crate) fn end_instant(
+        &mut self,
+        at: Timestamp,
+        next: Timestamp,
+        ledger: &Ledger,
+        mark: impl Fn(SymbolId) -> Option<Price>,
+    ) {
         let new_day = utc_day(next) != utc_day(at);
         if !self.close_pending && !new_day {
             return;
         }
-        let market = engine.market();
-        let eq = engine
-            .ledger()
-            .equity(|s| market.mark(s).and_then(Price::from_f64))
-            .map(|m| m.to_f64())
-            .unwrap_or(f64::NAN);
+        let eq = ledger.equity(mark).map(|m| m.to_f64()).unwrap_or(f64::NAN);
         if self.close_pending {
             self.sessions.push((at, eq));
             self.close_pending = false;
@@ -95,7 +97,12 @@ pub fn sd(x: &[f64]) -> f64 {
 }
 
 /// Compounded maximum drawdown of a return series, as a positive fraction.
+/// NaN if any return is not finite (an equity sample was missing): no
+/// drawdown can be told then, and none must read as zero.
 pub fn max_drawdown(returns: &[f64]) -> f64 {
+    if returns.iter().any(|r| !r.is_finite()) {
+        return f64::NAN;
+    }
     let (mut eq, mut peak, mut dd) = (1.0f64, 1.0f64, 0.0f64);
     for r in returns {
         eq *= 1.0 + r;
@@ -299,5 +306,46 @@ mod tests {
         assert!((mean(&[1.0, 2.0, 3.0]) - 2.0).abs() < 1e-12);
         assert!((sd(&[1.0, 2.0, 3.0]) - 1.0).abs() < 1e-12);
         assert!(sd(&[1.0]).is_nan());
+    }
+
+    #[test]
+    fn a_missing_sample_makes_the_drawdown_unknown_not_zero() {
+        assert_eq!(max_drawdown(&[]), 0.0);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(max_drawdown(&[0.01, bad, 0.02]).is_nan());
+            assert!(max_drawdown(&[bad]).is_nan());
+        }
+        // A curve with a NaN sample in the middle: the report says so.
+        let t = Timestamp::from_secs;
+        let rec = Recorder {
+            days: vec![(t(1), 100.0), (t(2), f64::NAN), (t(3), 90.0)],
+            ..Recorder::default()
+        };
+        let r = Report::build(
+            100.0,
+            &rec,
+            &Ledger::new(stratwright_core::Money::ZERO),
+            &[],
+            None,
+        );
+        assert!(r.max_drawdown.is_nan(), "{}", r.max_drawdown);
+        assert!(r.sharpe.is_nan() && r.mean.is_nan());
+        assert!(
+            (r.total_return + 0.1).abs() < 1e-12,
+            "the last sample is known"
+        );
+        // And a curve without one has its drawdown.
+        let rec = Recorder {
+            days: vec![(t(1), 100.0), (t(2), 80.0), (t(3), 90.0)],
+            ..Recorder::default()
+        };
+        let r = Report::build(
+            100.0,
+            &rec,
+            &Ledger::new(stratwright_core::Money::ZERO),
+            &[],
+            None,
+        );
+        assert!((r.max_drawdown - 0.2).abs() < 1e-12);
     }
 }

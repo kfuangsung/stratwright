@@ -388,10 +388,21 @@ impl Backtest {
         Ok(Finished { bt: self, report })
     }
 
-    /// Called whenever processing moves past `instant`.
+    /// Called whenever processing moves past `instant`. Equity is valued
+    /// at the venue's mark, from all it has seen (streams and venue
+    /// quotes), as a live account values it; else at the engine's, from
+    /// data replies. For what strategies stream the two are one: both see
+    /// the stream.
     fn end_instant(&mut self, instant: &mut Timestamp, next: Timestamp) {
         if next > *instant {
-            self.recorder.end_instant(*instant, next, &self.engine);
+            let (broker, market) = (&self.broker, self.engine.market());
+            let mark = |s: SymbolId| {
+                broker
+                    .mark(s)
+                    .or_else(|| market.mark(s).and_then(stratwright_core::Price::from_f64))
+            };
+            self.recorder
+                .end_instant(*instant, next, self.engine.ledger(), mark);
             *instant = next;
         }
     }
