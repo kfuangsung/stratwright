@@ -1,0 +1,25 @@
+# Moving to stratwright an account another program trades. On this
+# journal's first start, the SPY shares the account already holds go to
+# the moving-average strategy (named sma{fast}x{slow}), at the account's
+# average entry price. The start is refused, with every reason, if a SPY
+# position matches no rule (a short, say) or the old program still has an
+# open SPY order. Positions on other symbols are left alone. Restarts never
+# adopt again: the journal holds the adoption.
+#
+#   scripts/paper-env.sh stratwright paper examples/paper/sma-adopt.toml
+journal = "runs/paper/sma-adopt.jsonl"
+seed = 12
+budget_usd = 1000
+
+[[strategy]]
+kind = "sma_cross"
+symbol = "SPY"
+fast = 20
+slow = 50
+weight = 0.05
+
+[[adopt]]
+root = "SPY"
+asset = "equity"
+direction = "long"
+strategy = "sma20x50"

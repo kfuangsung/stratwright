@@ -86,6 +86,7 @@ fn recorded(saves: bool) -> (Vec<Record>, Engine) {
         ts: t(0),
         seed: SEED,
         target: Some(journal::build_target()),
+        adopted: vec![],
     }];
     let emit = |out: &mut Vec<Record>, cmds: Vec<Command>| {
         if !cmds.is_empty() {

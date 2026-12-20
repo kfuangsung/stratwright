@@ -211,6 +211,47 @@ impl Ledger {
         Ok(())
     }
 
+    /// Takes in a position held before this ledger began, at `avg_cost`
+    /// per unit, without moving cash: a transfer, not a trade. It adds to a
+    /// position on the same side, blending the average cost. Refused for a
+    /// zero quantity, a negative cost, a position held on the other side,
+    /// or another multiplier.
+    pub fn adopt(
+        &mut self,
+        sym: SymbolId,
+        qty: Qty,
+        avg_cost: Price,
+        multiplier: u32,
+    ) -> Result<(), String> {
+        if qty.is_zero() {
+            return Err("a zero quantity".into());
+        }
+        if avg_cost.0.is_sign_negative() {
+            return Err(format!("a negative average cost {}", avg_cost.0));
+        }
+        if let Some(p) = self.positions.get(&sym) {
+            if p.multiplier != multiplier {
+                return Err(format!(
+                    "multiplier {multiplier}, but the position's is {}",
+                    p.multiplier
+                ));
+            }
+            if !p.qty.is_zero() && p.qty.0.is_sign_positive() != qty.0.is_sign_positive() {
+                return Err(format!("{} held on the other side", p.qty.0));
+            }
+        }
+        let pos = self.positions.entry(sym).or_insert(Position {
+            qty: Qty::ZERO,
+            avg_cost: Price::ZERO,
+            realized: Money::ZERO,
+            multiplier,
+        });
+        let (q, dq) = (pos.qty.0, qty.0);
+        pos.avg_cost = Price((q.abs() * pos.avg_cost.0 + dq.abs() * avg_cost.0) / (q + dq).abs());
+        pos.qty = Qty(q + dq);
+        Ok(())
+    }
+
     /// Books an account event. Splits scale quantity up and average cost
     /// down so the position's cost basis is unchanged; a split that leaves a
     /// fractional share keeps it (venues pay cash in lieu, which arrives as
@@ -465,5 +506,57 @@ mod tests {
             let attributed = start.0 + l.realized().0 + l.unrealized(mark).unwrap().0 - l.fees().0;
             prop_assert!((equity.0 - attributed).abs() < dec!(0.000001), "{} vs {}", equity, attributed);
         }
+    }
+
+    #[test]
+    fn an_adopted_position_moves_no_cash_and_closes_against_its_cost() {
+        let (s, put) = (SymbolId(0), SymbolId(1));
+        let mut l = Ledger::new(Money(dec!(10000)));
+        l.adopt(s, Qty(dec!(100)), Price(dec!(50)), 1).unwrap();
+        l.adopt(put, Qty(dec!(-2)), Price(dec!(3)), 100).unwrap();
+        assert_eq!(l.cash(), Money(dec!(10000)), "a transfer, not a trade");
+        assert_eq!(l.qty(s), Qty(dec!(100)));
+        assert_eq!(l.position(put).unwrap().avg_cost, Price(dec!(3)));
+        // More on the same side blends the cost.
+        l.adopt(s, Qty(dec!(100)), Price(dec!(60)), 1).unwrap();
+        assert_eq!(l.position(s).unwrap().avg_cost, Price(dec!(55)));
+        assert_eq!(l.qty(s), Qty(dec!(200)));
+        // Buying the puts back at 1 realizes (3 - 1) x 2 x 100.
+        l.apply(&Fill {
+            sym: put,
+            ..f(Side::Buy, dec!(2), dec!(1), 100)
+        })
+        .unwrap();
+        assert_eq!(l.realized(), Money(dec!(400)));
+        assert_eq!(l.cash(), Money(dec!(9800)));
+        assert_eq!(l.qty(put), Qty::ZERO);
+        // Adopting onto a flat position starts it afresh.
+        l.adopt(put, Qty(dec!(1)), Price(dec!(2)), 100).unwrap();
+        assert_eq!(l.position(put).unwrap().avg_cost, Price(dec!(2)));
+    }
+
+    #[test]
+    fn adopt_refuses_what_it_cannot_book_and_changes_nothing() {
+        let s = SymbolId(0);
+        let mut l = Ledger::new(Money(dec!(1000)));
+        l.adopt(s, Qty(dec!(10)), Price(dec!(5)), 1).unwrap();
+        let before = l.clone();
+        assert_eq!(
+            l.adopt(s, Qty(dec!(-3)), Price(dec!(5)), 1),
+            Err("10 held on the other side".into())
+        );
+        assert_eq!(
+            l.adopt(s, Qty(dec!(3)), Price(dec!(5)), 100),
+            Err("multiplier 100, but the position's is 1".into())
+        );
+        assert_eq!(
+            l.adopt(s, Qty::ZERO, Price(dec!(5)), 1),
+            Err("a zero quantity".into())
+        );
+        assert_eq!(
+            l.adopt(s, Qty(dec!(1)), Price(dec!(-1)), 1),
+            Err("a negative average cost -1".into())
+        );
+        assert_eq!(l, before);
     }
 }

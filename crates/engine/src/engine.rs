@@ -69,6 +69,8 @@ pub enum EngineError {
     NotStarted,
     AlreadyStarted,
     TooManyStrategies,
+    /// [`Engine::adopt`] refused a position.
+    Adoption(String),
 }
 
 impl fmt::Display for EngineError {
@@ -80,6 +82,7 @@ impl fmt::Display for EngineError {
             Self::NotStarted => f.write_str("engine is not running: call start first"),
             Self::AlreadyStarted => f.write_str("strategies must be added before start"),
             Self::TooManyStrategies => f.write_str("more than 65535 strategies"),
+            Self::Adoption(why) => write!(f, "adoption: {why}"),
         }
     }
 }
@@ -362,6 +365,73 @@ impl Engine {
         self.st.subs.push(BTreeSet::new());
         self.st.book.strategy_ledgers.push(Ledger::new(Money::ZERO));
         Ok(StrategyId(id))
+    }
+
+    /// Takes a position the venue already holds into the books, for the
+    /// strategy `a.strategy` names: into the account's ledger and that
+    /// strategy's, at `a.avg_cost`, without moving cash (a transfer, not a
+    /// trade). Only before the engine first starts, so strategies see the
+    /// position from `on_start`.
+    ///
+    /// Registers the instrument if it is new: the returned `Register` goes
+    /// to the venue like any other. Refused, changing nothing, for an
+    /// engine that has run, a name that is not exactly one strategy's, a
+    /// known instrument with another multiplier, or what
+    /// [`Ledger::adopt`] refuses.
+    pub fn adopt(&mut self, a: &stratwright_core::Adoption) -> Result<Vec<Command>, EngineError> {
+        let refuse = |why: String| Err(EngineError::Adoption(why));
+        let st = &self.st;
+        if st.started || st.now != Timestamp::MIN {
+            return refuse("only before the engine first starts".into());
+        }
+        let named: Vec<usize> = (0..self.strategies.len())
+            .filter(|&i| self.strategies[i].name() == a.strategy)
+            .collect();
+        let owner = match named[..] {
+            [i] => i,
+            [] => return refuse(format!("no strategy is named {:?}", a.strategy)),
+            _ => {
+                return refuse(format!(
+                    "{} strategies are named {:?}",
+                    named.len(),
+                    a.strategy
+                ));
+            }
+        };
+        let multiplier = a.instrument.multiplier;
+        let known = st.book.instruments.lookup(&a.instrument.id);
+        // Checked on a copy first, so a refusal changes nothing.
+        let sym = known.unwrap_or(SymbolId(st.book.instruments.len() as u32));
+        if let Some(s) = known
+            && let Some(i) = st.book.instruments.get(s)
+            && i.multiplier != multiplier
+        {
+            return refuse(format!(
+                "{} has multiplier {}, not {multiplier}",
+                a.instrument.id, i.multiplier
+            ));
+        }
+        let mut ledger = st.book.ledger.clone();
+        let mut mine = st.book.strategy_ledgers[owner].clone();
+        for l in [&mut ledger, &mut mine] {
+            if let Err(why) = l.adopt(sym, a.qty, a.avg_cost, multiplier) {
+                return refuse(format!("{}: {why}", a.instrument.id));
+            }
+        }
+        let st = &mut self.st;
+        let mut out = vec![];
+        if known.is_none() {
+            let got = st.book.instruments.intern(a.instrument.clone());
+            debug_assert_eq!(got, sym);
+            out.push(Command::Register {
+                sym,
+                instrument: a.instrument.clone(),
+            });
+        }
+        st.book.ledger = ledger;
+        st.book.strategy_ledgers[owner] = mine;
+        st.check_conflict(sym);
+        Ok(out)
     }
 
     /// Registers an instrument after construction (e.g. an option contract

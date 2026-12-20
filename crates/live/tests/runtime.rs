@@ -100,6 +100,12 @@ struct Book {
     unknown: usize,
     /// Registers refused: its numbering and the engine's diverged.
     diverged: usize,
+    /// What it answers an `Account` request with, and how often it was
+    /// asked.
+    account: Option<stratwright_core::AccountSnapshot>,
+    account_asks: usize,
+    /// It never answers an `Account` request.
+    account_hangs: bool,
     script: VecDeque<Mode>,
     /// cid → (qty, filled)
     orders: BTreeMap<ClientOrderId, (Decimal, bool)>,
@@ -191,6 +197,9 @@ impl Venue for MockVenue {
     }
 
     async fn answer(&self, req: &DataRequest) -> DataPayload {
+        if matches!(req, DataRequest::Account) && self.book.lock().unwrap().account_hangs {
+            std::future::pending::<()>().await;
+        }
         match req {
             DataRequest::Quotes { syms } => DataPayload::Quotes(
                 syms.iter()
@@ -207,9 +216,15 @@ impl Venue for MockVenue {
                     .collect(),
             ),
             DataRequest::Bars { .. } => DataPayload::Error("no bars".into()),
-            DataRequest::OptionChain(_) | DataRequest::Account => {
-                DataPayload::Error("not scripted".into())
+            DataRequest::Account => {
+                let mut b = self.book.lock().unwrap();
+                b.account_asks += 1;
+                b.account.clone().map_or_else(
+                    || DataPayload::Error("not scripted".into()),
+                    DataPayload::Account,
+                )
             }
+            DataRequest::OptionChain(_) => DataPayload::Error("not scripted".into()),
         }
     }
 
@@ -311,19 +326,40 @@ async fn session_with(
     secs: u64,
     quotes_for: u64,
 ) -> Session {
+    let book = Book {
+        script: script.into(),
+        ..Book::default()
+    };
+    let (summary, venue) = run_session(path, eng, book, cfg, during, secs, quotes_for).await;
+    Session {
+        summary: summary.unwrap(),
+        venue,
+    }
+}
+
+/// [`session_with`], on a venue with `book`, and the run's result as it is.
+async fn run_session(
+    path: &Path,
+    eng: Engine,
+    mut book: Book,
+    cfg: impl FnOnce(&mut LiveConfig),
+    during: impl FnOnce(&stratwright_live::Handles),
+    secs: u64,
+    quotes_for: u64,
+) -> (
+    Result<stratwright_live::Summary, stratwright_live::LiveError>,
+    Arc<MockVenue>,
+) {
     let mut lc = LiveConfig::new(SEED, path.to_path_buf());
     lc.reconcile_every = None;
     cfg(&mut lc);
     let (h, inputs) = channels(&lc);
     // Built in this process, it knows what the engine was built with.
+    book.instruments = eng.instruments().clone();
     let venue = Arc::new(MockVenue {
         reports: h.reports.clone(),
         px: 500.0,
-        book: Mutex::new(Book {
-            instruments: eng.instruments().clone(),
-            script: script.into(),
-            ..Book::default()
-        }),
+        book: Mutex::new(book),
     });
     // Real time moves on between sessions: start after the journal's end.
     let last = journal::read(path).ok().and_then(|r| {
@@ -358,8 +394,7 @@ async fn session_with(
     tokio::time::sleep(Duration::from_secs(secs)).await;
     feeder.abort();
     h.stop().await;
-    let summary = task.await.unwrap().unwrap();
-    Session { summary, venue }
+    (task.await.unwrap(), venue)
 }
 
 fn statuses(e: &Engine) -> Vec<OrderStatus> {
@@ -1249,4 +1284,281 @@ async fn a_restarted_venue_learns_the_instruments_earlier_sessions_registered() 
             crash_before_stop(&path);
         }
     }
+}
+
+const PUT: &str = "SPY270115P00500000";
+
+/// Long shares and short puts on SPY, to the pinger.
+fn adopt_rules(c: &mut LiveConfig) {
+    let text = r#"
+[[adopt]]
+root = "SPY"
+asset = "equity"
+direction = "long"
+strategy = "pinger"
+[[adopt]]
+root = "SPY"
+asset = "option"
+direction = "short"
+right = "put"
+strategy = "pinger"
+"#;
+    #[derive(serde::Deserialize)]
+    struct Rules {
+        adopt: Vec<stratwright_live::adopt::AdoptRule>,
+    }
+    c.adopt = toml::from_str::<Rules>(text).unwrap().adopt;
+}
+
+/// What another program left on the account: 10 shares and a short put.
+fn held() -> stratwright_core::AccountSnapshot {
+    let pos = |id: InstrumentId, qty: Decimal, avg: Decimal| stratwright_core::AccountPosition {
+        id,
+        sym: None,
+        qty: Qty(qty),
+        qty_available: None,
+        avg_entry_price: Some(Price(avg)),
+        current_price: None,
+        market_value: None,
+        unrealized_pl: None,
+        unrealized_plpc: None,
+    };
+    stratwright_core::AccountSnapshot {
+        as_of: None,
+        cash: None,
+        equity: None,
+        last_equity: None,
+        buying_power: None,
+        options_buying_power: None,
+        maintenance_margin: None,
+        positions: vec![
+            pos(InstrumentId::equity("SPY"), dec!(10), dec!(480)),
+            pos(InstrumentId::parse_occ(PUT).unwrap(), dec!(-1), dec!(4.2)),
+        ],
+        orders: vec![],
+        unmodelled: vec![],
+    }
+}
+
+fn holding() -> Book {
+    Book {
+        account: Some(held()),
+        ..Book::default()
+    }
+}
+
+fn starts_adopting(path: &Path) -> Vec<usize> {
+    journal::read(path)
+        .unwrap()
+        .iter()
+        .filter_map(|r| match r {
+            journal::Record::Start { adopted, .. } => Some(adopted.len()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The pinger's book: SPY shares (adopted plus bought) and the put.
+fn pinger_book(e: &Engine) -> (Qty, Qty) {
+    let put = e
+        .instruments()
+        .lookup(&InstrumentId::parse_occ(PUT).unwrap())
+        .unwrap();
+    let mine = e.strategy_ledger(stratwright_core::StrategyId(0)).unwrap();
+    assert_eq!(mine.qty(SPY), e.ledger().qty(SPY));
+    assert_eq!(mine.qty(put), e.ledger().qty(put));
+    (e.ledger().qty(SPY), e.ledger().qty(put))
+}
+
+/// A journal's first start adopts; no restart (clean, after a crash, from a
+/// checkpoint) asks the venue again or books anything twice.
+#[tokio::test(start_paused = true)]
+async fn a_journals_first_start_adopts_once_and_no_restart_adopts_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    let cfg = |c: &mut LiveConfig| {
+        adopt_rules(c);
+        c.checkpoint_every = Some(Duration::from_secs(2));
+        c.log = Some(note);
+    };
+    let (s, venue) = run_session(
+        &path,
+        saving(3, dec!(1)),
+        holding(),
+        cfg,
+        |_| {},
+        6,
+        u64::MAX,
+    )
+    .await;
+    let s = s.unwrap();
+    assert_eq!(s.adopted, 2);
+    assert!(noted(
+        "Info adopted 2 positions: SPY 10 to pinger, SPY270115P00500000 -1 to pinger"
+    ));
+    assert_eq!(venue.book.lock().unwrap().account_asks, 1);
+    assert_eq!(starts_adopting(&path), vec![2]);
+    let e = &s.final_engine;
+    // Adopted at the start, then the pinger's three buys on top.
+    assert_eq!(pinger_book(e), (Qty(dec!(13)), Qty(dec!(-1))));
+    assert_eq!(e.ledger().cash(), Money(dec!(10000)) - Money(dec!(1500)));
+    // The venue was told of the contract it had not known.
+    let put = InstrumentId::parse_occ(PUT).unwrap();
+    assert_eq!(
+        venue.book.lock().unwrap().instruments.lookup(&put),
+        e.instruments().lookup(&put)
+    );
+
+    // A clean restart.
+    let (s, venue) = run_session(
+        &path,
+        saving(3, dec!(1)),
+        holding(),
+        cfg,
+        |_| {},
+        3,
+        u64::MAX,
+    )
+    .await;
+    let s = s.unwrap();
+    assert!(!s.resumed);
+    assert_eq!(s.adopted, 0);
+    assert_eq!(
+        venue.book.lock().unwrap().account_asks,
+        0,
+        "never asked again"
+    );
+    assert_eq!(pinger_book(&s.final_engine), (Qty(dec!(13)), Qty(dec!(-1))));
+    // After a crash, restored from a checkpoint.
+    crash_before_stop(&path);
+    let (s, venue) = run_session(
+        &path,
+        saving(3, dec!(1)),
+        holding(),
+        cfg,
+        |_| {},
+        3,
+        u64::MAX,
+    )
+    .await;
+    let s = s.unwrap();
+    assert!(s.resumed);
+    assert!(s.restored_from.is_some());
+    assert_eq!(s.adopted, 0);
+    assert_eq!(venue.book.lock().unwrap().account_asks, 0);
+    assert_eq!(pinger_book(&s.final_engine), (Qty(dec!(13)), Qty(dec!(-1))));
+    // The resume continued the second session: no `Start` of its own.
+    assert_eq!(starts_adopting(&path), vec![2, 0]);
+
+    // And the whole journal replays with no venue to the same book.
+    let mut fresh = saving(3, dec!(1));
+    let rep = journal::replay(&mut fresh, SEED, &journal::read(&path).unwrap()).unwrap();
+    assert_eq!((rep.first_mismatch, rep.checkpoint_mismatch), (None, None));
+    assert_eq!(fresh.snapshot(), s.final_engine.snapshot());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_refused_adoption_writes_nothing_and_the_next_start_tries_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    let mut book = holding();
+    book.account
+        .as_mut()
+        .unwrap()
+        .orders
+        .push(stratwright_core::AccountOrder {
+            venue_id: "v-1".into(),
+            client_id: "old-1".into(),
+            cid: None,
+            id: InstrumentId::parse_occ(PUT).unwrap(),
+            sym: None,
+            side: Side::Buy,
+            position_intent: None,
+            qty: Some(Qty(dec!(1))),
+            filled_qty: Qty::ZERO,
+            limit_price: Some(Price(dec!(3))),
+            status: stratwright_core::VenueOrderStatus::New,
+        });
+    let (s, venue) = run_session(
+        &path,
+        saving(3, dec!(1)),
+        book,
+        adopt_rules,
+        |_| {},
+        1,
+        u64::MAX,
+    )
+    .await;
+    let err = s.unwrap_err().to_string();
+    assert_eq!(
+        err,
+        "adoption refused:\n  - open order v-1 (old-1): SPY270115P00500000 Buy 1, filled 0, limit 3; cancel it first"
+    );
+    assert_eq!(venue.book.lock().unwrap().submits, 0, "nothing traded");
+    assert!(
+        journal::read(&path).unwrap_or_default().is_empty(),
+        "nothing journaled"
+    );
+
+    // No account to read refuses too.
+    let (s, _) = run_session(
+        &path,
+        saving(3, dec!(1)),
+        Book::default(),
+        adopt_rules,
+        |_| {},
+        1,
+        u64::MAX,
+    )
+    .await;
+    assert_eq!(
+        s.unwrap_err().to_string(),
+        "adoption refused:\n  - the venue's account: not scripted"
+    );
+    // Nor does an account that never comes.
+    let book = Book {
+        account_hangs: true,
+        ..holding()
+    };
+    let (s, _) = run_session(
+        &path,
+        saving(3, dec!(1)),
+        book,
+        adopt_rules,
+        |_| {},
+        1,
+        u64::MAX,
+    )
+    .await;
+    assert_eq!(
+        s.unwrap_err().to_string(),
+        "adoption refused:\n  - the venue's account: no reply in time"
+    );
+    // Once the old order is gone, the next start adopts.
+    let (s, _) = run_session(
+        &path,
+        saving(3, dec!(1)),
+        holding(),
+        adopt_rules,
+        |_| {},
+        1,
+        u64::MAX,
+    )
+    .await;
+    assert_eq!(s.unwrap().adopted, 2);
+    assert_eq!(starts_adopting(&path), vec![2]);
+    // Without rules nothing is asked.
+    let other = dir.path().join("k.jsonl");
+    let (s, venue) = run_session(
+        &other,
+        saving(3, dec!(1)),
+        holding(),
+        |_| {},
+        |_| {},
+        1,
+        u64::MAX,
+    )
+    .await;
+    assert_eq!(s.unwrap().adopted, 0);
+    assert_eq!(venue.book.lock().unwrap().account_asks, 0);
 }
