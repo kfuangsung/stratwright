@@ -83,6 +83,8 @@ pub struct Backtest {
     logs: Vec<LogLine>,
     events: u64,
     initial_cash: f64,
+    /// Nothing after this is processed (see [`Backtest::until`]).
+    until: Option<Timestamp>,
 }
 
 impl Backtest {
@@ -108,7 +110,19 @@ impl Backtest {
             logs: Vec::new(),
             events: 0,
             initial_cash,
+            until: None,
         }
+    }
+
+    /// Ends the run once the next item (market data, an order report or
+    /// data reply, a timer, a command reaching the venue) is after `ts`.
+    /// Items at `ts` are processed. The strategies are still stopped, at
+    /// the last instant processed. Without it the run ends only when
+    /// nothing is left, which a strategy with a repeating timer never
+    /// allows.
+    pub fn until(mut self, ts: Timestamp) -> Self {
+        self.until = Some(ts);
+        self
     }
 
     pub fn with_data(mut self, data: Box<dyn DataProvider>) -> Self {
@@ -212,7 +226,8 @@ impl Backtest {
         Ok(())
     }
 
-    /// Runs to the end of the feeds, then stops the strategies.
+    /// Runs to the end of the feeds (or to [`Backtest::until`]), then
+    /// stops the strategies.
     pub fn run(mut self) -> Result<Finished, EngineError> {
         let t0 = self
             .feeds
@@ -239,6 +254,15 @@ impl Backtest {
             let timer = self.engine.next_timer_at().map(|t| (t, 6u8));
             let next = [market, report, timer].into_iter().flatten().min();
             let arrival = self.broker.next_arrival();
+            if let Some(until) = self.until
+                && [next.map(|(t, _)| t), arrival]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                    .is_some_and(|t| t > until)
+            {
+                break;
+            }
 
             // Commands reach the venue before anything else at their instant.
             if let Some(a) = arrival

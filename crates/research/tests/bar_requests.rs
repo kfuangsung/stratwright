@@ -154,3 +154,80 @@ fn a_day_never_downloaded_is_an_error_not_a_gap() {
         "{e}"
     );
 }
+
+/// A timer every hour, forever.
+#[derive(Debug)]
+struct Hourly(Arc<Mutex<(Vec<Timestamp>, Option<Timestamp>)>>);
+
+impl Strategy for Hourly {
+    fn name(&self) -> &str {
+        "hourly"
+    }
+    fn on_start(&mut self, ctx: &mut Ctx<'_>) {
+        ctx.subscribe(SymbolId(0));
+        ctx.schedule(
+            ctx.now()
+                .saturating_add(std::time::Duration::from_secs(3600)),
+            0,
+        );
+    }
+    fn on_event(&mut self, ev: &Event, ctx: &mut Ctx<'_>) {
+        if let EventKind::Timer(_) = ev.kind {
+            self.0.lock().unwrap().0.push(ev.ts);
+            ctx.schedule(
+                ev.ts.saturating_add(std::time::Duration::from_secs(3600)),
+                0,
+            );
+        }
+    }
+    fn on_stop(&mut self, ctx: &mut Ctx<'_>) {
+        self.0.lock().unwrap().1 = Some(ctx.now());
+    }
+}
+
+/// A repeating timer ends with the config's end date, or the window's end,
+/// and the strategy is still stopped.
+#[test]
+fn a_repeating_timer_ends_with_the_backtest() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store_with_three_days(dir.path());
+    let cfg = Config::parse(
+        r#"
+start = "2025-01-02"
+end = "2025-01-04"
+initial_cash = 1000
+[bars]
+span_secs = 3600
+adjustment = "raw"
+[[strategy]]
+kind = "sma_cross"
+symbol = "BTC/USD"
+fast = 2
+slow = 3
+weight = 0.1
+"#,
+    )
+    .unwrap();
+    let data = load(&cfg, &store).unwrap();
+    let end = midnight(Date::constant(2025, 1, 4));
+    let jan3 = midnight(Date::constant(2025, 1, 3));
+    for (window, until) in [
+        (None, end),
+        (Some((midnight(Date::constant(2025, 1, 2)), jan3)), jan3),
+    ] {
+        let seen = Arc::new(Mutex::new((vec![], None)));
+        let s: Box<dyn Strategy> = Box::new(Hourly(seen.clone()));
+        simulate_with(&cfg, &data, window, Some(vec![s])).unwrap();
+        let (timers, stopped) = seen.lock().unwrap().clone();
+        assert!(!timers.is_empty());
+        assert!(timers.iter().all(|t| *t < until), "{:?}", timers.last());
+        // The last hourly timer before the end fired.
+        let last = *timers.last().unwrap();
+        assert!(
+            last.saturating_add(std::time::Duration::from_secs(3600)) >= until,
+            "{last}"
+        );
+        let stopped = stopped.expect("on_stop ran");
+        assert!(stopped < until, "{stopped}");
+    }
+}

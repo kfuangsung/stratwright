@@ -361,7 +361,11 @@ pub fn simulate_with(
         ))));
     }
 
-    let mut bt = Backtest::new(engine, broker, merge);
+    // Ends at the window's end (or the config's), exclusive, even for a
+    // strategy whose timers would run on forever.
+    let end = window.map_or_else(|| crate::sweep::midnight(cfg.end), |(_, to)| to);
+    let mut bt = Backtest::new(engine, broker, merge)
+        .until(Timestamp::from_nanos(end.as_nanos().saturating_sub(1)));
     if let Some(h) = &data.history {
         bt = bt.with_data(Box::new(StoreBars::new(h.clone())));
     }
