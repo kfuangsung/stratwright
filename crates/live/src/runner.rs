@@ -95,6 +95,13 @@ pub struct LiveConfig {
     /// with the runtime's own notes (strategy `None`): how a restart
     /// resumed.
     pub log: Option<LogSink>,
+    /// Refuse to start on a journal whose last session ended under the
+    /// operator's kill switch, crashed or stopped cleanly, before anything
+    /// is sent or journaled ([`LiveError::Refused`]). Otherwise a clean
+    /// stop clears it, and a new session starts trading: for a start no
+    /// person makes, which must leave the kill switch to one. An automatic
+    /// halt is not refused: a crash resumes it, as ever.
+    pub keep_kill_switch: bool,
 }
 
 impl LiveConfig {
@@ -114,6 +121,7 @@ impl LiveConfig {
             adopt_cash: false,
             seed_state: Vec::new(),
             log: None,
+            keep_kill_switch: false,
         }
     }
 }
@@ -332,6 +340,9 @@ pub enum LiveError {
     /// The journal does not replay through this engine: different
     /// strategies, config or code. Start a new journal file.
     Replay(String),
+    /// A start the config refuses (see [`LiveConfig::keep_kill_switch`]).
+    /// Nothing was sent or journaled.
+    Refused(String),
 }
 
 impl std::fmt::Display for LiveError {
@@ -342,6 +353,7 @@ impl std::fmt::Display for LiveError {
             Self::Engine(e) => write!(f, "engine: {e}"),
             Self::Replay(s) => write!(f, "journal replay: {s}"),
             Self::Seed(s) => write!(f, "the venue could not take the engine's books: {s}"),
+            Self::Refused(s) => write!(f, "refusing: {s}"),
         }
     }
 }
@@ -814,6 +826,13 @@ pub async fn run<V: Venue>(
         valid,
         session_open,
     } = open_journal(&mut engine, &cfg)?;
+    if cfg.keep_kill_switch && engine.halt_kind() == Some(HaltKind::Operator) {
+        return Err(LiveError::Refused(format!(
+            "the kill switch was on when {} last ran ({}); only an attended start clears it",
+            cfg.journal.display(),
+            engine.halted().unwrap_or_default()
+        )));
+    }
     if replayed && !cfg.seed_state.is_empty() {
         return Err(LiveError::Engine(EngineError::SeedState(format!(
             "{} has begun: only a journal's first start takes a seeded state",

@@ -9,6 +9,27 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **Unattended live starts** (ADR-0012), for a supervisor that restarts
+  the process after a crash or on a schedule.
+  - `live CONFIG --live --allow-unattended` is attended as before. Once the
+    phrase is typed, it writes `<journal>.live-consent` (0600), consenting
+    to unattended starts of that journal on that account.
+  - `live CONFIG --live --unattended` then needs no terminal. It only
+    resumes a journal that began, under a consent naming that journal and
+    the account the keys reach (checked before the adapter is built).
+  - The config must be the one the journal runs, or the one consented to.
+    A `[[strategy]]` key a registry lets differ is the exception
+    (`Registry::with_unattended_keys`): data another program refreshes,
+    sent as a reload would send it.
+  - It is refused if the journal's last session ended under the kill
+    switch. An automatic halt resumes in force.
+  - Each unattended start shows a banner, notifies, and journals a note.
+  - `check CONFIG --live --unattended` runs the same checks, except the
+    account and the kill switch.
+  - API: `LiveConfig::keep_kill_switch`, `LiveError::Refused`,
+    `archive::config_history` (a journal's config changes across its
+    archives).
+
 - **The session clock on the status page.** `<journal>.status.json` now
   has a `session` object: `phase` ("open" or "closed"), `open`,
   `closes_at`, `next_open`, `clock_at` (the last successful read of

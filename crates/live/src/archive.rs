@@ -23,12 +23,13 @@
 
 use std::{
     fs::{self, File},
-    io::{self, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 
 use sha2::{Digest, Sha256};
 
+use stratwright_core::ConfigChange;
 use stratwright_engine::Engine;
 
 use crate::journal::{self, Record};
@@ -373,6 +374,50 @@ pub fn chain(path: &Path) -> Result<Vec<PathBuf>, String> {
     }
     files.reverse();
     Ok(files)
+}
+
+/// Every config change in the history of the journal at `path`, across
+/// its archives ([`chain`]), in the order they were journaled: those
+/// [`read_chain`]'s records hold, found without parsing the rest. Only the
+/// lines that can hold one are parsed; a torn last line (a crash
+/// mid-write) is dropped, as a replay drops it.
+pub fn config_history(path: &Path) -> Result<Vec<ConfigChange>, String> {
+    use std::io::BufRead;
+    let mut out = vec![];
+    for f in chain(path)? {
+        let shown = f.display();
+        let mut r = BufReader::new(File::open(&f).map_err(|e| format!("{shown}: {e}"))?);
+        let (mut line, mut n) = (String::new(), 0usize);
+        loop {
+            line.clear();
+            if r.read_line(&mut line)
+                .map_err(|e| format!("{shown}: {e}"))?
+                == 0
+            {
+                break;
+            }
+            n += 1;
+            let Some(text) = line.strip_suffix('\n') else {
+                break;
+            };
+            if !text.contains(r#""k":"config""#) {
+                continue;
+            }
+            match serde_json::from_str::<Record>(text) {
+                Ok(Record::In {
+                    input: journal::Input::Config(c),
+                    ..
+                }) => out.push(c),
+                Ok(_) => {}
+                Err(_)
+                    if r.fill_buf()
+                        .map_err(|e| format!("{shown}: {e}"))?
+                        .is_empty() => {}
+                Err(e) => return Err(format!("{shown}: journal line {n}: {e}")),
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// A journal's whole history: see [`read_chain`].

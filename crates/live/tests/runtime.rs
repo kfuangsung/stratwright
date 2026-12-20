@@ -1179,6 +1179,97 @@ async fn automatic_halts_let_closes_out_and_the_kill_switch_does_not() {
     }
 }
 
+/// A start that keeps the kill switch refuses a journal whose last session
+/// ended under it, stopped cleanly or crashed, before it sends or
+/// journals anything; an automatic halt it takes up, and a start that does
+/// not keep it clears the kill switch, as ever.
+#[tokio::test(start_paused = true)]
+async fn a_start_that_keeps_the_kill_switch_refuses_a_journal_it_stopped() {
+    let halted_at = |path: &Path, operator: bool| {
+        let path = path.to_path_buf();
+        async move {
+            session(
+                &path,
+                engine(10, dec!(1)),
+                vec![],
+                |_| {},
+                |h| {
+                    let h = h.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                        if operator {
+                            h.kill("operator");
+                        } else {
+                            h.halt_automatic("watchdog: stuck");
+                        }
+                    });
+                },
+                3,
+            )
+            .await
+        }
+    };
+    let keep = |lc: &mut LiveConfig| lc.keep_kill_switch = true;
+    for crash in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        halted_at(&path, true).await;
+        if crash {
+            crash_before_stop(&path);
+        }
+        let before = std::fs::read(&path).unwrap();
+        let (r, venue) = run_session(
+            &path,
+            engine(10, dec!(1)),
+            Book::default(),
+            keep,
+            |_| {},
+            3,
+            u64::MAX,
+        )
+        .await;
+        let e = r.unwrap_err();
+        assert!(matches!(e, stratwright_live::LiveError::Refused(_)), "{e}");
+        assert_eq!(
+            e.to_string(),
+            format!(
+                "refusing: the kill switch was on when {} last ran (operator); only an attended start clears it",
+                path.display()
+            )
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), before, "nothing journaled");
+        let sent = {
+            let b = venue.book.lock().unwrap();
+            (b.submits, b.subscribes)
+        };
+        assert_eq!(sent, (0, 0), "nothing sent");
+        // Without it, a clean stop's kill switch is cleared, and a crash's
+        // resumed.
+        let s = session(&path, engine(10, dec!(1)), vec![], |_| {}, |_| {}, 3).await;
+        assert_eq!(s.summary.resumed, crash);
+        assert_eq!(
+            s.summary.final_engine.halt_kind(),
+            crash.then_some(stratwright_engine::HaltKind::Operator)
+        );
+    }
+    // An automatic halt: taken up after a crash, cleared after a clean stop.
+    for crash in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        halted_at(&path, false).await;
+        if crash {
+            crash_before_stop(&path);
+        }
+        let s = session(&path, engine(10, dec!(1)), vec![], keep, |_| {}, 3).await;
+        assert_eq!(s.summary.resumed, crash);
+        assert_eq!(
+            s.summary.final_engine.halt_kind(),
+            crash.then_some(stratwright_engine::HaltKind::Automatic),
+            "crash {crash}"
+        );
+    }
+}
+
 fn checkpoint_at(records: &[journal::Record]) -> Vec<usize> {
     records
         .iter()
