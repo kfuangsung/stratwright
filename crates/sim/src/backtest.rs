@@ -392,14 +392,25 @@ impl Backtest {
     /// at the venue's mark, from all it has seen (streams and venue
     /// quotes), as a live account values it; else at the engine's, from
     /// data replies. For what strategies stream the two are one: both see
-    /// the stream.
+    /// the stream. A position marked by neither (its book one-sided, as a
+    /// far-from-the-money option's often is) is valued at what it could be
+    /// closed at, by the venue's quote, else the engine's: a long at the
+    /// bid (zero with no bid), a short at the ask.
     fn end_instant(&mut self, instant: &mut Timestamp, next: Timestamp) {
         if next > *instant {
             let (broker, market) = (&self.broker, self.engine.market());
+            let ledger = self.engine.ledger();
             let mark = |s: SymbolId| {
                 broker
                     .mark(s)
                     .or_else(|| market.mark(s).and_then(stratwright_core::Price::from_f64))
+                    .or_else(|| {
+                        let qty = ledger.qty(s);
+                        broker.close_mark(s, qty).or_else(|| {
+                            let q = market.quote(s)?;
+                            crate::broker::close_px(q.close_price(!qty.0.is_sign_negative())?)
+                        })
+                    })
             };
             self.recorder
                 .end_instant(*instant, next, self.engine.ledger(), mark);
