@@ -160,7 +160,9 @@ impl Venue for MockVenue {
                     .collect(),
             ),
             DataRequest::Bars { .. } => DataPayload::Error("no bars".into()),
-            DataRequest::OptionChain(_) => DataPayload::Error("no option chains".into()),
+            DataRequest::OptionChain(_) | DataRequest::Account => {
+                DataPayload::Error("not scripted".into())
+            }
         }
     }
 

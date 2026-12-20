@@ -24,6 +24,41 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
   holds `QuoteAt { quote, ts }`, with `QuoteAt::age_secs`. Live, `ts` is
   Alpaca's quote time; in backtests, when SimBroker received the quote.
 - `bsm::Greeks::rho`, `ChainQuote::new` and `ChainQuote::mid`.
+- **Account requests.** `DataRequest::Account` is answered with
+  `DataPayload::Account(AccountSnapshot)`, the venue's own view of the
+  whole account:
+  - balances: cash, equity, last equity, buying power, options buying
+    power and maintenance margin;
+  - `as_of`, when the answer was taken;
+  - every position (`AccountPosition`): instrument, registered symbol,
+    signed quantity, quantity available, average entry, current price,
+    market value, unrealized P&L and unrealized P&L as a fraction of cost;
+  - every open order (`AccountOrder`): venue id, client id (and ours,
+    when it is ours), instrument, side, open/close intent
+    (`PositionIntent`), quantity, filled quantity, limit and the venue's
+    status (`VenueOrderStatus`, whose `is_working` holds only for pending
+    new, new, accepted and partially filled). A combo is listed as its
+    legs.
+  
+  A figure the venue does not give is `None`, never zero.
+  - Live (Alpaca): the account, positions and open orders, fetched
+    together. A failure of any of them refuses the answer, and so do 500
+    or more open orders, since one page might not hold them all. Quantities
+    are signed by the position's side. Alpaca puts no time on these, so
+    `as_of` is this machine's clock when the replies arrived.
+  - Backtests: SimBroker now keeps its own books (`SimBroker::book`), fed
+    the same fills and account events it reports, and answers from them as
+    a cash account:
+    - open buys hold buying power; short puts also hold their strike ×
+      multiplier from options buying power;
+    - a position with no quote, trade or bar to mark it has no price,
+      value or P&L, and equity counts it at cost;
+    - `last_equity` is taken at each close; maintenance margin is not
+      modelled;
+    - orders still in flight read as pending (new, replace or cancel);
+    - the books start with the engine's cash.
+  - `paper --dry-run` answers it from the in-process venue, which starts
+    with the configured budget, not from the real account.
 - **Journals record the platform that wrote them.** `Record::Start` gains
   `target` (`journal::build_target()`, e.g. `x86_64-linux-gnu`), and
   replay refuses a journal written on another target, in any session:

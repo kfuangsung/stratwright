@@ -86,8 +86,13 @@ pub struct Backtest {
 }
 
 impl Backtest {
-    pub fn new(engine: Engine, broker: SimBroker, feeds: Merge) -> Self {
+    /// The venue's books start with the engine's cash, as a live engine
+    /// starts from the venue's.
+    pub fn new(engine: Engine, mut broker: SimBroker, feeds: Merge) -> Self {
         let initial_cash = engine.ledger().cash().to_f64();
+        if broker.fills().is_empty() {
+            broker.set_cash(engine.ledger().cash());
+        }
         Self {
             engine,
             broker,
@@ -161,6 +166,9 @@ impl Backtest {
                                     .filter_map(|s| self.broker.latest_quote_at(*s))
                                     .collect(),
                             ),
+                            DataRequest::Account => {
+                                DataPayload::Account(self.broker.account_snapshot(now))
+                            }
                             _ => DataPayload::Error(
                                 "no historical data provider in this backtest".into(),
                             ),

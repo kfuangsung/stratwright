@@ -8,10 +8,11 @@ use std::collections::{BTreeMap, VecDeque};
 use indexmap::IndexMap;
 use rust_decimal::Decimal;
 use stratwright_core::{
-    AccountEvent, Bar, CashReason, ClientOrderId, Command, CorporateAction, Event, EventKind,
-    ExpiryKind, Fill, InstrumentId, Instruments, Money, OrderEvent, OrderIntent, OrderKind,
-    OrderUpdate, Price, Qty, RejectReason, Right, SessionPhase, Side, SymbolId, TimeInForce,
-    Timestamp, VenueCapabilities, capabilities,
+    AccountEvent, AccountOrder, AccountPosition, AccountSnapshot, Bar, CashReason, ClientOrderId,
+    Command, CorporateAction, Event, EventKind, ExpiryKind, Fill, InstrumentId, Instruments,
+    Ledger, Money, OrderEvent, OrderIntent, OrderKind, OrderUpdate, Price, Qty, RejectReason,
+    Right, SessionPhase, Side, SymbolId, TimeInForce, Timestamp, VenueCapabilities,
+    VenueOrderStatus, capabilities,
 };
 
 use crate::models::{
@@ -112,6 +113,11 @@ pub struct SimBroker {
     combo_quotes: ComboQuotes,
     /// The venue's own view of the account's positions, from its fills.
     positions: BTreeMap<SymbolId, Decimal>,
+    /// The venue's books: every fill and account event it reports, booked
+    /// as it reports them. What `DataRequest::Account` is answered from.
+    book: Ledger,
+    /// Equity at the last session close.
+    last_close_equity: Option<Money>,
 }
 
 impl SimBroker {
@@ -138,7 +144,249 @@ impl SimBroker {
             leg_of: BTreeMap::new(),
             combo_quotes: ComboQuotes::default(),
             positions: BTreeMap::new(),
+            book: Ledger::new(Money::ZERO),
+            last_close_equity: None,
         }
+    }
+
+    /// The account's starting cash (zero by default; `Backtest::new` sets
+    /// it to the engine's starting cash).
+    pub fn with_cash(mut self, cash: Money) -> Self {
+        self.set_cash(cash);
+        self
+    }
+
+    /// Restarts the venue's books at `cash`. Only before anything fills.
+    pub fn set_cash(&mut self, cash: Money) {
+        debug_assert!(self.fills.is_empty(), "books restarted after fills");
+        self.book = Ledger::new(cash);
+    }
+
+    /// The venue's books: cash, positions and cost basis, from what it has
+    /// reported.
+    pub fn book(&self) -> &Ledger {
+        &self.book
+    }
+
+    /// The account as this venue books it at `now`, the answer to
+    /// `DataRequest::Account`. SimBroker models a cash account:
+    ///
+    /// - a position is marked at its mid, else last trade, else last bar
+    ///   close; with none of those its price, value and unrealized P&L are
+    ///   `None`, and equity counts it at its cost;
+    /// - `buying_power` is cash less what open buy orders would cost (at
+    ///   their limit, else the ask, else the mark; a combo at its net debit
+    ///   limit, a market combo at nothing);
+    /// - `options_buying_power` further sets aside strike × multiplier for
+    ///   every short put contract;
+    /// - `last_equity` is equity at the last session close (`None` before
+    ///   the first);
+    /// - `qty_available` is the position less what open orders on the
+    ///   closing side hold;
+    /// - `maintenance_margin` is not modelled (`None`);
+    /// - orders: everything sent and not finished. One still in flight is
+    ///   `PendingNew`; one with a cancel or replace in flight is
+    ///   `PendingCancel` or `PendingReplace`. The venue id is the client id.
+    pub fn account_snapshot(&self, now: Timestamp) -> AccountSnapshot {
+        let mut equity = self.book.cash();
+        let mut positions = vec![];
+        let mut short_puts = Money::ZERO;
+        for (sym, p) in self.book.positions() {
+            if p.qty.is_zero() {
+                continue;
+            }
+            let Some(inst) = self.instruments.get(sym) else {
+                continue;
+            };
+            let mark = self.mark(sym);
+            let value = mark.map(|m| stratwright_core::notional(p.qty, m, p.multiplier));
+            equity += value.unwrap_or(stratwright_core::notional(p.qty, p.avg_cost, p.multiplier));
+            if let InstrumentId::EquityOption {
+                right: Right::Put,
+                strike,
+                ..
+            } = &inst.id
+                && p.qty.0.is_sign_negative()
+            {
+                short_puts += stratwright_core::notional(Qty(-p.qty.0), *strike, p.multiplier);
+            }
+            let upl = mark.map(|m| stratwright_core::notional(p.qty, m - p.avg_cost, p.multiplier));
+            let basis = stratwright_core::notional(p.qty, p.avg_cost, p.multiplier)
+                .0
+                .abs();
+            positions.push(AccountPosition {
+                id: inst.id.clone(),
+                sym: Some(sym),
+                qty: p.qty,
+                qty_available: Some(self.available(sym, p.qty)),
+                avg_entry_price: Some(p.avg_cost),
+                current_price: mark,
+                market_value: value,
+                unrealized_pl: upl,
+                unrealized_plpc: upl.and_then(|u| (!basis.is_zero()).then(|| u.0 / basis)),
+            });
+        }
+        positions.sort_by(|a, b| a.id.cmp(&b.id));
+        let open_buys = self.open_buy_cost();
+        let cash = self.book.cash();
+        AccountSnapshot {
+            as_of: Some(now),
+            cash: Some(cash),
+            equity: Some(equity),
+            last_equity: self.last_close_equity,
+            buying_power: Some(cash - open_buys),
+            options_buying_power: Some(cash - open_buys - short_puts),
+            maintenance_margin: None,
+            positions,
+            orders: self.open_order_list(),
+        }
+    }
+
+    /// `qty` less what open orders on the closing side hold, signed like
+    /// `qty`.
+    fn available(&self, sym: SymbolId, qty: Qty) -> Qty {
+        let closing = if qty.0.is_sign_negative() {
+            Side::Buy
+        } else {
+            Side::Sell
+        };
+        let held: Decimal = self
+            .working
+            .values()
+            .filter(|w| w.intent.sym == sym && w.intent.side == closing)
+            .map(|w| w.remaining().0)
+            .chain(self.combos.values().flat_map(|c| {
+                c.legs
+                    .iter()
+                    .filter(|(_, l)| l.sym == sym && l.side == closing)
+                    .map(|(_, l)| l.qty.0)
+            }))
+            .sum();
+        let avail = (qty.0.abs() - held).max(Decimal::ZERO);
+        Qty(if qty.0.is_sign_negative() {
+            -avail
+        } else {
+            avail
+        })
+    }
+
+    /// Every order sent and not finished, as an account snapshot lists it.
+    fn open_order_list(&self) -> Vec<AccountOrder> {
+        let mut pending: BTreeMap<ClientOrderId, VenueOrderStatus> = BTreeMap::new();
+        let mut out = vec![];
+        let entry = |cid: ClientOrderId,
+                     intent: &OrderIntent,
+                     filled: Qty,
+                     status: VenueOrderStatus|
+         -> Option<AccountOrder> {
+            let inst = self.instruments.get(intent.sym)?;
+            Some(AccountOrder {
+                venue_id: cid.to_string(),
+                client_id: cid.to_string(),
+                cid: Some(cid),
+                id: inst.id.clone(),
+                sym: Some(intent.sym),
+                side: intent.side,
+                position_intent: None,
+                qty: Some(intent.qty),
+                filled_qty: filled,
+                limit_price: intent.kind.limit(),
+                status,
+            })
+        };
+        for cmd in self.inflight.values() {
+            match cmd {
+                Command::Submit { cid, intent, .. } => {
+                    out.extend(entry(*cid, intent, Qty::ZERO, VenueOrderStatus::PendingNew));
+                }
+                Command::SubmitCombo { legs, .. } => {
+                    for (cid, intent) in legs {
+                        out.extend(entry(*cid, intent, Qty::ZERO, VenueOrderStatus::PendingNew));
+                    }
+                }
+                Command::Cancel { cid, .. } => {
+                    pending.insert(*cid, VenueOrderStatus::PendingCancel);
+                }
+                Command::Replace { cid, .. } => {
+                    pending.insert(*cid, VenueOrderStatus::PendingReplace);
+                }
+                _ => {}
+            }
+        }
+        let status = |cid: &ClientOrderId, filled: Qty| {
+            pending.get(cid).cloned().unwrap_or(if filled.is_zero() {
+                VenueOrderStatus::Accepted
+            } else {
+                VenueOrderStatus::PartiallyFilled
+            })
+        };
+        for (cid, w) in &self.working {
+            out.extend(entry(*cid, &w.intent, w.filled, status(cid, w.filled)));
+        }
+        for (combo, c) in &self.combos {
+            for (cid, intent) in &c.legs {
+                // A cancel aimed at the combo covers every leg.
+                let st = pending
+                    .get(combo)
+                    .cloned()
+                    .unwrap_or_else(|| status(cid, Qty::ZERO));
+                out.extend(entry(*cid, intent, Qty::ZERO, st));
+            }
+        }
+        out.sort_by(|a, b| (&a.id, &a.venue_id).cmp(&(&b.id, &b.venue_id)));
+        out
+    }
+
+    /// Cash plus every position at its mark (else its cost), as in
+    /// [`SimBroker::account_snapshot`].
+    fn equity(&self) -> Money {
+        let mut e = self.book.cash();
+        for (sym, p) in self.book.positions() {
+            if !p.qty.is_zero() {
+                let mark = self.mark(sym).unwrap_or(p.avg_cost);
+                e += stratwright_core::notional(p.qty, mark, p.multiplier);
+            }
+        }
+        e
+    }
+
+    /// The venue's mark for `sym`: mid, else last trade, else last bar
+    /// close.
+    fn mark(&self, sym: SymbolId) -> Option<Price> {
+        Price::from_f64(self.market.get(sym.0 as usize)?.mark()?)
+    }
+
+    /// What every open buy order would cost if it filled now.
+    fn open_buy_cost(&self) -> Money {
+        let mut cost = Money::ZERO;
+        for w in self.working.values() {
+            if w.intent.side != Side::Buy {
+                continue;
+            }
+            let Some(inst) = self.instruments.get(w.intent.sym) else {
+                continue;
+            };
+            let m = self.market.get(w.intent.sym.0 as usize);
+            let px = w.intent.kind.limit().or_else(|| {
+                let m = m?;
+                m.two_sided()
+                    .and_then(|q| Price::from_f64(q.ask))
+                    .or_else(|| Price::from_f64(m.mark()?))
+            });
+            if let Some(px) = px {
+                cost += stratwright_core::notional(w.remaining(), px, inst.multiplier);
+            }
+        }
+        for c in self.combos.values() {
+            let (Some(net), Some((_, leg))) = (c.net_limit, c.legs.first()) else {
+                continue;
+            };
+            if net.0.is_sign_positive() {
+                let mult = self.instruments.get(leg.sym).map_or(1, |i| i.multiplier);
+                cost += stratwright_core::notional(c.units, net, mult);
+            }
+        }
+        cost
     }
 
     pub fn with_combo_quotes(mut self, q: ComboQuotes) -> Self {
@@ -461,6 +709,7 @@ impl SimBroker {
                 tif: c.tif,
             });
             *self.positions.entry(leg.sym).or_default() += leg.side.sign() * leg.qty.0;
+            self.book_fill(leg.sym, leg.side, leg.qty, px, fee);
             self.stats.fills += 1;
             self.fills.push(FillRecord {
                 ts,
@@ -486,7 +735,17 @@ impl SimBroker {
     }
 
     fn account(&mut self, ts: Timestamp, ev: AccountEvent) {
+        self.book
+            .apply_account(&ev)
+            .expect("one multiplier per symbol");
         self.out.push_back(Event::new(ts, EventKind::Account(ev)));
+    }
+
+    fn book_fill(&mut self, sym: SymbolId, side: Side, qty: Qty, px: Price, fee: Money) {
+        let mult = self.instruments.get(sym).map_or(1, |i| i.multiplier);
+        self.book
+            .apply(&Fill::at_price(sym, side, qty, px, fee, mult))
+            .expect("one multiplier per symbol");
     }
 
     fn on_corporate(&mut self, ts: Timestamp, ca: &CorporateAction) {
@@ -734,6 +993,7 @@ impl SimBroker {
                     self.end_combo(ts, id, OrderUpdate::Expired);
                 }
                 self.expire_options(ts);
+                self.last_close_equity = Some(self.equity());
             }
             SessionPhase::PreOpen => {}
         }
@@ -818,6 +1078,8 @@ impl SimBroker {
             tif: w.intent.tif,
         });
         *self.positions.entry(w.intent.sym).or_default() += w.intent.side.sign() * qty.0;
+        let fill = Fill::at_price(w.intent.sym, w.intent.side, qty, px, fee, inst.multiplier);
+        self.book.apply(&fill).expect("one multiplier per symbol");
         w.filled += qty;
         w.value += qty.0 * px.0;
         w.fees += fee;
@@ -1210,6 +1472,12 @@ mod tests {
         );
         assert!(matches!(fills[1].1, OrderUpdate::Fill { avg_px, .. } if avg_px == Price(dec!(5))));
         assert_eq!((b.position(c1), b.position(c2)), (dec!(3), dec!(-3)));
+        assert_eq!(
+            (b.book().qty(c1), b.book().qty(c2)),
+            (Qty(dec!(3)), Qty(dec!(-3)))
+        );
+        // 3 × (21 − 5) × 100 = 4,800 debit, plus 1 bp on 7,800 traded.
+        assert_eq!(b.book().cash(), Money(dec!(-4800.78)));
         // The limit order is still working; the close expires both legs.
         b.on_market(&Event::new(
             Timestamp::from_secs(30),
@@ -1220,6 +1488,301 @@ mod tests {
             exp.iter().filter(|u| **u == OrderUpdate::Expired).count(),
             2
         );
+    }
+
+    /// The account answer: the venue's own books, marked at its quotes,
+    /// with open orders holding buying power and position.
+    #[test]
+    fn account_snapshots_book_fills_mark_positions_and_count_open_orders() {
+        let (b, spy) = setup();
+        let mut b = b.with_cash(Money(dec!(10000)));
+        let t = Timestamp::from_secs;
+        let fresh = b.account_snapshot(t(0));
+        let ten_k = Some(Money(dec!(10000)));
+        assert_eq!(
+            (fresh.as_of, fresh.cash, fresh.equity),
+            (Some(t(0)), ten_k, ten_k)
+        );
+        assert_eq!(fresh.buying_power, Some(Money(dec!(10000))));
+        assert!(fresh.positions.is_empty() && fresh.orders.is_empty());
+        assert!(fresh.last_equity.is_none());
+
+        b.on_market(&quote(10, spy, 99.0, 101.0));
+        b.send(
+            t(10),
+            &submit(
+                1,
+                spy,
+                Side::Buy,
+                dec!(10),
+                OrderKind::Market,
+                TimeInForce::Day,
+            ),
+        );
+        b.arrive_until(t(11));
+        drain(&mut b);
+        // 10 × 101 = 1,010 plus 1 bp = 0.101.
+        let cash = Money(dec!(10000) - dec!(1010) - dec!(0.101));
+        b.on_market(&quote(12, spy, 102.0, 104.0));
+        // A resting sell holds 4 of the 10; a resting buy holds 3 × 100.
+        let limit = |px: Decimal| OrderKind::Limit { limit: Price(px) };
+        b.send(
+            t(12),
+            &submit(
+                2,
+                spy,
+                Side::Sell,
+                dec!(4),
+                limit(dec!(110)),
+                TimeInForce::Gtc,
+            ),
+        );
+        b.send(
+            t(12),
+            &submit(
+                3,
+                spy,
+                Side::Buy,
+                dec!(3),
+                limit(dec!(100)),
+                TimeInForce::Gtc,
+            ),
+        );
+        b.arrive_until(t(13));
+        drain(&mut b);
+
+        let a = b.account_snapshot(t(13));
+        assert_eq!(a.cash, Some(cash));
+        assert_eq!(
+            a.equity,
+            Some(Money(cash.0 + dec!(1030))),
+            "marked at the 103 mid"
+        );
+        assert_eq!(a.buying_power, Some(Money(cash.0 - dec!(300))));
+        assert_eq!(a.options_buying_power, a.buying_power, "no short puts");
+        assert_eq!(a.maintenance_margin, None);
+        let p = &a.positions[..];
+        assert_eq!(p.len(), 1);
+        assert_eq!(
+            (p[0].sym, p[0].qty, p[0].qty_available),
+            (Some(spy), Qty(dec!(10)), Some(Qty(dec!(6))))
+        );
+        assert_eq!(p[0].avg_entry_price, Some(Price(dec!(101))));
+        assert_eq!(p[0].current_price, Some(Price(dec!(103))));
+        assert_eq!(p[0].market_value, Some(Money(dec!(1030))));
+        assert_eq!(p[0].unrealized_pl, Some(Money(dec!(20))));
+        assert_eq!(p[0].unrealized_plpc, Some(dec!(20) / dec!(1010)));
+        // Both resting orders are listed, working, with their limits.
+        let o: Vec<(Side, Option<Qty>, Option<Price>, bool)> = a
+            .orders
+            .iter()
+            .map(|o| (o.side, o.qty, o.limit_price, o.status.is_working()))
+            .collect();
+        assert_eq!(o.len(), 2);
+        let (sell, buy) = (Some(Price(dec!(110))), Some(Price(dec!(100))));
+        assert!(o.contains(&(Side::Sell, Some(Qty(dec!(4))), sell, true)));
+        assert!(o.contains(&(Side::Buy, Some(Qty(dec!(3))), buy, true)));
+        assert!(
+            a.orders
+                .iter()
+                .all(|o| o.cid.is_some() && o.sym == Some(spy))
+        );
+        assert!(a.orders.iter().all(|o| o.position_intent.is_none()));
+        assert_eq!(
+            b.book().qty(spy),
+            Qty(b.position(spy)),
+            "books agree with positions"
+        );
+
+        // The close records equity; Gtc orders survive it.
+        b.on_market(&Event::new(
+            t(20),
+            EventKind::Session(SessionEvent::new(SessionPhase::Close)),
+        ));
+        assert_eq!(b.account_snapshot(t(20)).last_equity, a.equity);
+        assert_eq!(b.open_orders(), 2);
+    }
+
+    /// Short puts set aside their strike in options buying power; open
+    /// option buys and debit combos count at their multiplier.
+    #[test]
+    fn account_snapshots_reserve_short_put_strikes_and_open_option_debits() {
+        let (b, _spy) = setup();
+        let mut b = b.with_cash(Money(dec!(100000)));
+        let t = Timestamp::from_secs;
+        let (put, c1, c2) = (SymbolId(1), SymbolId(2), SymbolId(3));
+        for (sym, inst) in [
+            (put, opt(690, Right::Put)),
+            (c1, opt(700, Right::Call)),
+            (c2, opt(750, Right::Call)),
+        ] {
+            b.send(
+                t(1),
+                &Command::Register {
+                    sym,
+                    instrument: inst,
+                },
+            );
+        }
+        b.on_market(&quote(2, put, 2.0, 2.2));
+        b.on_market(&quote(2, c1, 20.0, 21.0));
+        b.on_market(&quote(2, c2, 5.0, 5.5));
+        b.send(
+            t(2),
+            &submit(
+                1,
+                put,
+                Side::Sell,
+                dec!(2),
+                OrderKind::Market,
+                TimeInForce::Day,
+            ),
+        );
+        b.arrive_until(t(3));
+        drain(&mut b);
+        // Sold 2 × 2.0 × 100 = 400, less 1 bp = 0.04.
+        let cash = dec!(100000) + dec!(400) - dec!(0.04);
+        // An open option buy: 1 × 1.50 × 100; a debit combo: 2 × 15 × 100.
+        let limit = |px: Decimal| OrderKind::Limit { limit: Price(px) };
+        b.send(
+            t(4),
+            &submit(
+                2,
+                c1,
+                Side::Buy,
+                dec!(1),
+                limit(dec!(1.5)),
+                TimeInForce::Gtc,
+            ),
+        );
+        b.send(
+            t(4),
+            &Command::SubmitCombo {
+                strategy: StrategyId(0),
+                combo: ClientOrderId::from_random_bits(50),
+                legs: vec![
+                    leg(50, c1, Side::Buy, dec!(2)),
+                    leg(51, c2, Side::Sell, dec!(2)),
+                ],
+                units: Qty(dec!(2)),
+                net_limit: Some(Price(dec!(15))),
+                tif: TimeInForce::Day,
+            },
+        );
+        b.arrive_until(t(5));
+        drain_orders(&mut b);
+        let a = b.account_snapshot(t(5));
+        assert_eq!(a.cash, Some(Money(cash)));
+        let open_buys = dec!(150) + dec!(3000);
+        assert_eq!(a.buying_power, Some(Money(cash - open_buys)));
+        assert_eq!(
+            a.options_buying_power,
+            Some(Money(cash - open_buys - dec!(690) * dec!(100) * dec!(2))),
+            "690 strike × 100 × 2 short puts set aside"
+        );
+        let p = a.positions.iter().find(|p| p.sym == Some(put)).unwrap();
+        assert_eq!(
+            (p.qty, p.qty_available),
+            (Qty(dec!(-2)), Some(Qty(dec!(-2))))
+        );
+        assert_eq!(
+            p.market_value,
+            Some(Money(dec!(-420))),
+            "short at the 2.10 mid"
+        );
+        assert_eq!(p.unrealized_pl, Some(Money(dec!(-20))));
+        assert_eq!(a.equity, Some(Money(cash - dec!(420))));
+        // The option buy and both combo legs are open.
+        assert_eq!(a.orders.len(), 3);
+        assert!(
+            a.orders
+                .iter()
+                .all(|o| o.status == VenueOrderStatus::Accepted)
+        );
+    }
+
+    /// Orders in flight read as pending; a position with no mark has no
+    /// price, value or P&L rather than a made-up one.
+    #[test]
+    fn account_snapshots_show_pending_orders_and_leave_unmarked_positions_unpriced() {
+        let (b, spy) = setup();
+        let mut b = b.with_cash(Money(dec!(10000)));
+        let t = Timestamp::from_secs;
+        let limit = |px: Decimal| OrderKind::Limit { limit: Price(px) };
+        let buy = submit(
+            1,
+            spy,
+            Side::Buy,
+            dec!(2),
+            limit(dec!(90)),
+            TimeInForce::Gtc,
+        );
+        b.send(t(1), &buy);
+        let a = b.account_snapshot(t(1));
+        assert_eq!(a.orders.len(), 1);
+        assert_eq!(a.orders[0].status, VenueOrderStatus::PendingNew);
+        assert!(a.orders[0].status.is_working());
+        b.arrive_until(t(2));
+        drain(&mut b);
+        let st = b.account_snapshot(t(2)).orders[0].status.clone();
+        assert_eq!(st, VenueOrderStatus::Accepted);
+
+        b.send(
+            t(3),
+            &Command::Replace {
+                strategy: StrategyId(0),
+                cid: ClientOrderId::from_random_bits(1),
+                new_cid: ClientOrderId::from_random_bits(2),
+                qty: Qty(dec!(2)),
+                kind: limit(dec!(91)),
+            },
+        );
+        let st = b.account_snapshot(t(3)).orders[0].status.clone();
+        assert_eq!(st, VenueOrderStatus::PendingReplace);
+        assert!(!st.is_working(), "on its way to being replaced");
+        b.arrive_until(t(4));
+        drain(&mut b);
+        let cancel = Command::Cancel {
+            strategy: StrategyId(0),
+            cid: ClientOrderId::from_random_bits(2),
+        };
+        b.send(t(5), &cancel);
+        let st = b.account_snapshot(t(5)).orders[0].status.clone();
+        assert_eq!(st, VenueOrderStatus::PendingCancel);
+        b.arrive_until(t(6));
+        drain(&mut b);
+        assert!(b.account_snapshot(t(6)).orders.is_empty());
+
+        // A fill, then the venue loses its market data for the symbol: the
+        // position has no mark.
+        b.on_market(&quote(7, spy, 99.0, 101.0));
+        let mkt = submit(
+            3,
+            spy,
+            Side::Buy,
+            dec!(1),
+            OrderKind::Market,
+            TimeInForce::Day,
+        );
+        b.send(t(7), &mkt);
+        b.arrive_until(t(8));
+        drain(&mut b);
+        b.market[spy.0 as usize] = SymMarket::default();
+        let a = b.account_snapshot(t(9));
+        let p = &a.positions[0];
+        assert_eq!(p.qty, Qty(dec!(1)));
+        assert_eq!(p.avg_entry_price, Some(Price(dec!(101))));
+        assert_eq!(
+            (
+                p.current_price,
+                p.market_value,
+                p.unrealized_pl,
+                p.unrealized_plpc
+            ),
+            (None, None, None, None)
+        );
+        let cost = dec!(101);
+        assert_eq!(a.equity, Some(Money(a.cash.unwrap().0 + cost)), "at cost");
     }
 
     fn drain_orders(b: &mut SimBroker) -> Vec<OrderUpdate> {
@@ -1364,5 +1927,20 @@ mod tests {
             matches!(&evs[2].kind, EventKind::Account(AccountEvent::Cash { amount, .. }) if *amount == Money(dec!(10)))
         );
         assert_eq!(b.position(spy), dec!(40));
+        // The venue's books took the split and the dividend too.
+        assert_eq!(b.book().qty(spy), Qty(dec!(40)));
+        let f = b.fills()[0];
+        let cost = stratwright_core::notional(f.qty, f.px, 1);
+        let p = b.book().position(spy).unwrap();
+        assert_eq!(
+            stratwright_core::notional(p.qty, p.avg_cost, 1),
+            cost,
+            "cost basis kept"
+        );
+        assert_eq!(
+            b.book().cash(),
+            Money(dec!(10) - cost.0 - f.fee.0),
+            "dividend booked"
+        );
     }
 }

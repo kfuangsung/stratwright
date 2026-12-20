@@ -112,6 +112,13 @@ impl SimVenue {
     }
 
     /// Charges fees with `fees` (none by default).
+    /// The account's starting cash (zero by default): what an account
+    /// request is answered from, before fills.
+    pub fn with_cash(self, cash: stratwright_core::Money) -> Self {
+        self.inner.lock().expect("sim lock").broker.set_cash(cash);
+        self
+    }
+
     pub fn with_fees(self, fees: Box<dyn stratwright_sim::models::FeeModel>) -> Self {
         let mut g = self.inner.into_inner().expect("sim lock");
         g.broker = g.broker.with_fees(fees);
@@ -186,6 +193,9 @@ impl Venue for SimVenue {
             ),
             DataRequest::Bars { .. } => DataPayload::Error("no bars".into()),
             DataRequest::OptionChain(_) => DataPayload::Error("no option chains".into()),
+            DataRequest::Account => {
+                DataPayload::Account(g.broker.account_snapshot(self.clock.now()))
+            }
         }
     }
 
@@ -257,8 +267,13 @@ impl<D: Venue> Venue for DryRun<D> {
         }
     }
 
+    /// Market data from the real venue; the account from the in-process
+    /// one, which holds this run's orders and fills.
     async fn answer(&self, req: &DataRequest) -> DataPayload {
-        self.data.answer(req).await
+        match req {
+            DataRequest::Account => self.sim.answer(req).await,
+            _ => self.data.answer(req).await,
+        }
     }
 
     async fn snapshot(&self) -> Result<Snapshot, VenueError> {
@@ -311,7 +326,8 @@ mod tests {
         let t0 = Timestamp::from_nanos(1_800_000_000_000_000_000);
         let clock = Clock::starting_at(t0);
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let sim = SimVenue::new(VenueCapabilities::permissive(), inst, tx, clock);
+        let sim = SimVenue::new(VenueCapabilities::permissive(), inst, tx, clock)
+            .with_cash(stratwright_core::Money(dec!(1000)));
         let data = Arc::new(Recorder::default());
         let v = DryRun::new(data.clone(), sim);
 
@@ -369,5 +385,27 @@ mod tests {
             vec![Command::Subscribe { sym }],
             "only Subscribe reached the data venue"
         );
+
+        // The account is the in-process one, holding the dry run's fill;
+        // market data still comes from the data venue.
+        let DataPayload::Account(a) = v.answer(&DataRequest::Account).await else {
+            panic!("no account");
+        };
+        assert_eq!(a.positions.len(), 1);
+        assert_eq!(
+            (a.positions[0].sym, a.positions[0].qty),
+            (Some(sym), Qty(dec!(1)))
+        );
+        let cost = a.positions[0].avg_entry_price.unwrap().0;
+        assert!(a.orders.is_empty(), "the order filled");
+        assert_eq!(
+            a.cash.unwrap().0 + cost,
+            dec!(1000),
+            "the starting cash, less the fill"
+        );
+        assert!(matches!(
+            v.answer(&DataRequest::Quotes { syms: vec![sym] }).await,
+            DataPayload::Error(e) if e == "recorder"
+        ));
     }
 }

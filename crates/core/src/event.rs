@@ -145,7 +145,111 @@ pub enum DataPayload {
     /// An option chain, ordered by expiry, right (puts first) and strike.
     /// The contracts are not registered: register the ones you trade.
     OptionChain(Vec<ChainQuote>),
+    /// The account as the venue books it.
+    Account(AccountSnapshot),
     Error(String),
+}
+
+/// The account as the venue books it, in answer to `DataRequest::Account`.
+///
+/// On a shared account this is the whole account: other programs' cash,
+/// positions and orders included. A figure the venue does not report is
+/// `None`, never zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AccountSnapshot {
+    /// When the answer was taken. Venues that put no time on it are stamped
+    /// by the adapter when the answer arrived (this machine's clock).
+    pub as_of: Option<Timestamp>,
+    pub cash: Option<crate::Money>,
+    /// Cash plus the market value of every position.
+    pub equity: Option<crate::Money>,
+    /// Equity at the previous session's close.
+    pub last_equity: Option<crate::Money>,
+    pub buying_power: Option<crate::Money>,
+    pub options_buying_power: Option<crate::Money>,
+    pub maintenance_margin: Option<crate::Money>,
+    /// Ordered by instrument.
+    pub positions: Vec<AccountPosition>,
+    /// Every open order: a combo is listed as its legs. Ordered by
+    /// instrument, then venue id.
+    pub orders: Vec<AccountOrder>,
+}
+
+/// One position in an [`AccountSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AccountPosition {
+    pub id: crate::InstrumentId,
+    /// The instrument's symbol, if this engine has it registered.
+    pub sym: Option<crate::SymbolId>,
+    /// Signed: negative is short.
+    pub qty: crate::Qty,
+    /// The part not held by open orders that would close it; signed like
+    /// `qty`.
+    pub qty_available: Option<crate::Qty>,
+    pub avg_entry_price: Option<crate::Price>,
+    /// The venue's mark; `None` when it has none.
+    pub current_price: Option<crate::Price>,
+    /// `qty × current_price × multiplier`: negative for a short.
+    pub market_value: Option<crate::Money>,
+    pub unrealized_pl: Option<crate::Money>,
+    /// `unrealized_pl` over the cost basis, as a fraction (0.05 = 5 %).
+    pub unrealized_plpc: Option<rust_decimal::Decimal>,
+}
+
+/// One open order in an [`AccountSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct AccountOrder {
+    /// The venue's own id for the order.
+    pub venue_id: String,
+    /// The client id the venue holds, whoever placed it.
+    pub client_id: String,
+    /// The client id, when it is one of this program's.
+    pub cid: Option<ClientOrderId>,
+    pub id: crate::InstrumentId,
+    pub sym: Option<crate::SymbolId>,
+    pub side: crate::Side,
+    /// Open or close, when the order says.
+    pub position_intent: Option<crate::PositionIntent>,
+    /// `None` for an order sized by notional.
+    pub qty: Option<crate::Qty>,
+    pub filled_qty: crate::Qty,
+    pub limit_price: Option<crate::Price>,
+    pub status: VenueOrderStatus,
+}
+
+/// An order's state as the venue names it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum VenueOrderStatus {
+    PendingNew,
+    New,
+    Accepted,
+    PartiallyFilled,
+    PendingReplace,
+    PendingCancel,
+    Held,
+    Filled,
+    Canceled,
+    Expired,
+    Rejected,
+    Replaced,
+    DoneForDay,
+    /// Any other state, by the venue's name for it.
+    Other(String),
+}
+
+impl VenueOrderStatus {
+    /// Working at the venue, and not on its way to being replaced or
+    /// cancelled: pending new, new, accepted or partially filled.
+    pub fn is_working(&self) -> bool {
+        matches!(
+            self,
+            Self::PendingNew | Self::New | Self::Accepted | Self::PartiallyFilled
+        )
+    }
 }
 
 /// A quote in a `Quotes` reply, with the time the venue took it.
