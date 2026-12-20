@@ -1562,3 +1562,62 @@ async fn a_refused_adoption_writes_nothing_and_the_next_start_tries_again() {
     assert_eq!(s.unwrap().adopted, 0);
     assert_eq!(venue.book.lock().unwrap().account_asks, 0);
 }
+
+/// Replies journaled for request `req`.
+fn replies_to(path: &Path, req: stratwright_core::RequestId) -> usize {
+    journal::read(path)
+        .unwrap()
+        .iter()
+        .filter(|r| {
+            matches!(r, journal::Record::In { input: journal::Input::Data { req: q, .. }, .. } if *q == req)
+        })
+        .count()
+}
+
+/// Only the requests of a session that crashed are asked again: not those
+/// of a session that stopped cleanly, nor of an earlier session.
+#[tokio::test(start_paused = true)]
+async fn only_a_crashed_sessions_unanswered_requests_are_asked_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    session(&path, engine(4, dec!(1)), vec![], |_| {}, |_| {}, 6).await;
+    // Session 1's last reply never came, and then it stopped cleanly.
+    let mut records = journal::read(&path).unwrap();
+    let last = records
+        .iter()
+        .rposition(|r| {
+            matches!(
+                r,
+                journal::Record::In {
+                    input: journal::Input::Data { .. },
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    let journal::Record::In {
+        ts,
+        input: journal::Input::Data { req, .. },
+    } = records[last].clone()
+    else {
+        unreachable!()
+    };
+    records.truncate(last);
+    records.push(journal::Record::Stop { ts });
+    let text: String = records
+        .iter()
+        .map(|r| serde_json::to_string(r).unwrap() + "\n")
+        .collect();
+    std::fs::write(&path, text).unwrap();
+    assert_eq!(replies_to(&path, req), 0);
+
+    // A clean restart does not ask it again.
+    let s = session(&path, engine(4, dec!(1)), vec![], |_| {}, |_| {}, 3).await;
+    assert!(!s.summary.resumed);
+    assert_eq!(replies_to(&path, req), 0, "after a clean stop");
+    // Nor does resuming a later session that crashed.
+    crash_before_stop(&path);
+    let s = session(&path, engine(4, dec!(1)), vec![], |_| {}, |_| {}, 3).await;
+    assert!(s.summary.resumed);
+    assert_eq!(replies_to(&path, req), 0, "an earlier session's");
+}

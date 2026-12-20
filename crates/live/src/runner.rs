@@ -563,6 +563,8 @@ struct Resume {
     resumed: bool,
     rep: ReplayReport,
     torn: Vec<Command>,
+    /// The last session's data requests with no reply journaled: asked
+    /// again when it is resumed.
     unanswered: Vec<Command>,
     valid: Option<u64>,
     /// Whether the resumed session's market was open, as last journaled.
@@ -583,21 +585,54 @@ fn pending_of(engine: &Engine, cid: ClientOrderId) -> Pending {
 
 /// How the session begins.
 fn open_journal(engine: &mut Engine, cfg: &LiveConfig) -> Result<Resume, LiveError> {
-    let (records, valid) = match journal::read_valid(&cfg.journal) {
-        Ok((r, n)) => (r, Some(n)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (vec![], None),
-        Err(e) => return Err(e.into()),
+    // Data requests in the last session with no reply journaled, and
+    // whether its market was open, as last journaled.
+    let mut asked = BTreeMap::new();
+    let mut session_open = false;
+    let observe = |_: usize, r: &Record| match r {
+        Record::Start { .. } => {
+            asked.clear();
+            session_open = false;
+        }
+        Record::Out { cmds } => {
+            for c in cmds {
+                if let Command::Request { req, .. } = c {
+                    asked.insert(*req, c.clone());
+                }
+            }
+        }
+        Record::In {
+            input: Input::Data { req, .. },
+            ..
+        } => {
+            asked.remove(req);
+        }
+        Record::In {
+            input: Input::Session(e),
+            ..
+        } => session_open = e.phase == stratwright_core::SessionPhase::Open,
+        _ => {}
     };
-    if records.is_empty() {
+    let resumed = journal::resume_path(engine, cfg.seed, &cfg.journal, journal::KEEP, observe)
+        .map_err(|e| match e {
+            ReplayError::Engine(e) => LiveError::Replay(e.to_string()),
+            ReplayError::Header(s) | ReplayError::Checkpoint(s) => LiveError::Replay(s),
+            ReplayError::Io(e) => LiveError::Journal(e),
+        })?;
+    let Some(journal::Resumed {
+        report: rep,
+        records,
+        valid,
+    }) = resumed
+    else {
+        return Ok(Resume::default());
+    };
+    if records == 0 {
         return Ok(Resume {
-            valid,
+            valid: Some(valid),
             ..Resume::default()
         });
     }
-    let rep = journal::resume(engine, cfg.seed, &records).map_err(|e| match e {
-        ReplayError::Engine(e) => LiveError::Replay(e.to_string()),
-        ReplayError::Header(s) | ReplayError::Checkpoint(s) => LiveError::Replay(s),
-    })?;
     if let Some(log) = cfg.log {
         let ts = engine.now();
         if let Some(at) = rep.restored_from {
@@ -642,44 +677,11 @@ fn open_journal(engine: &mut Engine, cfg: &LiveConfig) -> Result<Resume, LiveErr
             got.len()
         )));
     }
-    // Data requests sent in the last session with no reply journaled: the
-    // reply died with the process, so ask again.
-    let mut asked = BTreeMap::new();
-    if !rep.stopped {
-        for r in &records {
-            match r {
-                Record::Start { .. } => asked.clear(),
-                Record::Out { cmds } => {
-                    for c in cmds {
-                        if let Command::Request { req, .. } = c {
-                            asked.insert(*req, c.clone());
-                        }
-                    }
-                }
-                Record::In {
-                    input: Input::Data { req, .. },
-                    ..
-                } => {
-                    asked.remove(req);
-                }
-                _ => {}
-            }
-        }
-        for c in &rep.torn {
-            if let Command::Request { req, .. } = c {
-                asked.insert(*req, c.clone());
-            }
-        }
-    }
-    let mut session_open = false;
-    for r in &records {
-        match r {
-            Record::Start { .. } => session_open = false,
-            Record::In {
-                input: Input::Session(e),
-                ..
-            } => session_open = e.phase == stratwright_core::SessionPhase::Open,
-            _ => {}
+    // After a crash, the replies died with the process: they are asked
+    // again, with the torn tail's requests, which were never sent.
+    for c in &rep.torn {
+        if let Command::Request { req, .. } = c {
+            asked.insert(*req, c.clone());
         }
     }
     Ok(Resume {
@@ -689,7 +691,7 @@ fn open_journal(engine: &mut Engine, cfg: &LiveConfig) -> Result<Resume, LiveErr
         torn: rep.torn.clone(),
         unanswered: asked.into_values().collect(),
         rep,
-        valid,
+        valid: Some(valid),
     })
 }
 
