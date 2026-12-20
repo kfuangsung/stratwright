@@ -139,9 +139,9 @@ pub struct OrderIntent {
     pub tif: TimeInForce,
     pub extended_hours: bool,
     /// Whether the order opens or closes, when the strategy says. It must
-    /// agree with `side`. The engine refuses a close that would not reduce
-    /// both the strategy's position and the account's; venues that take an
-    /// intent (Alpaca) get it with the order.
+    /// agree with `side`. The engine refuses a close larger than the
+    /// account's position; venues that take an intent (Alpaca, for options)
+    /// get it with the order.
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "Option::is_none")

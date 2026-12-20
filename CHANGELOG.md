@@ -29,8 +29,18 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
   say whether an order opens or closes. `OrderIntent::with_position_intent`
   sets the side to match.
   - The risk gate refuses an intent that names the other side. It also
-    refuses a close larger than the strategy's position or the account's,
-    with the open orders on its side counted as filled.
+    refuses a close larger than the account's position, with the open
+    orders on its side counted as filled. That position is the most any of
+    three views gives:
+    - the engine's own fills;
+    - the venue's latest `Account` reply;
+    - that reply moved by the engine's fills since.
+
+    So a position the engine never traded (an earlier program's, an
+    assignment) can be closed once the strategy has asked for the account,
+    and a fill racing the reply never makes a close look too big. The
+    venue keeps the final say. The strategy's own position is not checked:
+    closing what another strategy opened shows in `Engine::conflicts`.
   - A replace does not count the order it replaces, so an exit stepped by
     replaces is checked once, at its new size. An order whose replace is
     unconfirmed and its replacement count once, as the larger.

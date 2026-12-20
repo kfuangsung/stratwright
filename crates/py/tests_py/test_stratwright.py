@@ -114,6 +114,6 @@ def test_position_intents_reach_the_risk_gate():
     r = sw.backtest(SPY, data_dir=DATA, strategies=[c])
     assert len(c.errors) == 1 and "sell_to_close" in c.errors[0]
     assert len(c.reasons) == 2, c.reasons
-    assert "exceeds the strategy's position of 0" in c.reasons[0]
+    assert "exceeds the account's position of 0" in c.reasons[0]
     assert "disagrees with side Buy" in c.reasons[1]
     assert r.fills.height == 0

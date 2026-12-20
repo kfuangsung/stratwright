@@ -1214,10 +1214,10 @@ fn intent(qty: Decimal, pi: stratwright_core::PositionIntent) -> OrderIntent {
     limit_buy(SPY, qty, dec!(100)).with_position_intent(pi)
 }
 
-/// A close must name its own side and may only reduce the strategy's
-/// position, counting its other open closes as filled, replaces included.
+/// A close must name its own side and may only reduce the position,
+/// counting the other open closes as filled, replaces included.
 #[test]
-fn closes_may_only_reduce_the_strategys_position() {
+fn closes_may_only_reduce_the_position() {
     use stratwright_core::PositionIntent::*;
     let (s, a) = driver("a");
     let mut e = engine_with(config(), vec![s]);
@@ -1232,13 +1232,10 @@ fn closes_may_only_reduce_the_strategys_position() {
     let err = act(&mut e, now, &a, order(wrong_side)).unwrap_err();
     assert!(err.contains("disagrees with side Buy"), "{err}");
     let err = act(&mut e, now, &a, order(intent(dec!(1), BuyToClose))).unwrap_err();
-    assert!(
-        err.contains("exceeds the strategy's position of 0"),
-        "{err}"
-    );
+    assert!(err.contains("exceeds the account's position of 0"), "{err}");
     let err = act(&mut e, now, &a, order(intent(dec!(11), SellToClose))).unwrap_err();
     assert!(
-        err.contains("close of 11 exceeds the strategy's position of 10"),
+        err.contains("close of 11 exceeds the account's position of 10"),
         "{err}"
     );
 
@@ -1274,10 +1271,11 @@ fn closes_may_only_reduce_the_strategys_position() {
     act(&mut e, now, &a, order(plain)).unwrap();
 }
 
-/// A close must also reduce the account's position: another strategy's
-/// opposite position nets against this one's at the venue.
+/// What counts is the account's position, not the strategy's: another
+/// strategy's opposite position nets against this one's, and a strategy may
+/// close what another opened.
 #[test]
-fn closes_may_only_reduce_the_accounts_position_and_combo_legs_are_held_to_it() {
+fn closes_are_held_to_the_accounts_position_and_combo_legs_too() {
     use stratwright_core::{ComboIntent, ComboLeg, PositionIntent::*};
     let (sa, a) = driver("a");
     let (sb, b) = driver("b");
@@ -1297,6 +1295,8 @@ fn closes_may_only_reduce_the_accounts_position_and_combo_legs_are_held_to_it() 
     );
     let err = act(&mut e, now, &b, order(intent(dec!(8), BuyToClose))).unwrap_err();
     assert!(err.contains("exceeds the account's position of 0"), "{err}");
+    // B holds no long of its own, but the account does.
+    act(&mut e, now, &b, order(intent(dec!(1), SellToClose))).unwrap();
 
     // A combo leg's intent is checked like an order's: all legs refused.
     let combo = ComboIntent {
@@ -1327,18 +1327,18 @@ fn closes_may_only_reduce_the_accounts_position_and_combo_legs_are_held_to_it() 
     )
     .unwrap_err();
     assert!(
-        err.contains("combo: ") && err.contains("account's position of 2"),
+        err.contains("combo: ") && err.contains("close of 4 exceeds the account's position of 2"),
         "{err}"
     );
-    let c2 = ComboIntent {
-        qty: Qty(dec!(2)),
+    let c1 = ComboIntent {
+        qty: Qty(dec!(1)),
         ..combo
     };
     act(
         &mut e,
         now,
         &a,
-        Box::new(move |ctx| ctx.submit_combo(c2)[0]),
+        Box::new(move |ctx| ctx.submit_combo(c1)[0]),
     )
     .unwrap();
     act(&mut e, now, &a, order(intent(dec!(1), SellToClose))).unwrap_err();
@@ -1378,4 +1378,193 @@ fn a_close_stepped_by_replaces_counts_once() {
         step(&mut e, now, order_ev(next, OrderUpdate::Accepted));
         close = next;
     }
+}
+
+/// A position the engine never traded (an earlier program's, say) can be
+/// closed once an `Account` reply shows it, and only as far as it goes.
+#[test]
+fn a_position_only_the_venue_reports_can_be_closed() {
+    use stratwright_core::{AccountPosition, AccountSnapshot, DataEvent, PositionIntent::*};
+    let (s, a) = driver("a");
+    let mut e = engine_with(config(), vec![s]);
+    let now = &mut 0;
+    step(&mut e, now, quote(PUT, 0.40, 0.45));
+    let close = |q| limit_buy(PUT, q, dec!(0.45)).with_position_intent(BuyToClose);
+    let err = act(&mut e, now, &a, order(close(dec!(1)))).unwrap_err();
+    assert!(err.contains("account's position of 0"), "{err}");
+
+    // The strategy asks for the account; the venue holds 2 short puts.
+    a.q.lock().unwrap().push(Box::new(|ctx| {
+        ctx.request(DataRequest::Account);
+        ClientOrderId::from_random_bits(0)
+    }));
+    *now += 1;
+    let cmds = e
+        .step(&Event::new(t(*now), bar(SPY, 100.0)))
+        .unwrap()
+        .to_vec();
+    a.cids.lock().unwrap().clear();
+    let req = cmds
+        .iter()
+        .find_map(|c| match c {
+            Command::Request { req, .. } => Some(*req),
+            _ => None,
+        })
+        .unwrap();
+    let snap = AccountSnapshot {
+        as_of: Some(t(*now)),
+        cash: Some(Money(dec!(100000))),
+        equity: None,
+        last_equity: None,
+        buying_power: None,
+        options_buying_power: None,
+        maintenance_margin: None,
+        positions: vec![AccountPosition {
+            id: InstrumentId::parse_occ("SPY260116P00500000").unwrap(),
+            sym: Some(PUT),
+            qty: Qty(dec!(-2)),
+            qty_available: Some(Qty(dec!(-2))),
+            avg_entry_price: Some(Price(dec!(1.10))),
+            current_price: None,
+            market_value: None,
+            unrealized_pl: None,
+            unrealized_plpc: None,
+        }],
+        orders: vec![],
+    };
+    step(
+        &mut e,
+        now,
+        EventKind::Data(DataEvent {
+            req,
+            payload: Arc::new(DataPayload::Account(snap.clone())),
+        }),
+    );
+    let err = act(&mut e, now, &a, order(close(dec!(3)))).unwrap_err();
+    assert!(
+        err.contains("close of 3 exceeds the account's position of 2"),
+        "{err}"
+    );
+    let snap2 = snap;
+    let two = act(&mut e, now, &a, order(close(dec!(2)))).unwrap();
+    let err = act(&mut e, now, &a, order(close(dec!(1)))).unwrap_err();
+    assert!(err.contains("close of 3"), "2 already closing: {err}");
+
+    // Bought back: the reply is stale and still shows 2, so the engine
+    // lets a close through (the venue would refuse it) ...
+    step(&mut e, now, order_ev(two, fill(dec!(2), dec!(0.45))));
+    let extra = act(&mut e, now, &a, order(close(dec!(1)))).unwrap();
+    step(&mut e, now, order_ev(extra, OrderUpdate::Canceled));
+    // ... until a fresh reply shows the account flat.
+    a.q.lock().unwrap().push(Box::new(|ctx| {
+        ctx.request(DataRequest::Account);
+        ClientOrderId::from_random_bits(0)
+    }));
+    *now += 1;
+    let cmds = e
+        .step(&Event::new(t(*now), bar(SPY, 100.0)))
+        .unwrap()
+        .to_vec();
+    a.cids.lock().unwrap().clear();
+    let req = cmds
+        .iter()
+        .find_map(|c| match c {
+            Command::Request { req, .. } => Some(*req),
+            _ => None,
+        })
+        .unwrap();
+    step(
+        &mut e,
+        now,
+        EventKind::Data(DataEvent {
+            req,
+            payload: Arc::new(DataPayload::Account(AccountSnapshot {
+                positions: vec![],
+                ..snap2
+            })),
+        }),
+    );
+    let err = act(&mut e, now, &a, order(close(dec!(1)))).unwrap_err();
+    assert!(
+        err.contains("close of 1 exceeds the account's position of 0"),
+        "{err}"
+    );
+}
+
+/// Has `d` ask for the account, and answers with `positions`.
+fn reply_account(
+    e: &mut Engine,
+    now: &mut i64,
+    d: &Driver,
+    positions: Vec<stratwright_core::AccountPosition>,
+) {
+    use stratwright_core::{AccountSnapshot, DataEvent};
+    d.q.lock().unwrap().push(Box::new(|ctx| {
+        ctx.request(DataRequest::Account);
+        ClientOrderId::from_random_bits(0)
+    }));
+    *now += 1;
+    let cmds = e
+        .step(&Event::new(t(*now), bar(SPY, 100.0)))
+        .unwrap()
+        .to_vec();
+    d.cids.lock().unwrap().clear();
+    let req = cmds
+        .iter()
+        .find_map(|c| match c {
+            Command::Request { req, .. } => Some(*req),
+            _ => None,
+        })
+        .unwrap();
+    let snap = AccountSnapshot {
+        as_of: Some(t(*now)),
+        cash: None,
+        equity: None,
+        last_equity: None,
+        buying_power: None,
+        options_buying_power: None,
+        maintenance_margin: None,
+        positions,
+        orders: vec![],
+    };
+    step(
+        e,
+        now,
+        EventKind::Data(DataEvent {
+            req,
+            payload: Arc::new(DataPayload::Account(snap)),
+        }),
+    );
+}
+
+/// What this engine opens after a reply adds to what the reply showed.
+#[test]
+fn fills_after_an_account_reply_add_to_it() {
+    use stratwright_core::{AccountPosition, PositionIntent::*};
+    let (s, a) = driver("a");
+    let mut e = engine_with(config(), vec![s]);
+    let now = &mut 0;
+    step(&mut e, now, quote(PUT, 0.40, 0.45));
+    let short_put = |q: Decimal| AccountPosition {
+        id: InstrumentId::parse_occ("SPY260116P00500000").unwrap(),
+        sym: Some(PUT),
+        qty: Qty(q),
+        qty_available: None,
+        avg_entry_price: None,
+        current_price: None,
+        market_value: None,
+        unrealized_pl: None,
+        unrealized_plpc: None,
+    };
+    reply_account(&mut e, now, &a, vec![short_put(dec!(-2))]);
+    let sell = limit_buy(PUT, dec!(1), dec!(0.40)).with_position_intent(SellToOpen);
+    let one = act(&mut e, now, &a, order(sell)).unwrap();
+    step(&mut e, now, order_ev(one, fill(dec!(1), dec!(0.40))));
+    let close = |q| limit_buy(PUT, q, dec!(0.45)).with_position_intent(BuyToClose);
+    act(&mut e, now, &a, order(close(dec!(3)))).unwrap();
+    let err = act(&mut e, now, &a, order(close(dec!(1)))).unwrap_err();
+    assert!(
+        err.contains("close of 4 exceeds the account's position of 3"),
+        "{err}"
+    );
 }

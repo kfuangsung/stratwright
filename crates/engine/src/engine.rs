@@ -13,9 +13,9 @@ use rand_core::{RngCore, SeedableRng};
 use rust_decimal::Decimal;
 use stratwright_core::{
     AccountId, ClientOrderId, ComboIntent, Command, CustomEvent, DataPayload, DataRequest, Event,
-    EventKind, Fill, FillDelta, Instrument, Instruments, Ledger, LogLevel, Money, Order,
-    OrderEvent, OrderIntent, OrderKind, OrderStatus, OrderUpdate, Qty, RejectReason, RequestId,
-    Side, StrategyId, SymbolId, Timer, TimerEvent, TimerId, Timestamp, UpdateOutcome,
+    EventKind, Fill, FillDelta, Instrument, InstrumentId, Instruments, Ledger, LogLevel, Money,
+    Order, OrderEvent, OrderIntent, OrderKind, OrderStatus, OrderUpdate, Qty, RejectReason,
+    RequestId, Side, StrategyId, SymbolId, Timer, TimerEvent, TimerId, Timestamp, UpdateOutcome,
     VenueCapabilities,
 };
 
@@ -105,6 +105,14 @@ pub struct Stats {
     pub ignored_expiries: u64,
 }
 
+/// Positions from the latest `Account` reply, by instrument, and the
+/// signed quantity this engine's own fills have moved each since.
+#[derive(Debug, Default)]
+pub(crate) struct VenuePositions {
+    pub reported: BTreeMap<InstrumentId, Decimal>,
+    pub fills_since: BTreeMap<InstrumentId, Decimal>,
+}
+
 /// What strategies read through `Ctx`.
 #[derive(Debug)]
 pub(crate) struct Book {
@@ -116,6 +124,11 @@ pub(crate) struct Book {
     pub strategy_ledgers: Vec<Ledger>,
     /// Symbols two strategies hold opposite positions in, already reported.
     pub conflicted: BTreeSet<SymbolId>,
+    /// The venue's view of the whole account, which can hold what this
+    /// engine never traded (a shared account, an earlier program, an
+    /// assignment): every position in the latest `Account` reply, and this
+    /// engine's own fills since. `None` until a reply arrives.
+    pub venue_positions: Option<VenuePositions>,
     /// Every order ever seen. Insertion-ordered, so iteration is
     /// deterministic.
     pub orders: IndexMap<ClientOrderId, Order>,
@@ -296,6 +309,7 @@ impl Engine {
                     ledger: Ledger::new(cfg.initial_cash),
                     strategy_ledgers: Vec::new(),
                     conflicted: BTreeSet::new(),
+                    venue_positions: None,
                     orders: IndexMap::new(),
                     open: IndexSet::new(),
                     cache: MarketCache::new(cfg.bar_history),
@@ -544,7 +558,16 @@ impl Engine {
                     }
                     self.deliver(owner.0 as usize, ev)
                 }
-                Some(owner) => self.deliver(owner.0 as usize, ev),
+                Some(owner) => {
+                    if let DataPayload::Account(a) = &*de.payload {
+                        let mut v = VenuePositions::default();
+                        for p in &a.positions {
+                            *v.reported.entry(p.id.clone()).or_default() += p.qty.0;
+                        }
+                        self.st.book.venue_positions = Some(v);
+                    }
+                    self.deliver(owner.0 as usize, ev)
+                }
                 None => self.st.stats.unknown_data_replies += 1,
             },
             EventKind::Session(_) => {
@@ -1015,10 +1038,14 @@ impl State {
     }
 
     fn book_fill(&mut self, owner: StrategyId, sym: SymbolId, side: Side, d: FillDelta) {
-        let Some(multiplier) = self.book.instruments.get(sym).map(|i| i.multiplier) else {
+        let Some(inst) = self.book.instruments.get(sym) else {
             self.halt(format!("fill on unregistered symbol {sym}"));
             return;
         };
+        let multiplier = inst.multiplier;
+        if let Some(v) = &mut self.book.venue_positions {
+            *v.fills_since.entry(inst.id.clone()).or_default() += side.sign() * d.qty.0;
+        }
         let fill = Fill {
             sym,
             side,
