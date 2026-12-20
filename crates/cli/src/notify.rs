@@ -318,6 +318,32 @@ mod tests {
         assert!(!log.contains("TOKEN"), "{log}");
     }
 
+    /// The process notifier: nothing before it is installed, then the
+    /// first one installed, through `notify` and `notify_wait`. (The only
+    /// test that installs it.)
+    #[tokio::test]
+    async fn the_process_notifier_is_the_first_installed() {
+        // With a real bot configured here, this would post to it.
+        let set = |k: &str| std::env::var(k).is_ok_and(|v| !v.trim().is_empty());
+        if set("STRATWRIGHT_TELEGRAM_TOKEN") && set("STRATWRIGHT_TELEGRAM_CHAT") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        notify("before");
+        notify_wait("before").await;
+        let n = init(dir.path().join("p.log"));
+        assert!(n.is_dry_run());
+        let again = init(dir.path().join("other.log"));
+        assert!(std::ptr::eq(n, again), "later calls keep the first");
+        notify("one");
+        notify_wait("two").await;
+        let log = std::fs::read_to_string(dir.path().join("p.log")).unwrap();
+        let tags: Vec<&str> = log.lines().map(|l| l.split_once(' ').unwrap().1).collect();
+        assert_eq!(tags, ["[dry-run] one", "[dry-run] two"], "{log}");
+        assert!(!log.contains("before"), "{log}");
+        assert!(!dir.path().join("other.log").exists());
+    }
+
     #[test]
     fn the_token_never_shows_in_debug() {
         let s = Sink::Telegram {
@@ -357,6 +383,7 @@ mod tests {
             last: Mutex::default(),
             window: Mutex::default(),
         });
+        assert!(!n.is_dry_run());
         assert_eq!(n.notify("kill switch"), Outcome::Sent);
         for _ in 0..50 {
             if !got.lock().unwrap().is_empty() {

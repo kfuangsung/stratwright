@@ -2227,6 +2227,11 @@ every_minutes = 30
         assert_eq!(fresh_seed(0, 0, 1), 0xC42C_5A1A_A382_0138);
         assert_eq!(fresh_seed(1, 4, 0), 0x6303_3B0C_A389_C35A);
         assert_eq!(fresh_seed(3, 3, 0), fresh_seed(0, 0, 0), "combined by xor");
+        assert_eq!(
+            fresh_seed(0, 1 << 32, 1),
+            fresh_seed(0, 0, 0),
+            "the process too, high"
+        );
     }
 
     #[test]
@@ -3792,14 +3797,105 @@ every_minutes = 30
     }
 
     fn shadow_of(c: &PaperConfig) -> Result<String, String> {
+        shadow_on(c, None)
+    }
+
+    fn shadow_on(c: &PaperConfig, day: Option<(Timestamp, Timestamp)>) -> Result<String, String> {
         shadow(
             c,
             Box::new(stratwright_sim::models::QuoteTouch),
             Box::new(stratwright_sim::models::FixedLatency(
                 std::time::Duration::from_millis(50),
             )),
-            None,
+            day,
         )
+    }
+
+    /// `shadow --day` keeps the orders sent from the day's start, up to but
+    /// not at its end, and says so in the title.
+    #[test]
+    fn a_shadow_day_takes_the_orders_sent_within_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg();
+        c.journal = dir.path().join("j.jsonl");
+        let t = |s: i64| Timestamp::from_secs(1_790_000_000 + s);
+        let mut e = build_engine(&c, 5).unwrap();
+        let mut records = vec![journal::Record::Start {
+            ts: t(0),
+            seed: 5,
+            target: Some(journal::build_target()),
+            adopted: vec![],
+            cash: None,
+            seeded: vec![],
+        }];
+        let cmds = e.start(t(0)).unwrap().to_vec();
+        records.push(journal::Record::Out { cmds });
+        let sym = e
+            .instruments()
+            .lookup(&stratwright_core::InstrumentId::crypto("BTC", "USD"))
+            .unwrap();
+        for (ts, input) in [
+            (
+                t(10),
+                journal::Input::Quote(stratwright_core::Quote {
+                    sym,
+                    bid: 60_000.0,
+                    ask: 60_001.0,
+                    bid_size: 1.0,
+                    ask_size: 1.0,
+                }),
+            ),
+            (t(40), journal::Input::Advance),
+        ] {
+            let cmds = journal::apply(&mut e, ts, &input).unwrap();
+            records.push(journal::Record::In { ts, input });
+            if !cmds.is_empty() {
+                records.push(journal::Record::Out { cmds });
+            }
+        }
+        write_journal(&c.journal, &records);
+        let sent = stratwright_parity::shadow(
+            &records,
+            e.instruments().clone(),
+            stratwright_alpaca::capabilities(),
+            Box::new(stratwright_sim::models::QuoteTouch),
+            Box::new(stratwright_sim::models::FixedLatency(
+                std::time::Duration::from_millis(50),
+            )),
+        )
+        .pairs
+        .iter()
+        .map(|p| p.sent)
+        .collect::<Vec<_>>();
+        let [at] = sent[..] else {
+            panic!("one order: {sent:?}")
+        };
+        let body = |r: String| r.split_once('\n').unwrap().1.to_owned();
+        let all = shadow_of(&c).unwrap();
+        let none = shadow_on(&c, Some((t(-100), t(-50)))).unwrap();
+        assert_ne!(
+            body(all.clone()),
+            body(none.clone()),
+            "an order to leave out"
+        );
+        let ns = std::time::Duration::from_nanos(1);
+        for (a, b, kept) in [
+            (at, at.saturating_add(ns), true),
+            (t(-100), at, false),
+            (at.saturating_add(ns), t(100), false),
+            (t(-100), t(100), true),
+        ] {
+            let r = shadow_on(&c, Some((a, b))).unwrap();
+            assert!(
+                r.starts_with(&format!(
+                    "# Shadow gap: {}, orders sent {a} to {b}\n",
+                    c.journal.display()
+                )),
+                "{r}"
+            );
+            let want = if kept { &all } else { &none };
+            assert_eq!(body(r), body(want.clone()), "{a} to {b}");
+        }
     }
 
     #[test]
