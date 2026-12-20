@@ -183,4 +183,49 @@ mod tests {
             .is_err()
         );
     }
+
+    const HEAD: &str = "start = \"2024-01-01\"\nend = \"2024-02-01\"\n";
+    const ONE: &str =
+        "[[strategy]]\nkind = \"sma_cross\"\nsymbol = \"SPY\"\nfast = 5\nslow = 10\nweight = 0.5\n";
+
+    #[test]
+    fn bars_default_to_minutes_and_quotes_or_trades_alone_are_data() {
+        let c = Config::parse(&format!(
+            "{HEAD}initial_cash = 1\n{ONE}[bars]\nadjustment = \"raw\"\n"
+        ))
+        .unwrap();
+        assert_eq!(c.bars.unwrap().span_secs, 60);
+        for data in ["quotes = true", "trades = true"] {
+            assert!(
+                Config::parse(&format!("{HEAD}initial_cash = 1\n{data}\n{ONE}")).is_ok(),
+                "{data}"
+            );
+        }
+        let none = Config::parse(&format!("{HEAD}initial_cash = 1\n{ONE}")).unwrap_err();
+        assert!(none.contains("no market data"), "{none}");
+    }
+
+    #[test]
+    fn initial_cash_must_be_positive_and_finite() {
+        for cash in ["0", "-5", "inf", "nan"] {
+            let e = Config::parse(&format!(
+                "{HEAD}initial_cash = {cash}\nquotes = true\n{ONE}"
+            ))
+            .unwrap_err();
+            assert!(e.contains("initial_cash must be positive"), "{cash}: {e}");
+        }
+    }
+
+    #[test]
+    fn symbols_are_distinct_in_first_mention_order() {
+        let strat = |sym: &str| ONE.replace("SPY", sym);
+        let c = Config::parse(&format!(
+            "{HEAD}initial_cash = 1\nquotes = true\n{}{}{}",
+            strat("QQQ"),
+            strat("SPY"),
+            strat("QQQ")
+        ))
+        .unwrap();
+        assert_eq!(c.symbols(), ["QQQ", "SPY"]);
+    }
 }

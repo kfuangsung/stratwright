@@ -38,6 +38,22 @@ impl fmt::Debug for Sink {
     }
 }
 
+/// Telegram when both the token and the chat are set and not blank, else
+/// a dry run.
+fn sink(token: Option<String>, chat: Option<String>, api_base: Option<&str>) -> Sink {
+    let set = |v: Option<String>| v.filter(|v| !v.trim().is_empty());
+    match (set(token), set(chat)) {
+        (Some(token), Some(chat)) => Sink::Telegram {
+            api: format!(
+                "{}/bot{token}",
+                api_base.unwrap_or("https://api.telegram.org")
+            ),
+            chat,
+        },
+        _ => Sink::DryRun,
+    }
+}
+
 #[derive(Debug)]
 pub struct Notifier {
     sink: Sink,
@@ -61,20 +77,12 @@ pub enum Outcome {
 impl Notifier {
     /// From the environment; `api_base` overrides Telegram's for tests.
     pub fn from_env(log: PathBuf, api_base: Option<&str>) -> Self {
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
-        let sink = match (
+        let var = |k: &str| std::env::var(k).ok();
+        let sink = sink(
             var("STRATWRIGHT_TELEGRAM_TOKEN"),
             var("STRATWRIGHT_TELEGRAM_CHAT"),
-        ) {
-            (Some(token), Some(chat)) => Sink::Telegram {
-                api: format!(
-                    "{}/bot{token}",
-                    api_base.unwrap_or("https://api.telegram.org")
-                ),
-                chat,
-            },
-            _ => Sink::DryRun,
-        };
+            api_base,
+        );
         Self {
             sink,
             log,
@@ -232,6 +240,84 @@ mod tests {
         assert_eq!(out.iter().filter(|o| **o == Outcome::Suppressed).count(), 5);
     }
 
+    fn dry(dir: &std::path::Path) -> &'static Notifier {
+        leak(Notifier {
+            sink: Sink::DryRun,
+            log: dir.join("n.log"),
+            last: Mutex::default(),
+            window: Mutex::default(),
+        })
+    }
+
+    #[test]
+    fn it_posts_only_with_a_token_and_a_chat() {
+        let s = |t: Option<&str>, c: Option<&str>, base| {
+            sink(t.map(str::to_owned), c.map(str::to_owned), base)
+        };
+        let Sink::Telegram { api, chat } = s(Some("T"), Some("42"), Some("http://x")) else {
+            panic!()
+        };
+        assert_eq!((api.as_str(), chat.as_str()), ("http://x/botT", "42"));
+        let Sink::Telegram { api, .. } = s(Some("T"), Some("42"), None) else {
+            panic!()
+        };
+        assert_eq!(api, "https://api.telegram.org/botT");
+        for (t, c) in [
+            (Some("T"), None),
+            (None, Some("42")),
+            (Some(" "), Some("42")),
+            (Some("T"), Some("")),
+        ] {
+            assert!(matches!(s(t, c, None), Sink::DryRun), "{t:?} {c:?}");
+        }
+        assert_eq!(format!("{:?}", Sink::DryRun), "DryRun");
+    }
+
+    #[test]
+    fn the_same_text_waits_ten_minutes_and_the_hour_rolls() {
+        let dir = tempfile::tempdir().unwrap();
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let n = dry(dir.path());
+        assert!(n.admit("a", t0));
+        assert!(!n.admit("a", at(599)));
+        assert!(n.admit("a", at(600)), "ten minutes on");
+        let n = dry(dir.path());
+        assert!((0..30).all(|i| n.admit(&format!("m{i}"), t0)));
+        assert!(!n.admit("late", at(3599)));
+        assert!(n.admit("late", at(3600)), "an hour on, the window is empty");
+    }
+
+    #[tokio::test]
+    async fn waiting_sends_are_suppressed_alike_and_failures_logged() {
+        use axum::{Router, http::StatusCode, routing::post};
+        let dir = tempfile::tempdir().unwrap();
+        let n = dry(dir.path());
+        assert_eq!(n.notify_wait("x").await, Outcome::DryRun);
+        assert_eq!(n.notify_wait("x").await, Outcome::Suppressed);
+        // A bot API that refuses: logged with its status, never the URL.
+        let app = Router::new().route(
+            "/botTOKEN/sendMessage",
+            post(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let n = leak(Notifier {
+            sink: Sink::Telegram {
+                api: format!("http://{addr}/botTOKEN"),
+                chat: "42".into(),
+            },
+            log: dir.path().join("t.log"),
+            last: Mutex::default(),
+            window: Mutex::default(),
+        });
+        assert_eq!(n.notify_wait("halted").await, Outcome::Sent);
+        let log = std::fs::read_to_string(dir.path().join("t.log")).unwrap();
+        assert!(log.contains("[failed 500] halted"), "{log}");
+        assert!(!log.contains("TOKEN"), "{log}");
+    }
+
     #[test]
     fn the_token_never_shows_in_debug() {
         let s = Sink::Telegram {
@@ -283,5 +369,14 @@ mod tests {
             v,
             vec![serde_json::json!({"chat_id": "42", "text": "kill switch"})]
         );
+        // The log line follows the reply.
+        let log = dir.path().join("n.log");
+        for _ in 0..50 {
+            if std::fs::read_to_string(&log).is_ok_and(|l| l.contains("[sent] kill switch")) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{:?}", std::fs::read_to_string(&log));
     }
 }

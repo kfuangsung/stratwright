@@ -711,12 +711,18 @@ pub fn session_seed(cfg: &PaperConfig) -> Result<u64, String> {
     let ns = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos() as u64);
-    // splitmix64 of the two, so nearby start times give unrelated seeds.
-    let mut z = cfg.seed ^ ns ^ u64::from(std::process::id()).rotate_left(32);
+    Ok(fresh_seed(cfg.seed, ns, std::process::id()))
+}
+
+/// A new journal's seed from the config's, the start time and the
+/// process: splitmix64 of the three, so nearby start times give unrelated
+/// seeds.
+fn fresh_seed(seed: u64, ns: u64, pid: u32) -> u64 {
+    let mut z = seed ^ ns ^ u64::from(pid).rotate_left(32);
     z = z.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    Ok(z ^ (z >> 31))
+    z ^ (z >> 31)
 }
 
 /// The engine a config describes; `paper` and `replay` build the same one.
@@ -1902,6 +1908,50 @@ every_minutes = 30
 "#
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn a_new_journals_seed_is_splitmix64_of_seed_time_and_process() {
+        // splitmix64's first outputs from states 0, 1 << 32 and 5.
+        assert_eq!(fresh_seed(0, 0, 0), 0xE220_A839_7B1D_CDAF);
+        assert_eq!(fresh_seed(0, 0, 1), 0xC42C_5A1A_A382_0138);
+        assert_eq!(fresh_seed(1, 4, 0), 0x6303_3B0C_A389_C35A);
+        assert_eq!(fresh_seed(3, 3, 0), fresh_seed(0, 0, 0), "combined by xor");
+    }
+
+    #[test]
+    fn an_unreadable_caps_or_origin_file_is_an_error_not_a_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("j.jsonl");
+        let mut c = cfg("");
+        c.journal = journal.clone();
+        // Missing: the defaults, and the caps still to be written.
+        assert_eq!(journal_caps(&journal), Ok(HardCaps::default()));
+        assert!(caps_for(Mode::Paper, &journal, false, || None).unwrap().1);
+        assert_eq!(origin_of(&c).unwrap().journal, journal);
+        // There, but not readable (a directory in its place): refused.
+        std::fs::create_dir(origin_path(&journal)).unwrap();
+        let e = origin_of(&c).unwrap_err();
+        assert!(e.contains("j.config0.toml"), "{e}");
+        std::fs::create_dir(caps_path(&journal)).unwrap();
+        let e = journal_caps(&journal).unwrap_err();
+        assert!(e.contains("j.caps"), "{e}");
+        let e = caps_for(Mode::Paper, &journal, true, || None).unwrap_err();
+        assert!(e.contains("j.caps"), "{e}");
+    }
+
+    #[test]
+    fn an_exercised_symbol_takes_its_tick_or_a_cent() {
+        let mut c = cfg("");
+        let id = instrument_of("BTC/USD");
+        let tick = |c: &PaperConfig| {
+            let e = build_engine(c, 1).unwrap();
+            let i = e.instruments();
+            i.get(i.lookup(&id).unwrap()).unwrap().tick
+        };
+        assert_eq!(tick(&c), Price(dec!(0.01)));
+        c.exerciser[0].tick = Some(dec!(0.5));
+        assert_eq!(tick(&c), Price(dec!(0.5)));
     }
 
     #[test]
