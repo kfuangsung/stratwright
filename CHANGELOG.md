@@ -9,6 +9,16 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **Engine snapshots.** `Engine::snapshot()` returns the engine's whole
+  decision state between two steps: the books, every order, the
+  instruments, the market cache, pending timers, subscriptions and data
+  requests, the id generator's position, the halt, the risk limits, and
+  each strategy's `Strategy::save()`. `Engine::restore(snapshot)` puts a
+  freshly built engine (same strategies, same seed) into that state, and
+  hands each strategy its state through `load()`. It refuses a snapshot in
+  which any strategy saved `None`. `EngineSnapshot` serializes with the
+  engine's new `serde` feature. `Ledger`, `Position`, `Order`,
+  `OrderStatus` and `Instruments` serialize with core's.
 - `ChainQuote::tradable`: whether the venue takes orders in the
   contract, from Alpaca's contract list (`None` when it leaves the flag
   out). It is journaled only when present. `stratwright_alpaca::map`'s

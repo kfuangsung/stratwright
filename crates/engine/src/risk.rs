@@ -16,6 +16,7 @@ use crate::engine::{Book, HaltKind};
 /// Limits the gate enforces. `None` means "no limit". Defaults live here and
 /// only here.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RiskLimits {
     /// Largest single order, as `qty × reference price × multiplier`.
     pub max_order_notional: Option<Money>,

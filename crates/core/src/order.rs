@@ -216,6 +216,7 @@ pub enum OrderUpdate {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum OrderStatus {
     /// Sent (or about to be); no acknowledgement yet.
     PendingNew,
@@ -304,6 +305,7 @@ impl fmt::Display for TransitionError {
 impl std::error::Error for TransitionError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Order {
     pub cid: ClientOrderId,
     pub strategy: StrategyId,

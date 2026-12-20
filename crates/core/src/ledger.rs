@@ -57,6 +57,7 @@ impl Fill {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Position {
     /// Signed: negative is short.
     pub qty: Qty,
@@ -100,6 +101,7 @@ impl fmt::Display for MultiplierMismatch {
 impl std::error::Error for MultiplierMismatch {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Ledger {
     initial_cash: Money,
     cash: Money,

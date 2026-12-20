@@ -18,9 +18,11 @@ mod cache;
 mod engine;
 pub mod indicators;
 mod risk;
+mod snapshot;
 mod strategy;
 
 pub use cache::MarketCache;
 pub use engine::{Engine, EngineConfig, EngineError, HaltKind, Stats};
 pub use risk::{RiskLimits, RiskReject};
+pub use snapshot::{EngineSnapshot, RestoreError, StrategyState};
 pub use strategy::{Ctx, Strategy};
