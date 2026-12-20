@@ -96,7 +96,8 @@ fn begin(dir: &Path) {
 fn consent(dir: &Path, account: &str) {
     use std::os::unix::fs::PermissionsExt as _;
     let runs = std::fs::canonicalize(dir.join("runs")).unwrap();
-    let p = runs.join("j.live-consent");
+    let p = stratwright_cli::consent_path(&runs.join("j.jsonl"));
+    assert_eq!(p, runs.join("j.live-consent"));
     let c = serde_json::json!({
         "account": account,
         "journal": runs.join("j.jsonl"),

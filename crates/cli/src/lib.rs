@@ -8,13 +8,16 @@
 //! - `paper CONFIG.toml`: the live runtime on the Alpaca **paper** account
 //!   (under `scripts/paper-env.sh`); `--dry-run` fills in-process instead.
 //!   `replay`, `shadow` and `decisions` read its journal.
-//! - `live`: a real-money account, behind three gates.
+//! - `live`: a real-money account, behind three gates; `--unattended`
+//!   resumes a journal under the consent an attended start wrote
+//!   ([`consent_path`], ADR-0012).
 
 mod consent;
 mod notify;
 mod paper;
 pub mod registry;
 
+pub use consent::consent_path;
 pub use registry::{Built, Factory, Registry};
 
 use std::path::PathBuf;
