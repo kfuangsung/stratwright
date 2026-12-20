@@ -54,7 +54,9 @@ pub struct Consent {
     pub by: String,
 }
 
-/// Where a journal's consent is kept.
+/// Where a journal's consent to unattended live starts is kept: beside it,
+/// `<journal stem>.live-consent`. A monitor that probes
+/// `check --live --unattended` only once consent was given can ask here.
 pub fn consent_path(journal: &Path) -> PathBuf {
     journal.with_extension("live-consent")
 }

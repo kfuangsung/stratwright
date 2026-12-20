@@ -39,7 +39,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
     account and the kill switch.
   - API: `LiveConfig::keep_kill_switch`, `LiveError::Refused`,
     `archive::config_history` (a journal's config changes across its
-    archives).
+    archives), `stratwright_cli::consent_path` (where a journal's consent
+    is kept, for a monitor).
 
 - **The session clock on the status page.** `<journal>.status.json` now
   has a `session` object: `phase` ("open" or "closed"), `open`,
