@@ -1667,10 +1667,13 @@ async fn run_dry(
     )
     .with_cash(Money(dec!(10000)));
     let dry = Arc::new(DryRun::new(data.clone(), sim));
+    // As the paper command does, but every second.
+    let poller = dry.spawn_venue_quotes(Duration::from_secs(1));
     let task = tokio::spawn(run(eng, dry.clone(), h.clone(), inputs, clock, lc));
     let feeder = feed(&h, u64::MAX);
     tokio::time::sleep(Duration::from_secs(secs)).await;
     feeder.abort();
+    poller.abort();
     h.stop().await;
     (task.await.unwrap(), data, dry)
 }
@@ -1737,6 +1740,20 @@ async fn a_dry_run_adopts_the_real_account_into_its_own_venue_and_restarts_keep_
     assert!(s.final_engine.ledger().cash() < Money(dec!(10000) - dec!(1500)));
     same_books(&s.final_engine, &dry).await;
     reconciled(&s);
+    // The adopted put, which nothing streams, is marked from the real
+    // venue's quotes (its 499.99 / 500.01), polled for the dry run's venue.
+    let DataPayload::Account(a) = dry.answer(&DataRequest::Account).await else {
+        panic!("no account");
+    };
+    let put = InstrumentId::parse_occ(PUT).unwrap();
+    let mark = a
+        .positions
+        .iter()
+        .find(|p| p.id == put)
+        .unwrap()
+        .current_price;
+    assert_eq!(mark, Some(Price(dec!(500))));
+    assert!(dry.venue_quotes() >= 5, "{}", dry.venue_quotes());
 
     let (s, data, dry) = run_dry(&path, saving(3, dec!(1)), holding(), None, cfg, 3).await;
     let s = s.unwrap();

@@ -9,6 +9,17 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **Venue quotes in dry runs** (`DryRun::spawn_venue_quotes`), the live
+  twin of `DataProvider::venue_quotes`. Every 5 s, `paper --dry-run`
+  asks the real venue for quotes for the symbols its in-process venue
+  works an order on or holds that the session does not subscribe to
+  (`SimVenue::interest`). The quotes go to that venue only, for its
+  fills, marks and account replies, and never to strategies or the
+  journal. A request-driven strategy's orders now fill in a dry run, and
+  adopted positions have marks. Quotes that aren't two-sided are dropped,
+  as the adapter's polled market data drops them.
+  `DryRun::poll_venue_quotes` polls once, and `DryRun::venue_quotes()`
+  counts.
 - **Dry runs start from the real account.** A `--dry-run` with
   `[[adopt]]` rules reads the account (only reads it), and on its
   journal's first start its in-process venue takes the positions they

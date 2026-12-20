@@ -3,14 +3,17 @@
 //! fill in-process against the live market and never reach a real venue.
 
 use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering::Relaxed},
+    },
     time::Duration,
 };
 
 use stratwright_core::{
     ClientOrderId, Command, DataPayload, DataRequest, Event, EventKind, Instruments, OrderUpdate,
-    Qty, Timestamp, VenueCapabilities,
+    Qty, SymbolId, Timestamp, VenueCapabilities,
 };
 use stratwright_sim::{
     SimBroker,
@@ -117,6 +120,12 @@ impl SimVenue {
     pub fn with_cash(self, cash: stratwright_core::Money) -> Self {
         self.inner.lock().expect("sim lock").broker.set_cash(cash);
         self
+    }
+
+    /// The symbols the venue needs quotes for (see
+    /// [`SimBroker::interest`]).
+    pub fn interest(&self) -> BTreeSet<SymbolId> {
+        self.inner.lock().expect("sim lock").broker.interest()
     }
 
     /// Starts the books from an engine's (see [`SimBroker::seed`]).
@@ -246,6 +255,11 @@ impl Venue for SimVenue {
 pub struct DryRun<D: Venue> {
     data: Arc<D>,
     sim: SimVenue,
+    /// What the session subscribed to: the runtime shows the in-process
+    /// venue those quotes as it steps them.
+    streamed: Mutex<BTreeSet<SymbolId>>,
+    /// Quotes the in-process venue was shown by [`DryRun::poll_venue_quotes`].
+    venue_quotes: AtomicU64,
 }
 
 impl<D: Venue> std::fmt::Debug for DryRun<D> {
@@ -256,11 +270,72 @@ impl<D: Venue> std::fmt::Debug for DryRun<D> {
 
 impl<D: Venue> DryRun<D> {
     pub fn new(data: Arc<D>, sim: SimVenue) -> Self {
-        Self { data, sim }
+        Self {
+            data,
+            sim,
+            streamed: Mutex::new(BTreeSet::new()),
+            venue_quotes: AtomicU64::new(0),
+        }
     }
 
     pub fn sim(&self) -> &SimVenue {
         &self.sim
+    }
+
+    /// Polls [`poll_venue_quotes`](Self::poll_venue_quotes) every `every`.
+    pub fn spawn_venue_quotes(self: &Arc<Self>, every: Duration) -> tokio::task::JoinHandle<()> {
+        let me = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(every).await;
+                me.poll_venue_quotes().await;
+            }
+        })
+    }
+
+    /// Asks the real venue for quotes for the symbols the in-process venue
+    /// has an interest in that the session does not subscribe to: those it
+    /// works an order on (combo legs included) or holds. They are shown to
+    /// that venue alone, for its fills, marks and account replies. A real
+    /// venue knows quotes nobody streams; the strategies and the journal
+    /// never see them. Quotes for other symbols, and any not two-sided
+    /// (which the in-process venue neither fills nor marks against, and
+    /// the adapter's polled market data drops too), are dropped. Returns
+    /// how many were shown.
+    pub async fn poll_venue_quotes(&self) -> usize {
+        let want = self.unstreamed();
+        if want.is_empty() {
+            return 0;
+        }
+        let req = DataRequest::Quotes {
+            syms: want.iter().copied().collect(),
+        };
+        let DataPayload::Quotes(qs) = self.data.answer(&req).await else {
+            return 0;
+        };
+        // Subscribed while the request was out: streamed from now on.
+        let want = self.unstreamed();
+        let mut n = 0;
+        for q in qs.into_iter().map(|q| q.quote) {
+            if want.contains(&q.sym) && q.is_two_sided() {
+                self.sim.market(EventKind::Quote(q));
+                n += 1;
+            }
+        }
+        self.venue_quotes.fetch_add(n as u64, Relaxed);
+        n
+    }
+
+    /// How many quotes the in-process venue was shown by polling.
+    pub fn venue_quotes(&self) -> u64 {
+        self.venue_quotes.load(Relaxed)
+    }
+
+    fn unstreamed(&self) -> BTreeSet<SymbolId> {
+        let mut want = self.sim.interest();
+        let streamed = self.streamed.lock().expect("streamed lock");
+        want.retain(|s| !streamed.contains(s));
+        want
     }
 }
 
@@ -274,6 +349,9 @@ impl<D: Venue> Venue for DryRun<D> {
             // The real venue registers contracts so it can stream them.
             Command::Register { .. } | Command::Subscribe { .. } => {
                 self.data.execute(cmd).await?;
+                if let Command::Subscribe { sym } = cmd {
+                    self.streamed.lock().expect("streamed lock").insert(*sym);
+                }
                 self.sim.execute(cmd).await
             }
             _ => self.sim.execute(cmd).await,
@@ -317,6 +395,7 @@ impl<D: Venue> Venue for DryRun<D> {
 
 #[cfg(test)]
 mod tests {
+    use rust_decimal::Decimal;
     use rust_decimal_macros::dec;
     use stratwright_core::{
         Instrument, InstrumentId, OrderIntent, OrderKind, Price, Quote, Side, StrategyId,
@@ -438,5 +517,245 @@ mod tests {
             v.answer(&DataRequest::Quotes { syms: vec![sym] }).await,
             DataPayload::Error(e) if e == "recorder"
         ));
+    }
+
+    /// A real venue quoting from a table whatever it is asked for, plus,
+    /// always, a call nobody asked about. It records every request and,
+    /// with `hold`, answers each only once notified.
+    #[derive(Default)]
+    struct Quoter {
+        table: Mutex<BTreeMap<SymbolId, (f64, f64)>>,
+        asked: Mutex<Vec<Vec<SymbolId>>>,
+        hold: Option<tokio::sync::Notify>,
+        down: std::sync::atomic::AtomicBool,
+    }
+
+    const PUT: SymbolId = SymbolId(1);
+    const CALL: SymbolId = SymbolId(2);
+
+    impl Venue for Quoter {
+        async fn execute(&self, _cmd: &Command) -> Result<(), VenueError> {
+            Ok(())
+        }
+        async fn answer(&self, req: &DataRequest) -> DataPayload {
+            let DataRequest::Quotes { syms } = req else {
+                return DataPayload::Error("quotes only".into());
+            };
+            self.asked.lock().unwrap().push(syms.clone());
+            if let Some(n) = &self.hold {
+                n.notified().await;
+            }
+            if self.down.load(Relaxed) {
+                return DataPayload::Error("503".into());
+            }
+            let t = self.table.lock().unwrap();
+            let q = |sym: SymbolId, (bid, ask): (f64, f64)| {
+                stratwright_core::QuoteAt::new(
+                    Quote {
+                        sym,
+                        bid,
+                        ask,
+                        bid_size: 10.0,
+                        ask_size: 10.0,
+                    },
+                    None,
+                )
+            };
+            let mut out: Vec<_> = syms
+                .iter()
+                .filter_map(|s| t.get(s).map(|px| q(*s, *px)))
+                .collect();
+            out.push(q(CALL, (1.0, 1.2)));
+            DataPayload::Quotes(out)
+        }
+        async fn snapshot(&self) -> Result<Snapshot, VenueError> {
+            Ok(Snapshot::default())
+        }
+        async fn order_state(&self, _: ClientOrderId) -> Result<Option<OrderState>, VenueError> {
+            Ok(None)
+        }
+    }
+
+    /// SPY, a put and a call, on an in-process venue with 10,000.
+    fn quoted(data: Quoter) -> (Arc<DryRun<Quoter>>, mpsc::UnboundedReceiver<EventKind>) {
+        let mut inst = Instruments::new();
+        inst.intern(Instrument::with_defaults(InstrumentId::equity("SPY")));
+        for occ in ["SPY270115P00500000", "SPY270115C00600000"] {
+            inst.intern(Instrument::with_defaults(
+                InstrumentId::parse_occ(occ).unwrap(),
+            ));
+        }
+        let clock = Clock::starting_at(Timestamp::from_nanos(1_800_000_000_000_000_000));
+        let (tx, rx) = mpsc::unbounded_channel();
+        let sim = SimVenue::new(VenueCapabilities::permissive(), inst, tx, clock)
+            .with_cash(stratwright_core::Money(dec!(10000)));
+        (Arc::new(DryRun::new(Arc::new(data), sim)), rx)
+    }
+
+    fn limit(cid: u128, sym: SymbolId, side: Side, px: Decimal) -> Command {
+        Command::Submit {
+            strategy: StrategyId(0),
+            cid: ClientOrderId::from_random_bits(cid),
+            intent: OrderIntent {
+                sym,
+                side,
+                qty: Qty(dec!(1)),
+                kind: OrderKind::Limit { limit: Price(px) },
+                tif: TimeInForce::Gtc,
+                extended_hours: false,
+                position_intent: None,
+            },
+        }
+    }
+
+    fn fills(rx: &mut mpsc::UnboundedReceiver<EventKind>) -> Vec<(ClientOrderId, OrderUpdate)> {
+        let mut out = vec![];
+        while let Ok(ev) = rx.try_recv() {
+            if let EventKind::Order(o) = ev
+                && matches!(o.update, OrderUpdate::Fill { .. })
+            {
+                out.push((o.cid, o.update));
+            }
+        }
+        out
+    }
+
+    async fn put_mark(v: &DryRun<Quoter>) -> Option<Price> {
+        let DataPayload::Account(a) = v.answer(&DataRequest::Account).await else {
+            panic!("no account");
+        };
+        a.positions
+            .iter()
+            .find(|p| p.sym == Some(PUT))
+            .and_then(|p| p.current_price)
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_polls_quotes_for_what_its_venue_works_or_holds_and_nobody_streams() {
+        let (v, mut rx) = quoted(Quoter::default());
+        let data = v.data.clone();
+        let set = |sym, bid, ask| data.table.lock().unwrap().insert(sym, (bid, ask));
+        let asked = || data.asked.lock().unwrap().clone();
+
+        // Nothing worked or held: the real venue is not asked.
+        assert_eq!(v.poll_venue_quotes().await, 0);
+        // A SPY buy rests, but SPY is streamed.
+        v.execute(&Command::Subscribe { sym: SymbolId(0) })
+            .await
+            .unwrap();
+        v.execute(&limit(1, SymbolId(0), Side::Buy, dec!(400)))
+            .await
+            .unwrap();
+        assert_eq!(v.poll_venue_quotes().await, 0);
+        assert!(asked().is_empty());
+
+        // A put sell at 2.00: polled, and the unasked call dropped.
+        let sell = limit(2, PUT, Side::Sell, dec!(2));
+        v.execute(&sell).await.unwrap();
+        set(PUT, 1.9, 2.1);
+        assert_eq!(v.poll_venue_quotes().await, 1);
+        assert_eq!(asked(), vec![vec![PUT]]);
+        assert!(fills(&mut rx).is_empty(), "a 1.90 bid is under the limit");
+        set(PUT, 2.05, 2.2);
+        assert_eq!(v.poll_venue_quotes().await, 1);
+        let f = fills(&mut rx);
+        assert_eq!(f.len(), 1);
+        assert!(matches!(
+            &f[0],
+            (c, OrderUpdate::Fill { cum_qty, avg_px, .. })
+                if *c == ClientOrderId::from_random_bits(2)
+                    && *cum_qty == Qty(dec!(1))
+                    && *avg_px == Price(dec!(2))
+        ));
+        assert_eq!(put_mark(&v).await, Some(Price(dec!(2.125))));
+
+        // Held, it is still polled: its mark follows.
+        set(PUT, 2.5, 2.7);
+        assert_eq!(v.poll_venue_quotes().await, 1);
+        assert_eq!(asked().len(), 3);
+        assert_eq!(put_mark(&v).await, Some(Price(dec!(2.6))));
+        // A quote not two-sided is dropped: the mark stays.
+        for (bid, ask) in [(3.0, 2.9), (0.0, 0.05), (0.0, 0.0), (f64::NAN, 3.0)] {
+            set(PUT, bid, ask);
+            assert_eq!(v.poll_venue_quotes().await, 0);
+        }
+        assert_eq!(put_mark(&v).await, Some(Price(dec!(2.6))));
+        // The real venue failing shows nothing.
+        data.down.store(true, Relaxed);
+        assert_eq!(v.poll_venue_quotes().await, 0);
+        data.down.store(false, Relaxed);
+        // A buy-back at 2.80 fills on arrival against the 2.70 ask (at the
+        // limit, as the touch model fills).
+        v.execute(&limit(3, PUT, Side::Buy, dec!(2.8)))
+            .await
+            .unwrap();
+        let f = fills(&mut rx);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].0, ClientOrderId::from_random_bits(3));
+        // Flat with nothing working on it: no longer polled.
+        let n = asked().len();
+        assert_eq!(v.poll_venue_quotes().await, 0);
+        assert_eq!(asked().len(), n);
+        assert_eq!(v.venue_quotes(), 3);
+
+        // Worked again but subscribed: streamed, so not polled.
+        set(PUT, 2.5, 2.7);
+        v.execute(&limit(4, PUT, Side::Sell, dec!(9)))
+            .await
+            .unwrap();
+        assert_eq!(v.poll_venue_quotes().await, 1);
+        v.execute(&Command::Subscribe { sym: PUT }).await.unwrap();
+        assert_eq!(v.poll_venue_quotes().await, 0);
+        assert_eq!(asked().len(), n + 1);
+        assert_eq!(v.venue_quotes(), 4);
+        // Strategies never saw a put quote: only order reports went out.
+        while let Ok(ev) = rx.try_recv() {
+            assert!(matches!(ev, EventKind::Order(_)), "{ev:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_symbol_subscribed_while_its_quotes_are_asked_for_is_not_shown_them() {
+        let (v, mut rx) = quoted(Quoter {
+            hold: Some(tokio::sync::Notify::new()),
+            ..Quoter::default()
+        });
+        v.data.table.lock().unwrap().insert(PUT, (2.05, 2.2));
+        v.execute(&limit(1, PUT, Side::Sell, dec!(2)))
+            .await
+            .unwrap();
+        let poll = tokio::spawn({
+            let v = v.clone();
+            async move { v.poll_venue_quotes().await }
+        });
+        for _ in 0..1000 {
+            if !v.data.asked.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(v.data.asked.lock().unwrap().len(), 1, "asked");
+        v.execute(&Command::Subscribe { sym: PUT }).await.unwrap();
+        v.data.hold.as_ref().unwrap().notify_one();
+        assert_eq!(poll.await.unwrap(), 0);
+        assert!(fills(&mut rx).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn venue_quotes_are_polled_on_schedule() {
+        let (v, mut rx) = quoted(Quoter::default());
+        v.data.table.lock().unwrap().insert(PUT, (1.9, 2.1));
+        v.execute(&limit(1, PUT, Side::Sell, dec!(2)))
+            .await
+            .unwrap();
+        let task = v.spawn_venue_quotes(Duration::from_secs(5));
+        tokio::time::sleep(Duration::from_secs(4)).await;
+        assert!(v.data.asked.lock().unwrap().is_empty(), "not before 5 s");
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert_eq!(v.data.asked.lock().unwrap().len(), 2);
+        v.data.table.lock().unwrap().insert(PUT, (2.05, 2.2));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(fills(&mut rx).len(), 1);
+        task.abort();
     }
 }

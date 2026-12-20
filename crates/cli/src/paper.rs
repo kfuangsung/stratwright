@@ -1066,7 +1066,7 @@ fn session(mut cfg: PaperConfig, mode: Mode, path: PathBuf) -> Result<String, St
                 let data = AlpacaVenue::connect_paper(creds, acfg, inst.clone(), nowhere, h.market.clone()).await?;
                 // Polled, not streamed: another session on these keys
                 // (the soak, another bot) may hold the one stream allowed.
-                let tasks = data.spawn_polled_market_data(Duration::from_secs(5));
+                let mut tasks = data.spawn_polled_market_data(Duration::from_secs(5));
                 let sim = stratwright_live::SimVenue::new(
                     stratwright_alpaca::capabilities(),
                     inst,
@@ -1079,6 +1079,9 @@ fn session(mut cfg: PaperConfig, mode: Mode, path: PathBuf) -> Result<String, St
                 // what it adopted, or the replayed ones on a restart.
                 .with_cash(Money(cfg.budget_usd));
                 let v = Arc::new(stratwright_live::DryRun::new(data.clone(), sim));
+                // What it works or holds that nobody streams, polled for
+                // its fills and marks alone.
+                tasks.push(v.spawn_venue_quotes(Duration::from_secs(5)));
                 drive(engine, v, data, tasks, h, inputs, clock, lc, cfg, path, mode, startup).await
             }
         }
