@@ -82,6 +82,35 @@ pub struct Limits {
     pub max_position_usd: Option<Decimal>,
     pub max_open_orders: Option<usize>,
     pub max_daily_loss_usd: Option<Decimal>,
+    /// The risk gate's price band: a fraction (`0.25` = 25 %) or `"none"`.
+    /// Not a paper cap, so any positive value is taken. Absent: the
+    /// engine's default.
+    pub price_band: Option<Band>,
+}
+
+/// `price_band`: a number, or `"none"` for no band.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(untagged)]
+pub enum Band {
+    Number(f64),
+    Text(String),
+}
+
+impl Band {
+    /// The band the engine takes: `None` for no band. A number is read as
+    /// its shortest decimal form, so `0.35` is exactly 0.35.
+    fn value(&self) -> Result<Option<Decimal>, String> {
+        let text = match self {
+            Self::Number(f) => f.to_string(),
+            Self::Text(w) if w.eq_ignore_ascii_case("none") => return Ok(None),
+            Self::Text(w) => w.clone(),
+        };
+        match text.parse::<Decimal>() {
+            Ok(f) if f > Decimal::ZERO => Ok(Some(f)),
+            Ok(f) => Err(format!("price_band {f}: must be positive")),
+            Err(_) => Err(format!("price_band {text:?}: a number or \"none\"")),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -114,6 +143,7 @@ pub struct Effective {
     pub position: Decimal,
     pub open_orders: usize,
     pub daily_loss: Decimal,
+    pub price_band: Option<Decimal>,
 }
 
 impl Limits {
@@ -128,6 +158,11 @@ impl Limits {
                 .max_open_orders
                 .map_or(MAX_OPEN_ORDERS, |v| v.min(MAX_OPEN_ORDERS)),
             daily_loss: cap(self.max_daily_loss_usd, MAX_DAILY_LOSS_USD),
+            price_band: match &self.price_band {
+                None => stratwright_engine::RiskLimits::default().price_band,
+                // `parse` refused a bad band.
+                Some(b) => b.value().unwrap_or(None),
+            },
         }
     }
 }
@@ -140,6 +175,9 @@ impl PaperConfig {
         }
         for e in &c.exerciser {
             check_exerciser(e)?;
+        }
+        if let Some(b) = &c.limits.price_band {
+            b.value()?;
         }
         Ok(c)
     }
@@ -235,8 +273,13 @@ pub fn hot_settings(cfg: &PaperConfig) -> Result<Vec<stratwright_core::ConfigCha
     let mut out = vec![ConfigChange {
         target: None,
         text: format!(
-            "max_order_notional={}\nmax_position_notional={}\nmax_open_orders_per_strategy={}\nmax_open_orders_total={}",
-            l.order, l.position, l.open_orders, l.open_orders
+            "max_order_notional={}\nmax_position_notional={}\nmax_open_orders_per_strategy={}\nmax_open_orders_total={}\nprice_band={}",
+            l.order,
+            l.position,
+            l.open_orders,
+            l.open_orders,
+            l.price_band
+                .map_or_else(|| "none".to_string(), |b| b.to_string())
         ),
     }];
     for (i, e) in cfg.exerciser.iter().enumerate() {
@@ -337,6 +380,7 @@ pub fn build_engine(cfg: &PaperConfig, seed: u64) -> Result<Engine, String> {
     ec.risk.max_position_notional = Some(Money(lim.position));
     ec.risk.max_open_orders_total = Some(lim.open_orders);
     ec.risk.max_open_orders_per_strategy = Some(lim.open_orders);
+    ec.risk.price_band = lim.price_band;
     let mut engine = Engine::new(ec, inst);
     for e in &cfg.exerciser {
         engine
@@ -882,6 +926,39 @@ every_minutes = 30
         assert_eq!(tight.order, Decimal::from(10));
         assert_eq!(tight.open_orders, 2);
         assert_eq!(tight.position, Decimal::from(MAX_POSITION_USD));
+    }
+
+    #[test]
+    fn price_bands_are_a_number_or_none_and_reload() {
+        let default = stratwright_engine::RiskLimits::default().price_band;
+        assert_eq!(cfg("").limits.effective().price_band, default);
+        let wide = cfg("[limits]\nprice_band = 0.35");
+        assert_eq!(
+            wide.limits.effective().price_band,
+            Some(Decimal::new(35, 2))
+        );
+        let off = cfg("[limits]\nprice_band = \"none\"");
+        assert_eq!(off.limits.effective().price_band, None);
+        for bad in ["0", "-0.1", "\"wide\""] {
+            let text = format!(
+                "journal = \"x.jsonl\"\nseed = 1\nbudget_usd = 1000\n[limits]\nprice_band = {bad}\n[[exerciser]]\nsymbol = \"BTC/USD\"\nqty = \"0.0001\"\nevery_minutes = 30\n"
+            );
+            let err = PaperConfig::parse(&text).unwrap_err();
+            assert!(err.contains("price_band"), "{bad}: {err}");
+        }
+        // The engine takes it, at start and on reload.
+        assert_eq!(build_engine(&off, 1).unwrap().risk().price_band, None);
+        let changed = reload_changes(&wide, &off).unwrap();
+        assert_eq!(changed.len(), 1);
+        assert!(
+            changed[0].text.contains("price_band=none"),
+            "{:?}",
+            changed[0]
+        );
+        let back = stratwright_engine::RiskLimits::default()
+            .with_changes(&hot_settings(&wide).unwrap()[0])
+            .unwrap();
+        assert_eq!(back.price_band, Some(Decimal::new(35, 2)));
     }
 
     #[test]

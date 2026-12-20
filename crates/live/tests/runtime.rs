@@ -438,6 +438,12 @@ async fn the_daily_loss_limit_halts() {
     let s = task.await.unwrap().unwrap();
     let why = s.halted.expect("halted");
     assert!(why.starts_with("daily loss"), "{why}");
+    assert_eq!(
+        s.final_engine.halt_kind(),
+        Some(stratwright_engine::HaltKind::Automatic)
+    );
+    let records = journal::read(&path).unwrap();
+    assert!(records.iter().any(|r| matches!(r, journal::Record::In { input: journal::Input::AutoHalt(w), .. } if w.starts_with("daily loss"))));
 }
 
 #[tokio::test(start_paused = true)]
@@ -555,6 +561,11 @@ async fn reconciliation_ignores_foreign_state_and_halts_on_a_real_gap() {
     assert_eq!(s.reconcile.orphans, 0, "the other bot's order is not ours");
     let why = s.halted.expect("halted");
     assert!(why.contains("engine 2, venue 1"), "{why}");
+    assert_eq!(
+        s.final_engine.halt_kind(),
+        Some(stratwright_engine::HaltKind::Automatic),
+        "a reconcile mismatch halts automatically"
+    );
 }
 
 #[test]
@@ -632,6 +643,10 @@ async fn a_silent_feed_halts_while_data_is_expected() {
     .await;
     let why = s.summary.halted.expect("a silent feed must halt");
     assert!(why.contains("market data stale"), "{why}");
+    assert_eq!(
+        s.summary.final_engine.halt_kind(),
+        Some(stratwright_engine::HaltKind::Automatic)
+    );
     // The same silence with the market closed is expected: no halt.
     let s = session_with(
         &dir.path().join("b.jsonl"),
@@ -690,4 +705,101 @@ async fn a_config_change_is_journaled_and_replays() {
     let mut fresh = engine(3, dec!(1));
     let rep = journal::replay(&mut fresh, SEED, &records).unwrap();
     assert_eq!(rep.first_mismatch, None);
+}
+
+/// Opens one share a second for `opens` seconds, then closes one a second.
+struct Flipper {
+    n: usize,
+    opens: usize,
+}
+
+impl Strategy for Flipper {
+    fn name(&self) -> &str {
+        "flipper"
+    }
+    fn on_start(&mut self, ctx: &mut Ctx<'_>) {
+        ctx.subscribe(SPY);
+        ctx.schedule(ctx.now().saturating_add(Duration::from_secs(1)), 0);
+    }
+    fn on_event(&mut self, ev: &Event, ctx: &mut Ctx<'_>) {
+        if let EventKind::Timer(_) = ev.kind {
+            self.n += 1;
+            let intent = if self.n <= self.opens {
+                stratwright_core::PositionIntent::BuyToOpen
+            } else {
+                stratwright_core::PositionIntent::SellToClose
+            };
+            ctx.submit(
+                OrderIntent {
+                    sym: SPY,
+                    side: Side::Buy,
+                    qty: Qty(dec!(1)),
+                    kind: OrderKind::Market,
+                    tif: TimeInForce::Day,
+                    extended_hours: false,
+                    position_intent: None,
+                }
+                .with_position_intent(intent),
+            );
+            ctx.schedule(ctx.now().saturating_add(Duration::from_secs(1)), 0);
+        }
+    }
+}
+
+fn flipper(opens: usize) -> Engine {
+    let mut inst = Instruments::new();
+    inst.intern(Instrument::with_defaults(InstrumentId::equity("SPY")));
+    let mut cfg = EngineConfig::new(VenueCapabilities::permissive(), Money(dec!(10000)));
+    cfg.seed = SEED;
+    let mut e = Engine::new(cfg, inst);
+    e.add_strategy(Box::new(Flipper { n: 0, opens })).unwrap();
+    e
+}
+
+/// An automatic halt (here the watchdog's) stops new positions but lets
+/// closes out, and replays as such; the operator's kill switch stops both.
+#[tokio::test(start_paused = true)]
+async fn automatic_halts_let_closes_out_and_the_kill_switch_does_not() {
+    for operator in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.jsonl");
+        // Opens at 1, 2, 3 s; halted at 2.5 s; closes from 4 s.
+        let s = session(
+            &path,
+            flipper(3),
+            vec![],
+            |_| {},
+            |h| {
+                let h = h.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(2500)).await;
+                    if operator {
+                        h.kill("operator");
+                    } else {
+                        h.halt_automatic("watchdog: stuck");
+                    }
+                });
+            },
+            8,
+        )
+        .await;
+        let e = &s.summary.final_engine;
+        let records = journal::read(&path).unwrap();
+        let mut fresh = flipper(3);
+        let rep = journal::replay(&mut fresh, SEED, &records).unwrap();
+        assert_eq!(rep.first_mismatch, None);
+        assert_eq!(fresh.halt_kind(), e.halt_kind());
+        if operator {
+            // The opens at 1 and 2 s; nothing after.
+            assert_eq!(s.venue.book.lock().unwrap().submits, 2);
+            assert_eq!(e.halt_kind(), Some(stratwright_engine::HaltKind::Operator));
+        } else {
+            // The opens at 1 and 2 s and the closes of both at 4 and 5 s;
+            // the open at 3 s and the closes after 5 s are refused.
+            assert_eq!(s.venue.book.lock().unwrap().submits, 4);
+            assert_eq!(e.ledger().qty(SPY), Qty::ZERO);
+            assert_eq!(e.halt_kind(), Some(stratwright_engine::HaltKind::Automatic));
+            assert!(records.iter().any(|r| matches!(r, journal::Record::In { input: journal::Input::AutoHalt(w), .. } if w.starts_with("watchdog"))));
+        }
+    }
 }

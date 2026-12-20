@@ -21,6 +21,6 @@ mod risk;
 mod strategy;
 
 pub use cache::MarketCache;
-pub use engine::{Engine, EngineConfig, EngineError, Stats};
+pub use engine::{Engine, EngineConfig, EngineError, HaltKind, Stats};
 pub use risk::{RiskLimits, RiskReject};
 pub use strategy::{Ctx, Strategy};

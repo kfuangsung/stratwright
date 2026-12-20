@@ -24,6 +24,26 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
   holds `QuoteAt { quote, ts }`, with `QuoteAt::age_secs`. Live, `ts` is
   Alpaca's quote time; in backtests, when SimBroker received the quote.
 - `bsm::Greeks::rho`, `ChainQuote::new` and `ChainQuote::mid`.
+- **Automatic halts let closes out; the kill switch does not.** Halts
+  have a kind (`HaltKind`):
+  - `Automatic`: the daily loss limit, a dead feed, a reconcile mismatch,
+    the watchdog, and the engine's own halts (an overfill, an
+    internal-event runaway). New orders are refused, except closes that
+    pass the reduce-only check and their replaces.
+  - `Operator`: the kill switch. Nothing new goes out, closes included.
+    An automatic halt never softens it.
+
+  `Engine::halt_automatic`, `Engine::halt_kind`, `Handles::halt_automatic`
+  and `Control::AutoHalt` are new. `Engine::halt` and `Handles::kill` stay
+  the operator's. Journals record `AutoHalt` inputs; older journals replay
+  their halts as they ran.
+- **Reducing closes skip the caps.** A close that passes the reduce-only
+  check, and its replaces, skips the notional caps, price band,
+  open-order counts, cash check and reference-price need, halted or not.
+  The capability, intent and opposing-order checks still apply, and so
+  does the Alpaca paper guard.
+- `paper`: `[limits] price_band` takes a fraction or `"none"`, and
+  reloads live. `Engine::risk` shows the limits in force.
 - **Open and close intents.** `OrderIntent::position_intent` and
   `ComboLeg::position_intent` (`PositionIntent`: buy/sell to open/close)
   say whether an order opens or closes. `OrderIntent::with_position_intent`

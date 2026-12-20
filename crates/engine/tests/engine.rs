@@ -398,6 +398,11 @@ fn halt_refuses_new_orders_and_overfill_halts() {
     );
     assert!(e.halted().is_some());
     assert_eq!(
+        e.halt_kind(),
+        Some(stratwright_engine::HaltKind::Automatic),
+        "the engine's own halts are automatic"
+    );
+    assert_eq!(
         e.ledger().qty(SPY),
         Qty::ZERO,
         "the overfill was not booked"
@@ -1569,4 +1574,76 @@ fn fills_after_an_account_reply_add_to_it() {
         err.contains("close of 4 exceeds the account's position of 3"),
         "{err}"
     );
+}
+
+/// A close that only reduces goes out through an automatic halt and past
+/// the caps, band, counts and cash check, and so do its replaces; nothing
+/// else does. The operator's kill switch stops closes too, and an automatic
+/// halt never softens it.
+#[test]
+fn automatic_halts_let_reducing_closes_through_and_the_kill_switch_does_not() {
+    use stratwright_core::{ConfigChange, PositionIntent::*};
+    use stratwright_engine::HaltKind;
+    let (s, a) = driver("a");
+    let mut e = engine_with(config(), vec![s]);
+    let now = &mut 0;
+    let long = act(&mut e, now, &a, order(intent(dec!(10), BuyToOpen))).unwrap();
+    step(&mut e, now, order_ev(long, fill(dec!(10), dec!(100))));
+    // Caps no order of this size passes; a 1 % band; one open order.
+    step(
+        &mut e,
+        now,
+        EventKind::Config(ConfigChange {
+            target: None,
+            text: "max_order_notional=50\nmax_position_notional=50\nmax_open_orders_per_strategy=1\nmax_open_orders_total=1\nprice_band=0.01\nmin_cash_buffer=1000000".into(),
+        }),
+    );
+    let at = |q: Decimal, px: Decimal, pi| {
+        OrderIntent {
+            kind: OrderKind::Limit { limit: Price(px) },
+            ..limit_buy(SPY, q, px)
+        }
+        .with_position_intent(pi)
+    };
+    let err = act(&mut e, now, &a, order(at(dec!(1), dec!(100), BuyToOpen))).unwrap_err();
+    assert!(err.contains("order notional"), "{err}");
+    // Not halted: a close passes the caps and the band.
+    let c1 = act(&mut e, now, &a, order(at(dec!(4), dec!(90), SellToClose))).unwrap();
+    step(&mut e, now, order_ev(c1, OrderUpdate::Accepted));
+
+    e.halt_automatic("daily loss");
+    assert_eq!(e.halt_kind(), Some(HaltKind::Automatic));
+    let err = act(&mut e, now, &a, order(at(dec!(1), dec!(100), BuyToOpen))).unwrap_err();
+    assert!(err.contains("trading halted: daily loss"), "{err}");
+    let plain = OrderIntent {
+        side: Side::Sell,
+        ..limit_buy(SPY, dec!(1), dec!(100))
+    };
+    let err = act(&mut e, now, &a, order(plain)).unwrap_err();
+    assert!(
+        err.contains("trading halted"),
+        "no intent, no bypass: {err}"
+    );
+    // A second close passes the one-open-order count; a replace passes too.
+    act(&mut e, now, &a, order(at(dec!(5), dec!(91), SellToClose))).unwrap();
+    let px = OrderKind::Limit {
+        limit: Price(dec!(89)),
+    };
+    act(
+        &mut e,
+        now,
+        &a,
+        Box::new(move |ctx| ctx.replace(c1, Qty(dec!(5)), px)),
+    )
+    .unwrap();
+    // Still only reducing: 5 + 5 open, a third would cross zero.
+    let err = act(&mut e, now, &a, order(at(dec!(1), dec!(90), SellToClose))).unwrap_err();
+    assert!(err.contains("close of 11 exceeds"), "{err}");
+
+    e.halt("operator");
+    assert_eq!(e.halt_kind(), Some(HaltKind::Operator));
+    e.halt_automatic("stale feed");
+    assert_eq!(e.halted(), Some("operator"), "never softened");
+    let err = act(&mut e, now, &a, order(at(dec!(1), dec!(90), SellToClose))).unwrap_err();
+    assert!(err.contains("trading halted: operator"), "{err}");
 }

@@ -27,7 +27,7 @@ use stratwright_core::{
     ClientOrderId, Command, DataEvent, DataPayload, EventKind, LogLevel, Money, Price, Quote,
     StrategyId, SymbolId, Timestamp,
 };
-use stratwright_engine::{Engine, EngineError, Stats};
+use stratwright_engine::{Engine, EngineError, HaltKind, Stats};
 use tokio::{
     sync::{Notify, mpsc},
     task::JoinHandle,
@@ -84,8 +84,12 @@ impl LiveConfig {
 
 #[derive(Debug, Clone)]
 pub enum Control {
-    /// Stop new orders; cancels still go out. Journaled.
+    /// The operator's kill switch: stop new orders, closes included;
+    /// cancels still go out. Journaled.
     Halt(String),
+    /// An automatic halt: stop new orders except closes that only reduce.
+    /// Journaled.
+    AutoHalt(String),
     /// Run `on_stop`, flush, and return. Open orders stay open.
     Stop,
     Reconcile(Snapshot),
@@ -160,6 +164,12 @@ impl Handles {
     pub fn kill(&self, reason: impl Into<String>) {
         self.kill_flag.store(true, Relaxed);
         let _ = self.ctrl.try_send(Control::Halt(reason.into()));
+    }
+
+    /// An automatic halt (see [`Control::AutoHalt`]): closes that only
+    /// reduce still go out. It never softens the kill switch.
+    pub fn halt_automatic(&self, reason: impl Into<String>) {
+        let _ = self.ctrl.try_send(Control::AutoHalt(reason.into()));
     }
 
     pub async fn stop(&self) {
@@ -434,7 +444,7 @@ impl<V: Venue> Core<V> {
         }
         if let Some(why) = dead {
             self.health.stale_halts.fetch_add(1, Relaxed);
-            self.halt(clock, why)?;
+            self.halt_automatic(clock, why)?;
         }
         Ok(())
     }
@@ -468,17 +478,27 @@ impl<V: Venue> Core<V> {
         let loss = first - eq;
         if loss > max {
             let why = format!("daily loss {} exceeds {}", loss.0, max.0);
-            self.halt(clock, why)?;
+            self.halt_automatic(clock, why)?;
         }
         Ok(())
     }
 
+    /// The operator's kill switch; it replaces an automatic halt.
     fn halt(&mut self, clock: &Clock, why: String) -> Result<(), LiveError> {
-        if self.engine.halted().is_some() {
+        if self.engine.halt_kind() == Some(HaltKind::Operator) {
             return Ok(());
         }
         self.health.halted.store(true, Relaxed);
         self.input(clock, Input::Halt(why))
+    }
+
+    /// An automatic halt; nothing to do if any halt is on.
+    fn halt_automatic(&mut self, clock: &Clock, why: String) -> Result<(), LiveError> {
+        if self.engine.halted().is_some() {
+            return Ok(());
+        }
+        self.health.halted.store(true, Relaxed);
+        self.input(clock, Input::AutoHalt(why))
     }
 }
 
@@ -700,7 +720,7 @@ pub async fn run<V: Venue>(
         }));
     stale_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        if kill_flag.load(Relaxed) && core.engine.halted().is_none() {
+        if kill_flag.load(Relaxed) && core.engine.halt_kind() != Some(HaltKind::Operator) {
             core.halt(&clock, "kill switch".into())?;
         }
         let due = core.engine.next_timer_at();
@@ -709,6 +729,7 @@ pub async fn run<V: Venue>(
             biased;
             c = inputs.ctrl.recv() => match c {
                 Some(Control::Halt(why)) => core.halt(&clock, why)?,
+                Some(Control::AutoHalt(why)) => core.halt_automatic(&clock, why)?,
                 Some(Control::Reconcile(snap)) => {
                     let out = core.recon.check(&core.engine, &snap);
                     for cid in out.resync {
@@ -716,7 +737,7 @@ pub async fn run<V: Venue>(
                         let _ = core.exec.send(ExecMsg::Resync(cid, why));
                     }
                     if let Some(why) = out.halt {
-                        core.halt(&clock, why)?;
+                        core.halt_automatic(&clock, why)?;
                     }
                 }
                 Some(Control::Stop) | None => break,
@@ -779,9 +800,10 @@ pub async fn run<V: Venue>(
     })
 }
 
-/// Sets the kill switch when one engine step runs longer than `max_busy`
-/// (a strategy stuck in a loop). The step itself cannot be interrupted;
-/// the switch stops new orders at the execution actor meanwhile.
+/// Halts automatically when one engine step runs longer than `max_busy`
+/// (a strategy stuck in a loop). The step itself cannot be interrupted, and
+/// a stuck step sends nothing; once it ends, only closes that reduce go
+/// out.
 pub fn spawn_watchdog(handles: Handles, clock: Clock, max_busy: Duration) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(1).min(max_busy));
@@ -789,8 +811,32 @@ pub fn spawn_watchdog(handles: Handles, clock: Clock, max_busy: Duration) -> Joi
             tick.tick().await;
             let since = handles.health.busy_since_ns.load(Relaxed);
             if since != 0 && clock.now().as_nanos() - since > max_busy.as_nanos() as i64 {
-                handles.kill(format!("watchdog: one engine step ran over {max_busy:?}"));
+                handles.halt_automatic(format!("watchdog: one engine step ran over {max_busy:?}"));
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stuck step halts automatically: closes can still go out once it
+    /// ends, and the kill switch stays off.
+    #[tokio::test]
+    async fn the_watchdog_halts_automatically_not_by_the_kill_switch() {
+        let lc = LiveConfig::new(0, std::env::temp_dir().join("unused.jsonl"));
+        let (h, mut inputs) = channels(&lc);
+        let clock = Clock::starting_at(Timestamp::from_secs(1_800_000_000));
+        let stuck_since = clock.now().as_nanos() - 10_000_000_000;
+        h.health.busy_since_ns.store(stuck_since, Relaxed);
+        let dog = spawn_watchdog(h.clone(), clock, Duration::from_millis(100));
+        let got = timeout(Duration::from_secs(5), inputs.ctrl.recv()).await;
+        dog.abort();
+        match got {
+            Ok(Some(Control::AutoHalt(why))) => assert!(why.starts_with("watchdog"), "{why}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(!h.kill_flag.load(Relaxed));
+    }
 }

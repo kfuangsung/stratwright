@@ -43,8 +43,13 @@ pub enum Input {
     Config(ConfigChange),
     /// Fire every timer due up to and including the stamp.
     Advance,
-    /// The kill switch, the daily loss limit or an operator: no new orders.
+    /// The operator's kill switch: no new orders, closes included.
+    /// (Journals from before automatic halts existed record every halt
+    /// this way, and replay them as they ran.)
     Halt(String),
+    /// An automatic halt (a loss limit, a dead feed, a reconcile mismatch,
+    /// a stuck step): no new orders but closes that only reduce.
+    AutoHalt(String),
 }
 
 impl Input {
@@ -67,7 +72,8 @@ impl Input {
         })
     }
 
-    /// The engine event this input delivers; `None` for `Advance` and `Halt`.
+    /// The engine event this input delivers; `None` for `Advance` and the
+    /// halts.
     pub fn event_kind(&self) -> Option<EventKind> {
         Some(match self {
             Self::Session(s) => EventKind::Session(*s),
@@ -82,7 +88,7 @@ impl Input {
                 req: *req,
                 payload: Arc::new(payload.clone()),
             }),
-            Self::Advance | Self::Halt(_) => return None,
+            Self::Advance | Self::Halt(_) | Self::AutoHalt(_) => return None,
         })
     }
 }
@@ -148,6 +154,11 @@ pub fn apply(
         Input::Halt(reason) => {
             let cmds = engine.advance_to(ts)?.to_vec();
             engine.halt(reason.clone());
+            Ok(cmds)
+        }
+        Input::AutoHalt(reason) => {
+            let cmds = engine.advance_to(ts)?.to_vec();
+            engine.halt_automatic(reason.clone());
             Ok(cmds)
         }
         _ => {

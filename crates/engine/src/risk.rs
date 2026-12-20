@@ -11,7 +11,7 @@ use stratwright_core::{
 };
 
 use crate::cache::{MarketCache, to_price};
-use crate::engine::Book;
+use crate::engine::{Book, HaltKind};
 
 /// Limits the gate enforces. `None` means "no limit". Defaults live here and
 /// only here.
@@ -175,7 +175,7 @@ impl fmt::Display for RiskReject {
 pub(crate) struct RiskInput<'a> {
     pub limits: &'a RiskLimits,
     pub caps: &'a VenueCapabilities,
-    pub halted: Option<&'a str>,
+    pub halted: Option<(HaltKind, &'a str)>,
     pub instruments: &'a Instruments,
     pub ledger: &'a Ledger,
     pub book: &'a Book,
@@ -253,6 +253,18 @@ fn check_close(input: &RiskInput<'_>, o: &OrderIntent) -> Result<(), RiskReject>
     Ok(())
 }
 
+/// An open order on the same symbol and the other side, the one being
+/// replaced excepted.
+fn opposing(input: &RiskInput<'_>, o: &OrderIntent) -> Option<ClientOrderId> {
+    input
+        .book
+        .open_orders()
+        .find(|x| {
+            Some(x.cid) != input.replacing && x.intent.sym == o.sym && x.intent.side != o.side
+        })
+        .map(|x| x.cid)
+}
+
 pub(crate) fn check(input: &RiskInput<'_>, o: &OrderIntent) -> Result<(), RiskReject> {
     let RiskInput {
         limits,
@@ -265,7 +277,7 @@ pub(crate) fn check(input: &RiskInput<'_>, o: &OrderIntent) -> Result<(), RiskRe
         strategy,
         replacing,
     } = *input;
-    if let Some(why) = halted {
+    if let Some((HaltKind::Operator, why)) = halted {
         return Err(RiskReject::Halted(why.to_string()));
     }
     let inst = instruments
@@ -280,8 +292,18 @@ pub(crate) fn check(input: &RiskInput<'_>, o: &OrderIntent) -> Result<(), RiskRe
             });
         }
         if intent.is_close() {
+            // A close that only reduces goes out through automatic halts
+            // and past the caps, band, counts and cash check: it can only
+            // take risk off. The venue still refuses a wash trade.
             check_close(input, o)?;
+            return match opposing(input, o) {
+                Some(cid) => Err(RiskReject::OpposingOrder(cid)),
+                None => Ok(()),
+            };
         }
+    }
+    if let Some((_, why)) = halted {
+        return Err(RiskReject::Halted(why.to_string()));
     }
 
     let px = reference_price(o, cache).ok_or(RiskReject::NoReferencePrice)?;
@@ -309,8 +331,8 @@ pub(crate) fn check(input: &RiskInput<'_>, o: &OrderIntent) -> Result<(), RiskRe
     // Open orders, excluding the one being replaced.
     let open = || book.open_orders().filter(|x| Some(x.cid) != replacing);
 
-    if let Some(x) = open().find(|x| x.intent.sym == o.sym && x.intent.side != o.side) {
-        return Err(RiskReject::OpposingOrder(x.cid));
+    if let Some(cid) = opposing(input, o) {
+        return Err(RiskReject::OpposingOrder(cid));
     }
 
     if let Some(max) = limits.max_open_orders_per_strategy {
