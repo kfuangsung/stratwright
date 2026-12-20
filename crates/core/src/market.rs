@@ -21,6 +21,44 @@ pub struct Bar {
     pub volume: f64,
 }
 
+/// How bar prices are adjusted for corporate actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(
+    feature = "serde",
+    derive(serde::Serialize, serde::Deserialize),
+    serde(rename_all = "lowercase")
+)]
+pub enum Adjustment {
+    /// As traded.
+    Raw,
+    /// Splits applied back in time.
+    Split,
+    /// Splits and dividends applied back in time.
+    All,
+}
+
+impl Adjustment {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Adjustment::Raw => "raw",
+            Adjustment::Split => "split",
+            Adjustment::All => "all",
+        }
+    }
+}
+
+impl std::str::FromStr for Adjustment {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "raw" => Ok(Adjustment::Raw),
+            "split" => Ok(Adjustment::Split),
+            "all" => Ok(Adjustment::All),
+            _ => Err(format!("adjustment {s:?}: expected raw, split or all")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Quote {

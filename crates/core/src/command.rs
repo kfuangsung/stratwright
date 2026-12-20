@@ -127,12 +127,20 @@ impl From<String> for Field {
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum DataRequest {
-    /// Completed bars of `timeframe_secs` for `[start, end)`.
+    /// Completed bars of `timeframe_secs` for `[start, end)`, adjusted
+    /// for corporate actions as `adjustment` says, or as the venue is
+    /// configured to when `None`. (Crypto has no corporate actions: its
+    /// bars are as traded, whatever is asked.)
     Bars {
         sym: SymbolId,
         timeframe_secs: u32,
         start: Timestamp,
         end: Timestamp,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        adjustment: Option<crate::Adjustment>,
     },
     /// The latest quotes for these symbols, without subscribing.
     Quotes { syms: Vec<SymbolId> },

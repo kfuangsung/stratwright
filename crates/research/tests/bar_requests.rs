@@ -31,6 +31,7 @@ impl Strategy for Asker {
             timeframe_secs: 3600,
             start: self.from,
             end: Timestamp::from_secs(4_000_000_000),
+            adjustment: None,
         });
     }
     fn on_event(&mut self, ev: &Event, ctx: &mut Ctx<'_>) {
@@ -43,6 +44,7 @@ impl Strategy for Asker {
                         .ts
                         .saturating_sub(std::time::Duration::from_secs(5 * 3600)),
                     end: Timestamp::from_secs(4_000_000_000),
+                    adjustment: None,
                 });
             }
             EventKind::Data(d) => {
@@ -230,4 +232,73 @@ weight = 0.1
         let stopped = stopped.expect("on_stop ran");
         assert!(stopped < until, "{stopped}");
     }
+}
+
+/// A request names its adjustment: the store's files for it are read, the
+/// run's when it names none, and one never downloaded is said to be
+/// missing. Days read are kept per adjustment, never mixed.
+#[test]
+fn a_request_reads_the_store_as_adjusted_as_it_asks() {
+    use stratwright_core::{InstrumentId, Instruments};
+    use stratwright_research::backtest::{History, StoreBars};
+    use stratwright_sim::DataProvider;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::new(dir.path());
+    let t0 = midnight(Date::constant(2025, 1, 1)).as_nanos() / 1_000_000_000;
+    let rows = |px: f64| -> Vec<BarRow> {
+        (1..=3i64)
+            .map(|h| BarRow {
+                ts: Timestamp::from_secs(t0 + h * 3600),
+                span_secs: 3600,
+                open: px,
+                high: px,
+                low: px,
+                close: px,
+                volume: 1.0,
+            })
+            .collect()
+    };
+    let d = Date::constant(2025, 1, 1);
+    for (adj, px) in [(Adjustment::Raw, 200.0), (Adjustment::Split, 100.0)] {
+        store
+            .write_bars("alpaca", "SPY", 3600, adj, d, &rows(px))
+            .unwrap();
+    }
+    let mut inst = Instruments::new();
+    let spy = inst.intern(stratwright_core::Instrument::with_defaults(
+        InstrumentId::equity("SPY"),
+    ));
+    let mut bars = StoreBars::new(History {
+        store,
+        venue: "alpaca".into(),
+        adjustment: Adjustment::Raw,
+    });
+    let now = Timestamp::from_secs(t0 + 4 * 3600);
+    let mut ask = |adjustment| {
+        let req = DataRequest::Bars {
+            sym: spy,
+            timeframe_secs: 3600,
+            start: Timestamp::from_secs(t0),
+            end: now,
+            adjustment,
+        };
+        match bars.answer(now, &req, &inst).unwrap() {
+            DataPayload::Bars(b) => Ok(b.iter().map(|(_, b)| b.close).collect::<Vec<_>>()),
+            DataPayload::Error(e) => Err(e),
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(ask(None), Ok(vec![200.0; 3]), "the run's: raw");
+    assert_eq!(ask(Some(Adjustment::Split)), Ok(vec![100.0; 3]));
+    assert_eq!(ask(Some(Adjustment::Raw)), Ok(vec![200.0; 3]));
+    assert_eq!(
+        ask(None),
+        Ok(vec![200.0; 3]),
+        "kept apart from the split days"
+    );
+    let e = ask(Some(Adjustment::All)).unwrap_err();
+    assert!(
+        e.contains("SPY 3600s all bars for 2025-01-01 are not in the store"),
+        "{e}"
+    );
 }

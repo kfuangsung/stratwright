@@ -143,9 +143,10 @@ pub struct AdapterConfig {
     /// requests (quotes, bars, chains) go there, even with `market_data`
     /// off; it starts no stream.
     pub data_url: Option<String>,
-    /// Price adjustment for equity bar requests (`Ctx::request(Bars)`).
-    /// Never defaulted (ADR-0005): `None` refuses equity bar requests.
-    /// Crypto bars have no adjustment.
+    /// Price adjustment for equity bar requests (`Ctx::request(Bars)`)
+    /// that name none themselves. Never defaulted (ADR-0005): with `None`,
+    /// a request that names none is refused. Crypto bars have no
+    /// adjustment.
     pub bar_adjustment: Option<stratwright_data::Adjustment>,
 }
 
@@ -1136,6 +1137,7 @@ impl AlpacaVenue {
         span_secs: u32,
         start: Timestamp,
         end: Timestamp,
+        adjustment: Option<stratwright_data::Adjustment>,
     ) -> DataPayload {
         let Some(inst) = self.lock().instruments.get(sym).cloned() else {
             return DataPayload::Error("unknown instrument".into());
@@ -1178,9 +1180,10 @@ impl AlpacaVenue {
                 let Some(c) = &self.stocks else {
                     return DataPayload::Error("market data is off".into());
                 };
-                let Some(adj) = self.cfg.bar_adjustment else {
+                let Some(adj) = adjustment.or(self.cfg.bar_adjustment) else {
                     return DataPayload::Error(
-                        "equity bar requests need bar_adjustment in the config (raw, split or all)"
+                        "equity bar requests need an adjustment: in the request, or bar_adjustment \
+                         in the config (raw, split or all)"
                             .into(),
                     );
                 };
@@ -1553,9 +1556,12 @@ impl Venue for AlpacaVenue {
             timeframe_secs,
             start,
             end,
+            adjustment,
         } = req
         {
-            return self.bars(*sym, *timeframe_secs, *start, *end).await;
+            return self
+                .bars(*sym, *timeframe_secs, *start, *end, *adjustment)
+                .await;
         }
         let DataRequest::Quotes { syms } = req else {
             return DataPayload::Error("unsupported request".into());

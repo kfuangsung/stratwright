@@ -201,6 +201,7 @@ fn bar_requests_match_the_store_and_never_show_a_forming_bar() {
             timeframe_secs: span,
             start: now.saturating_sub(back),
             end: now.saturating_add(day),
+            adjustment: None,
         };
         (
             v.answer(&ask(btc, 3600, hour * 12)).await,

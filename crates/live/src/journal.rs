@@ -1046,6 +1046,39 @@ mod tests {
         assert_eq!(serde_json::to_value(&rec).unwrap(), old_chain);
     }
 
+    #[test]
+    fn bar_requests_journal_their_adjustment_only_when_they_name_one() {
+        let out = |adjustment| Record::Out {
+            cmds: vec![Command::Request {
+                strategy: stratwright_core::StrategyId(0),
+                req: RequestId(4),
+                request: stratwright_core::DataRequest::Bars {
+                    sym: SymbolId(1),
+                    timeframe_secs: 60,
+                    start: Timestamp::from_secs(1_800_000_000),
+                    end: Timestamp::from_secs(1_800_000_600),
+                    adjustment,
+                },
+            }],
+        };
+        // None: as journaled before requests had one.
+        let old = serde_json::to_string(&out(None)).unwrap();
+        assert!(!old.contains("adjustment"), "{old}");
+        assert_eq!(serde_json::from_str::<Record>(&old).unwrap(), out(None));
+        for (a, text) in [
+            (stratwright_core::Adjustment::Raw, "raw"),
+            (stratwright_core::Adjustment::Split, "split"),
+            (stratwright_core::Adjustment::All, "all"),
+        ] {
+            let line = serde_json::to_string(&out(Some(a))).unwrap();
+            assert!(
+                line.contains(&format!("\"adjustment\":\"{text}\"")),
+                "{line}"
+            );
+            assert_eq!(serde_json::from_str::<Record>(&line).unwrap(), out(Some(a)));
+        }
+    }
+
     proptest::proptest! {
         /// Any finite market data reads back bit for bit: a replay must see
         /// the numbers the live run saw.
