@@ -251,9 +251,13 @@ pub struct Limits {
     /// Not a paper cap, so any positive value is taken. Absent: the
     /// engine's default.
     pub price_band: Option<Band>,
+    /// How old, in seconds, a quote, trade or bar may be for the price band
+    /// to measure from it, or `"none"` for any age. Absent: the engine's
+    /// default.
+    pub band_max_age_seconds: Option<Band>,
 }
 
-/// `price_band`: a number, or `"none"` for no band.
+/// `price_band` or `band_max_age_seconds`: a number, or `"none"`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
 pub enum Band {
@@ -262,18 +266,40 @@ pub enum Band {
 }
 
 impl Band {
-    /// The band the engine takes: `None` for no band. A number is read as
-    /// its shortest decimal form, so `0.35` is exactly 0.35.
+    /// The band the engine takes: `None` for no band.
     fn value(&self) -> Result<Option<Decimal>, String> {
+        self.number("price_band", |f| f > Decimal::ZERO, "positive")
+    }
+
+    /// The band's age limit the engine takes: `None` for any age.
+    fn age(&self) -> Result<Option<Duration>, String> {
+        let ns = Decimal::from(1_000_000_000u64);
+        let secs = self.number(
+            "band_max_age_seconds",
+            |f| f.checked_mul(ns).is_some_and(|n| u64::try_from(n).is_ok()),
+            "zero or more, under 2^64 ns",
+        )?;
+        // The test passed: whole nanoseconds that fit.
+        Ok(secs.map(|f| Duration::from_nanos(u64::try_from((f * ns).trunc()).unwrap_or(0))))
+    }
+
+    /// `None` for `"none"`; else the number, which `ok` must take. A number
+    /// is read as its shortest decimal form, so `0.35` is exactly 0.35.
+    fn number(
+        &self,
+        key: &str,
+        ok: impl Fn(Decimal) -> bool,
+        must: &str,
+    ) -> Result<Option<Decimal>, String> {
         let text = match self {
             Self::Number(f) => f.to_string(),
             Self::Text(w) if w.eq_ignore_ascii_case("none") => return Ok(None),
             Self::Text(w) => w.clone(),
         };
         match text.parse::<Decimal>() {
-            Ok(f) if f > Decimal::ZERO => Ok(Some(f)),
-            Ok(f) => Err(format!("price_band {f}: must be positive")),
-            Err(_) => Err(format!("price_band {text:?}: a number or \"none\"")),
+            Ok(f) if ok(f) => Ok(Some(f)),
+            Ok(f) => Err(format!("{key} {f}: must be {must}")),
+            Err(_) => Err(format!("{key} {text:?}: a number or \"none\"")),
         }
     }
 }
@@ -309,6 +335,7 @@ pub struct Effective {
     pub open_orders: usize,
     pub daily_loss: Decimal,
     pub price_band: Option<Decimal>,
+    pub band_max_age: Option<Duration>,
 }
 
 impl Limits {
@@ -332,6 +359,10 @@ impl Limits {
                 // `parse` refused a bad band.
                 Some(b) => b.value().unwrap_or(None),
             },
+            band_max_age: match &self.band_max_age_seconds {
+                None => stratwright_engine::RiskLimits::default().band_max_age,
+                Some(a) => a.age().unwrap_or(None),
+            },
         }
     }
 }
@@ -347,6 +378,9 @@ impl PaperConfig {
         }
         if let Some(b) = &c.limits.price_band {
             b.value()?;
+        }
+        if let Some(a) = &c.limits.band_max_age_seconds {
+            a.age()?;
         }
         Ok(c)
     }
@@ -442,13 +476,19 @@ pub fn hot_settings(cfg: &PaperConfig) -> Result<Vec<stratwright_core::ConfigCha
     let mut out = vec![ConfigChange {
         target: None,
         text: format!(
-            "max_order_notional={}\nmax_position_notional={}\nmax_open_orders_per_strategy={}\nmax_open_orders_total={}\nprice_band={}",
+            "max_order_notional={}\nmax_position_notional={}\nmax_open_orders_per_strategy={}\nmax_open_orders_total={}\nprice_band={}\nband_max_age={}",
             l.order,
             l.position,
             l.open_orders,
             l.open_orders,
             l.price_band
-                .map_or_else(|| "none".to_string(), |b| b.to_string())
+                .map_or_else(|| "none".to_string(), |b| b.to_string()),
+            l.band_max_age.map_or_else(
+                || "none".to_string(),
+                |a| (Decimal::from(a.as_nanos() as u64) / Decimal::from(1_000_000_000u64))
+                    .normalize()
+                    .to_string()
+            )
         ),
     }];
     for (i, e) in cfg.exerciser.iter().enumerate() {
@@ -553,6 +593,7 @@ pub fn build_engine(cfg: &PaperConfig, seed: u64) -> Result<Engine, String> {
     ec.risk.max_open_orders_total = Some(lim.open_orders);
     ec.risk.max_open_orders_per_strategy = Some(lim.open_orders);
     ec.risk.price_band = lim.price_band;
+    ec.risk.band_max_age = lim.band_max_age;
     let mut engine = Engine::new(ec, inst);
     for e in &cfg.exerciser {
         engine
@@ -1447,6 +1488,58 @@ every_minutes = 30
             .with_changes(&hot_settings(&wide).unwrap()[0])
             .unwrap();
         assert_eq!(back.price_band, Some(Decimal::new(35, 2)));
+    }
+
+    #[test]
+    fn the_bands_age_limit_is_seconds_or_none_and_reloads() {
+        let default = stratwright_engine::RiskLimits::default().band_max_age;
+        assert_eq!(cfg("").limits.effective().band_max_age, default);
+        assert_eq!(default, Some(Duration::from_secs(60)));
+        let short = cfg("[limits]\nband_max_age_seconds = 2.5");
+        assert_eq!(
+            short.limits.effective().band_max_age,
+            Some(Duration::from_millis(2500))
+        );
+        let zero = cfg("[limits]\nband_max_age_seconds = 0");
+        assert_eq!(zero.limits.effective().band_max_age, Some(Duration::ZERO));
+        let any = cfg("[limits]\nband_max_age_seconds = \"none\"");
+        assert_eq!(any.limits.effective().band_max_age, None);
+        let text = cfg("[limits]\nband_max_age_seconds = \"90\"");
+        assert_eq!(
+            text.limits.effective().band_max_age,
+            Some(Duration::from_secs(90))
+        );
+        for bad in ["-1", "\"old\"", "1e30"] {
+            let text = format!(
+                "journal = \"x.jsonl\"\nseed = 1\nbudget_usd = 1000\n[limits]\nband_max_age_seconds = {bad}\n[[exerciser]]\nsymbol = \"BTC/USD\"\nqty = \"0.0001\"\nevery_minutes = 30\n"
+            );
+            let err = PaperConfig::parse(&text).unwrap_err();
+            assert!(err.contains("band_max_age_seconds"), "{bad}: {err}");
+        }
+        // The engine takes it, at start and on reload, exactly.
+        assert_eq!(build_engine(&any, 1).unwrap().risk().band_max_age, None);
+        assert_eq!(
+            build_engine(&short, 1).unwrap().risk().band_max_age,
+            Some(Duration::from_millis(2500))
+        );
+        let changed = reload_changes(&short, &any).unwrap();
+        assert_eq!(changed.len(), 1);
+        assert!(
+            changed[0].text.contains("\nband_max_age=none"),
+            "{:?}",
+            changed[0]
+        );
+        for c in [&short, &zero, &any, &cfg("")] {
+            let back = stratwright_engine::RiskLimits::default()
+                .with_changes(&hot_settings(c).unwrap()[0])
+                .unwrap();
+            assert_eq!(back.band_max_age, c.limits.effective().band_max_age);
+        }
+        assert!(
+            hot_settings(&short).unwrap()[0]
+                .text
+                .ends_with("\nband_max_age=2.5")
+        );
     }
 
     #[test]

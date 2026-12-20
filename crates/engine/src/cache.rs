@@ -8,7 +8,20 @@ use stratwright_core::{Bar, Price, Quote, SymbolId, Timestamp, Trade};
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub(crate) struct SymState {
     quote: Option<Quote>,
+    /// What the quote was as of: see [`MarketCache::on_quote`]. `None` in
+    /// state saved before the cache kept it: as old as can be.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    quote_at: Option<Timestamp>,
     trade: Option<Trade>,
+    /// When the trade arrived; `None` as for `quote_at`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    trade_at: Option<Timestamp>,
     bars: VecDeque<(Timestamp, Bar)>,
 }
 
@@ -42,12 +55,20 @@ impl MarketCache {
         self.syms.get(sym.0 as usize)
     }
 
-    pub(crate) fn on_quote(&mut self, q: Quote) {
-        self.slot(q.sym).quote = Some(q);
+    /// The symbol's quote from now on, as of `at`: when it arrived, or for
+    /// a quote in a data reply, when the venue took it. The latest to
+    /// arrive wins, however old.
+    pub(crate) fn on_quote(&mut self, q: Quote, at: Timestamp) {
+        let s = self.slot(q.sym);
+        s.quote = Some(q);
+        s.quote_at = Some(at);
     }
 
-    pub(crate) fn on_trade(&mut self, t: Trade) {
-        self.slot(t.sym).trade = Some(t);
+    /// The symbol's last trade from now on, arrived at `at`.
+    pub(crate) fn on_trade(&mut self, t: Trade, at: Timestamp) {
+        let s = self.slot(t.sym);
+        s.trade = Some(t);
+        s.trade_at = Some(at);
     }
 
     pub(crate) fn on_bar(&mut self, ts: Timestamp, b: Bar) {
@@ -66,6 +87,13 @@ impl MarketCache {
         self.get(sym)?.quote.as_ref()
     }
 
+    /// What [`MarketCache::quote`] was as of: when it arrived, or when the
+    /// venue took it for a quote in a data reply. `None` without a quote,
+    /// or for one restored from state saved before the cache kept it.
+    pub fn quote_at(&self, sym: SymbolId) -> Option<Timestamp> {
+        self.get(sym)?.quote_at
+    }
+
     pub fn last_trade(&self, sym: SymbolId) -> Option<&Trade> {
         self.get(sym)?.trade.as_ref()
     }
@@ -79,25 +107,58 @@ impl MarketCache {
     }
 
     /// Best estimate of the current price: quote mid, else last trade, else
-    /// last bar close.
+    /// last bar close, however old.
     pub fn mark(&self, sym: SymbolId) -> Option<f64> {
-        let s = self.get(sym)?;
-        s.quote
-            .filter(Quote::is_two_sided)
-            .map(|q| q.mid())
-            .or(s.trade.map(|t| t.price))
-            .or(s.bars.back().map(|(_, b)| b.close))
+        self.mark_since(sym, Timestamp::MIN)
     }
 
     /// The price a market order on this side would pay: the ask for a buy,
-    /// the bid for a sell, falling back to [`MarketCache::mark`].
+    /// the bid for a sell, falling back to [`MarketCache::mark`]; however
+    /// old.
     pub fn touch(&self, sym: SymbolId, buy: bool) -> Option<f64> {
-        let s = self.get(sym)?;
-        s.quote
-            .filter(Quote::is_two_sided)
-            .map(|q| if buy { q.ask } else { q.bid })
-            .or_else(|| self.mark(sym))
+        self.touch_since(sym, buy, Timestamp::MIN)
     }
+
+    /// [`MarketCache::mark`] from what is as of `since` or later: an older
+    /// quote, trade or bar is passed over (and one with no time, when
+    /// `since` is after [`Timestamp::MIN`]).
+    pub fn mark_since(&self, sym: SymbolId, since: Timestamp) -> Option<f64> {
+        let s = self.get(sym)?;
+        s.fresh_quote(since)
+            .map(|q| q.mid())
+            .or(s
+                .trade
+                .filter(|_| fresh(s.trade_at, since))
+                .map(|t| t.price))
+            .or(s
+                .bars
+                .back()
+                .filter(|(t, _)| *t >= since)
+                .map(|(_, b)| b.close))
+    }
+
+    /// [`MarketCache::touch`] from what is as of `since` or later, as
+    /// [`MarketCache::mark_since`] takes it.
+    pub fn touch_since(&self, sym: SymbolId, buy: bool, since: Timestamp) -> Option<f64> {
+        self.get(sym)?
+            .fresh_quote(since)
+            .map(|q| if buy { q.ask } else { q.bid })
+            .or_else(|| self.mark_since(sym, since))
+    }
+}
+
+impl SymState {
+    /// The quote, when two-sided and as of `since` or later.
+    fn fresh_quote(&self, since: Timestamp) -> Option<Quote> {
+        self.quote
+            .filter(|q| q.is_two_sided() && fresh(self.quote_at, since))
+    }
+}
+
+/// Whether what is as of `at` is as of `since` or later; with no time, only
+/// when `since` is the earliest there is.
+fn fresh(at: Option<Timestamp>, since: Timestamp) -> bool {
+    at.unwrap_or(Timestamp::MIN) >= since
 }
 
 /// Market data is f64; money is decimal: see [`Price::from_f64`].
@@ -141,30 +202,39 @@ mod tests {
         assert_eq!(c.mark(s), None);
         c.on_bar(Timestamp::EPOCH, bar(1, 10.0));
         assert_eq!(c.mark(s), Some(10.0));
-        c.on_trade(Trade {
-            sym: s,
-            price: 11.0,
-            size: 1.0,
-        });
+        c.on_trade(
+            Trade {
+                sym: s,
+                price: 11.0,
+                size: 1.0,
+            },
+            Timestamp::EPOCH,
+        );
         assert_eq!(c.mark(s), Some(11.0));
-        c.on_quote(Quote {
-            sym: s,
-            bid: 11.5,
-            ask: 12.5,
-            bid_size: 1.0,
-            ask_size: 1.0,
-        });
+        c.on_quote(
+            Quote {
+                sym: s,
+                bid: 11.5,
+                ask: 12.5,
+                bid_size: 1.0,
+                ask_size: 1.0,
+            },
+            Timestamp::EPOCH,
+        );
         assert_eq!(c.mark(s), Some(12.0));
         assert_eq!(c.touch(s, true), Some(12.5));
         assert_eq!(c.touch(s, false), Some(11.5));
         // A crossed quote is ignored.
-        c.on_quote(Quote {
-            sym: s,
-            bid: 13.0,
-            ask: 12.0,
-            bid_size: 1.0,
-            ask_size: 1.0,
-        });
+        c.on_quote(
+            Quote {
+                sym: s,
+                bid: 13.0,
+                ask: 12.0,
+                bid_size: 1.0,
+                ask_size: 1.0,
+            },
+            Timestamp::EPOCH,
+        );
         assert_eq!(c.mark(s), Some(11.0));
     }
 

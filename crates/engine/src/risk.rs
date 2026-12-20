@@ -2,12 +2,12 @@
 //! command leaves the engine. A refused intent never reaches the venue; the
 //! strategy gets an `Order` event with `Rejected(Risk(..))` instead.
 
-use std::fmt;
+use std::{fmt, time::Duration};
 
 use rust_decimal::Decimal;
 use stratwright_core::{
     ClientOrderId, Instruments, Ledger, Money, OrderIntent, OrderKind, PositionIntent, Price, Qty,
-    Side, StrategyId, VenueCapabilities, Violation, capabilities, notional,
+    Side, StrategyId, Timestamp, VenueCapabilities, Violation, capabilities, notional,
 };
 
 use crate::cache::{MarketCache, to_price};
@@ -31,8 +31,21 @@ pub struct RiskLimits {
     /// the bid × (1 − band), so a limit at or inside the touch is never
     /// refused. With no two-sided quote the mark stands in for the touch.
     /// Stop and stop-limit prices may sit at most the band away from the
-    /// mark, either way. Skipped when there is no price to measure from.
+    /// mark, either way. Skipped when there is no price to measure from,
+    /// counting only what is no older than `band_max_age`.
     pub price_band: Option<Decimal>,
+    /// How old a quote, trade or bar may be for the price band to measure
+    /// from it: by when it arrived, or for a quote in a data reply, when the
+    /// venue took it. An older one is no price to measure from (a quote
+    /// asked for once is never brought up to date, and would refuse a good
+    /// price as readily as it would pass a bad one). `None`: any age. A
+    /// quote restored from state saved before the cache kept its time is as
+    /// old as can be.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub band_max_age: Option<Duration>,
     /// Buys must be covered by cash left after open buy orders and
     /// `min_cash_buffer`.
     pub require_cash_for_buys: bool,
@@ -59,6 +72,15 @@ impl RiskLimits {
             v.parse::<usize>()
                 .map_err(|_| format!("{k}: not a count: {v}"))
         };
+        // Seconds, to the nanosecond.
+        let secs = |k: &str, v: &str| {
+            dec(k, v)?
+                .checked_mul(Decimal::from(1_000_000_000u64))
+                .filter(|ns| ns.fract().is_zero())
+                .and_then(|ns| u64::try_from(ns).ok())
+                .map(Duration::from_nanos)
+                .ok_or_else(|| format!("{k}: not a number of seconds: {v}"))
+        };
         let mut l = self.clone();
         for (k, v) in c.pairs()? {
             match k {
@@ -71,6 +93,7 @@ impl RiskLimits {
                 }
                 "max_open_orders_total" => l.max_open_orders_total = opt(v, || count(k, v))?,
                 "price_band" => l.price_band = opt(v, || dec(k, v))?,
+                "band_max_age" => l.band_max_age = opt(v, || secs(k, v))?,
                 "require_cash_for_buys" => {
                     l.require_cash_for_buys =
                         v.parse().map_err(|_| format!("{k}: not true/false: {v}"))?;
@@ -91,6 +114,7 @@ impl Default for RiskLimits {
             max_open_orders_per_strategy: Some(20),
             max_open_orders_total: Some(100),
             price_band: Some(Decimal::new(10, 2)),
+            band_max_age: Some(Duration::from_secs(60)),
             require_cash_for_buys: true,
             min_cash_buffer: Money::ZERO,
         }
@@ -188,6 +212,8 @@ pub(crate) struct RiskInput<'a> {
     pub ledger: &'a Ledger,
     pub book: &'a Book,
     pub cache: &'a MarketCache,
+    /// Engine time.
+    pub now: Timestamp,
     pub strategy: StrategyId,
     /// The order being replaced: its quantity no longer counts.
     pub replacing: Option<ClientOrderId>,
@@ -202,13 +228,19 @@ fn reference_price(o: &OrderIntent, cache: &MarketCache) -> Option<Price> {
         .or_else(|| cache.touch(o.sym, o.side == Side::Buy).and_then(to_price))
 }
 
-/// The price band (see [`RiskLimits::price_band`]).
-fn price_band(o: &OrderIntent, band: Decimal, cache: &MarketCache) -> Result<(), RiskReject> {
+/// The price band (see [`RiskLimits::price_band`]), measured from what is
+/// as of `since` or later.
+fn price_band(
+    o: &OrderIntent,
+    band: Decimal,
+    cache: &MarketCache,
+    since: Timestamp,
+) -> Result<(), RiskReject> {
     match o.kind {
         OrderKind::Market => Ok(()),
         OrderKind::Limit { limit } => {
             let buy = o.side == Side::Buy;
-            let Some(touch) = cache.touch(o.sym, buy).and_then(to_price) else {
+            let Some(touch) = cache.touch_since(o.sym, buy, since).and_then(to_price) else {
                 return Ok(());
             };
             let through = if buy {
@@ -225,7 +257,7 @@ fn price_band(o: &OrderIntent, band: Decimal, cache: &MarketCache) -> Result<(),
             Ok(())
         }
         OrderKind::Stop { .. } | OrderKind::StopLimit { .. } => {
-            let Some(mark) = cache.mark(o.sym).and_then(to_price) else {
+            let Some(mark) = cache.mark_since(o.sym, since).and_then(to_price) else {
                 return Ok(());
             };
             for p in [o.kind.limit(), o.kind.stop()].into_iter().flatten() {
@@ -321,6 +353,7 @@ pub(crate) fn check(input: &RiskInput<'_>, o: &OrderIntent) -> Result<(), RiskRe
         ledger,
         book,
         cache,
+        now,
         strategy,
         replacing,
     } = *input;
@@ -366,7 +399,10 @@ pub(crate) fn check(input: &RiskInput<'_>, o: &OrderIntent) -> Result<(), RiskRe
     }
 
     if let Some(band) = limits.price_band {
-        price_band(o, band, cache)?;
+        let since = limits
+            .band_max_age
+            .map_or(Timestamp::MIN, |age| now.saturating_sub(age));
+        price_band(o, band, cache, since)?;
     }
 
     // Open orders, excluding the one being replaced.
