@@ -1431,6 +1431,7 @@ fn a_position_only_the_venue_reports_can_be_closed() {
             unrealized_plpc: None,
         }],
         orders: vec![],
+        unmodelled: vec![],
     };
     step(
         &mut e,
@@ -1526,6 +1527,7 @@ fn reply_account(
         maintenance_margin: None,
         positions,
         orders: vec![],
+        unmodelled: vec![],
     };
     step(
         e,

@@ -174,6 +174,43 @@ pub struct AccountSnapshot {
     /// Every open order: a combo is listed as its legs. Ordered by
     /// instrument, then venue id.
     pub orders: Vec<AccountOrder>,
+    /// Positions and orders the venue reported that are not in `positions`
+    /// or `orders` because they could not be read as instruments this
+    /// engine models: an unparseable symbol, an unmodelled asset class, an
+    /// unreadable quantity or side. A strategy that must see every holding
+    /// fails closed on these. Ordered by symbol.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub unmodelled: Vec<UnmodelledEntry>,
+}
+
+/// A position or open order an [`AccountSnapshot`] could not model, as the
+/// venue wrote it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct UnmodelledEntry {
+    pub kind: UnmodelledKind,
+    /// The venue's symbol, unchanged.
+    pub symbol: String,
+    /// The venue's asset class, if it gave one, as the venue's client
+    /// library names it (Alpaca: `unknown` for a class it does not know).
+    pub asset_class: Option<String>,
+    /// A position: signed like [`AccountPosition::qty`]. An order: its
+    /// quantity. `None` when unreadable or not given.
+    pub qty: Option<rust_decimal::Decimal>,
+    /// A position: `Buy` for long, `Sell` for short. An order: its side.
+    pub side: Option<crate::Side>,
+    /// Why it was left out.
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum UnmodelledKind {
+    Position,
+    Order,
 }
 
 /// One position in an [`AccountSnapshot`].

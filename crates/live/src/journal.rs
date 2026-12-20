@@ -598,9 +598,33 @@ mod tests {
                     )
                 },
             ],
+            unmodelled: vec![stratwright_core::UnmodelledEntry {
+                kind: stratwright_core::UnmodelledKind::Position,
+                symbol: "SPY1 270115P00600000".into(),
+                asset_class: Some("us_option".into()),
+                qty: Some(d("-1")),
+                side: Some(Side::Sell),
+                reason: "unparseable symbol".into(),
+            }],
         }));
         let back: Record = serde_json::from_str(&serde_json::to_string(&rec).unwrap()).unwrap();
         assert_eq!(back, rec);
+
+        // Nothing left out: the line has no `unmodelled`, so replies
+        // journaled before it existed read back the same.
+        let DataPayload::Account(mut a) = (match rec {
+            Record::In {
+                input: Input::Data { payload, .. },
+                ..
+            } => payload,
+            r => panic!("{r:?}"),
+        }) else {
+            panic!("not an account reply")
+        };
+        a.unmodelled.clear();
+        let line = serde_json::to_string(&a).unwrap();
+        assert!(!line.contains("unmodelled"), "{line}");
+        assert_eq!(serde_json::from_str::<AccountSnapshot>(&line).unwrap(), a);
     }
 
     /// Everything new survives the journal exactly, so a replay sees the

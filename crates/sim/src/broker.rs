@@ -239,6 +239,8 @@ impl SimBroker {
             maintenance_margin: None,
             positions,
             orders: self.open_order_list(),
+            // Everything SimBroker holds is a registered instrument.
+            unmodelled: vec![],
         }
     }
 
