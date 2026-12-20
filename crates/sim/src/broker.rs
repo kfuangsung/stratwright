@@ -417,6 +417,17 @@ impl SimBroker {
         Price::from_f64(self.market.get(sym.0 as usize)?.mark()?)
     }
 
+    /// What a position of `qty` in `sym` could be closed at against the
+    /// venue's latest quote ([`Quote::close_price`]): a long at the bid, or
+    /// at zero with only an ask; a short at the ask. `None` without such a
+    /// quote. A one-sided book has no [`SimBroker::mark`]; this bounds it.
+    ///
+    /// [`Quote::close_price`]: stratwright_core::Quote::close_price
+    pub fn close_mark(&self, sym: SymbolId, qty: Qty) -> Option<Price> {
+        let q = self.market.get(sym.0 as usize)?.quote?;
+        close_px(q.close_price(!qty.0.is_sign_negative())?)
+    }
+
     /// What every open buy order would cost if it filled now.
     fn open_buy_cost(&self) -> Money {
         let mut cost = Money::ZERO;
@@ -1223,6 +1234,15 @@ impl SimBroker {
 
 /// Has the market reached a stop? Buy stops trigger at or above the stop,
 /// sell stops at or below, on a trade, a bar's range or the quote's touch.
+/// A close price as a [`Price`]: zero included, which a mark never is.
+pub(crate) fn close_px(x: f64) -> Option<Price> {
+    if x == 0.0 {
+        Some(Price(Decimal::ZERO))
+    } else {
+        Price::from_f64(x)
+    }
+}
+
 fn stop_hit(side: Side, stop: f64, trig: Trigger<'_>, m: &SymMarket) -> bool {
     let (lo, hi) = match trig {
         Trigger::Trade(t) => (t.price, t.price),

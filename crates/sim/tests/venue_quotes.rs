@@ -611,3 +611,131 @@ fn what_the_venue_cannot_mark_is_valued_at_the_engines_mark_or_not_at_all() {
         }
     }
 }
+
+/// Answers a Quotes request with `put` (bid, ask) for the put.
+#[derive(Debug)]
+struct PutAt(f64, f64);
+
+impl DataProvider for PutAt {
+    fn answer(
+        &mut self,
+        now: Timestamp,
+        req: &DataRequest,
+        _: &Instruments,
+    ) -> Option<DataPayload> {
+        let DataRequest::Quotes { syms } = req else {
+            return None;
+        };
+        Some(DataPayload::Quotes(
+            syms.iter()
+                .filter(|s| **s == PUT)
+                .map(|&sym| {
+                    let q = Quote {
+                        sym,
+                        bid: self.0,
+                        ask: self.1,
+                        bid_size: 10.0,
+                        ask_size: 10.0,
+                    };
+                    stratwright_core::QuoteAt::new(q, Some(now))
+                })
+                .collect(),
+        ))
+    }
+}
+
+/// A short put (2, adopted at 0.30) and a long call (1, at 0.10), their
+/// books as `streamed` (sym, bid, ask) at 10 s, and the put's quote from a
+/// data reply at 20 s when `reply`: the report's final equity and drawdown.
+fn one_sided(streamed: &[(SymbolId, f64, f64)], reply: Option<(f64, f64)>) -> (f64, f64) {
+    let mut inst = Instruments::new();
+    inst.intern(Instrument::with_defaults(InstrumentId::equity("SPY")));
+    for occ in ["SPY270115P00500000", "SPY270115C00600000"] {
+        inst.intern(Instrument::with_defaults(
+            InstrumentId::parse_occ(occ).unwrap(),
+        ));
+    }
+    let caps = VenueCapabilities::permissive();
+    let mut engine = Engine::new(
+        EngineConfig::new(caps.clone(), Money(dec!(100000))),
+        inst.clone(),
+    );
+    engine
+        .add_strategy(Box::new(Asker {
+            asks: reply.is_some(),
+        }))
+        .unwrap();
+    for (sym, qty, cost) in [(PUT, dec!(-2), dec!(0.30)), (CALL, dec!(1), dec!(0.10))] {
+        engine
+            .adopt(&stratwright_core::Adoption {
+                strategy: "asker".into(),
+                instrument: inst.get(sym).unwrap().clone(),
+                qty: Qty(qty),
+                avg_cost: Price(cost),
+            })
+            .unwrap();
+    }
+    let q = |sym, bid, ask| Quote {
+        sym,
+        bid,
+        ask,
+        bid_size: 10.0,
+        ask_size: 10.0,
+    };
+    let mut events: Vec<Event> = (0..=10)
+        .map(|m| Event::new(t(60 * m), EventKind::Quote(q(SPY, 500.0, 500.1))))
+        .collect();
+    for &(sym, bid, ask) in streamed {
+        events.push(Event::new(t(10), EventKind::Quote(q(sym, bid, ask))));
+    }
+    events.sort_by_key(|e| e.ts);
+    let mut feeds = Merge::new();
+    feeds.add(Box::new(VecFeed::new(events)));
+    let (bid, ask) = reply.unwrap_or((0.0, 0.0));
+    let done = Backtest::new(
+        engine,
+        SimBroker::new(caps, inst, Box::new(QuoteTouch)),
+        feeds,
+    )
+    .with_data(Box::new(PutAt(bid, ask)))
+    .run()
+    .unwrap();
+    (done.report.final_equity, done.report.max_drawdown)
+}
+
+fn near(got: f64, want: f64) {
+    assert!((got - want).abs() < 1e-9, "{got}, not {want}");
+}
+
+/// A book with no bid (or no ask) has no mark. A position in one is valued
+/// at what it could be closed at, rather than leaving the sample (and so
+/// the drawdown) unknown: a long at the bid, or nothing with no bid; a
+/// short at the ask. A mark, where there is one, still comes first.
+#[test]
+fn a_one_sided_book_values_a_position_at_what_closing_it_would_take() {
+    // The put: 2 × 0.05 × 100 to buy back. The call: no bid, worth nothing.
+    let (eq, dd) = one_sided(&[(PUT, 0.0, 0.05), (CALL, 0.0, 0.03)], None);
+    near(eq, 100_000.0 - 10.0);
+    assert!(dd.is_finite(), "{dd}");
+    // The call with a bid but no ask sells at its bid.
+    let (eq, _) = one_sided(&[(PUT, 0.0, 0.05), (CALL, 0.02, 0.0)], None);
+    near(eq, 100_000.0 - 10.0 + 2.0);
+    // A short with no ask cannot be closed: unknown, as before.
+    let (eq, dd) = one_sided(&[(PUT, 0.02, 0.0), (CALL, 0.0, 0.03)], None);
+    assert!(eq.is_nan() && dd.is_nan(), "{eq} {dd}");
+    // Two-sided books: their mids, as before (2 × 0.06 × 100 owed, 0.05
+    // × 100 held).
+    let (eq, _) = one_sided(&[(PUT, 0.05, 0.07), (CALL, 0.04, 0.06)], None);
+    near(eq, 100_000.0 - 12.0 + 5.0);
+    // The engine's mark from a later two-sided reply beats the venue's
+    // one-sided book, which saw no reply: 2 × 2.00 × 100.
+    let (eq, _) = one_sided(&[(PUT, 0.0, 0.05), (CALL, 0.0, 0.03)], Some((1.90, 2.10)));
+    near(eq, 100_000.0 - 400.0);
+    // Both one-sided: the venue's quote first (0.05, not the reply's 0.08).
+    let (eq, _) = one_sided(&[(PUT, 0.0, 0.05), (CALL, 0.0, 0.03)], Some((0.0, 0.08)));
+    near(eq, 100_000.0 - 10.0);
+    // Only a one-sided reply, which the venue never saw: the engine's
+    // quote bounds it.
+    let (eq, _) = one_sided(&[(CALL, 0.0, 0.03)], Some((0.0, 0.08)));
+    near(eq, 100_000.0 - 16.0);
+}

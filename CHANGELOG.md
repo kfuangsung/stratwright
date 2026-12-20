@@ -297,6 +297,15 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Changed
 
+- **Backtest reports value a one-sided book.** A position with no mark is
+  valued at what closing it would take, first by the venue's quote and then
+  by the engine's: a long at the bid (zero with no bid), a short at the ask
+  (`Quote::close_price`, `SimBroker::close_mark`). Before, its sample was
+  NaN, and so was the whole run's drawdown. This is the case of a
+  far-from-the-money option with no bid left to expire. It is only a last
+  fallback after every mark, so a sample that was finite before is
+  unchanged. A short with no ask is still unknown. Account replies still
+  fall back to average cost.
 - **The engine forgets closed orders after a day.** A filled, cancelled,
   rejected, expired or replaced order leaves the books once its last
   update is `EngineConfig::forget_closed_after` old (default 24 hours;

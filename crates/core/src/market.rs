@@ -40,6 +40,21 @@ impl Quote {
     pub fn is_two_sided(&self) -> bool {
         self.bid > 0.0 && self.ask > 0.0 && self.bid <= self.ask
     }
+
+    /// The price a position could be closed at against this quote: a long
+    /// sells at the bid, or for nothing (0) when there is no bid but an
+    /// ask; a short buys at the ask. `None` with no side to close against.
+    pub fn close_price(&self, long: bool) -> Option<f64> {
+        if long {
+            if self.bid > 0.0 {
+                Some(self.bid)
+            } else {
+                (self.ask > 0.0).then_some(0.0)
+            }
+        } else {
+            (self.ask > 0.0).then_some(self.ask)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -53,6 +68,32 @@ pub struct Trade {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_position_closes_at_the_bid_long_and_the_ask_short_or_not_at_all() {
+        let q = |bid, ask| Quote {
+            sym: SymbolId(0),
+            bid,
+            ask,
+            bid_size: 1.0,
+            ask_size: 1.0,
+        };
+        let both = |bid, ask| {
+            (
+                q(bid, ask).close_price(true),
+                q(bid, ask).close_price(false),
+            )
+        };
+        assert_eq!(both(1.0, 1.2), (Some(1.0), Some(1.2)));
+        // No bid: a long is worth nothing, a short still buys back at the ask.
+        assert_eq!(both(0.0, 0.05), (Some(0.0), Some(0.05)));
+        // No ask: a long sells at the bid, a short cannot close.
+        assert_eq!(both(0.02, 0.0), (Some(0.02), None));
+        assert_eq!(both(0.0, 0.0), (None, None));
+        assert_eq!(both(f64::NAN, f64::NAN), (None, None));
+        // Crossed: each side still closes against its own.
+        assert_eq!(both(1.3, 1.2), (Some(1.3), Some(1.2)));
+    }
 
     #[test]
     fn quote_mid_and_sidedness() {
