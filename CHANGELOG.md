@@ -9,6 +9,17 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **Per-request bar adjustment.** `DataRequest::Bars` takes
+  `adjustment: Option<Adjustment>`. With `Some(Raw | Split | All)` a
+  strategy chooses per request, for example split-adjusted history for a
+  signal while trading at raw prices. With `None` the venue's configured
+  default applies, as before. Alpaca honours it for equity bars; crypto
+  bars are as traded whatever is asked. A backtest's store reads that
+  adjustment's files, and says so when they were never downloaded.
+  `Adjustment` moves to `stratwright_core`, and `stratwright_data`
+  re-exports it. Journals are unchanged: the field is written only when
+  set. **Breaking:** literals of `DataRequest::Bars` need
+  `adjustment: None` for today's behaviour.
 - **Journal archives** (`stratwright journal archive <config> [--dry-run]`;
   `stratwright_live::archive`). This cuts a cleanly stopped journal at its
   latest checkpoint. The records up to and including that checkpoint are

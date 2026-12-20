@@ -52,7 +52,8 @@ pub struct PaperConfig {
     #[serde(default)]
     pub strategy: Vec<toml::Table>,
     /// Price adjustment for strategies' equity bar requests (warm-up
-    /// history). No default: without it, equity bar requests are refused.
+    /// history) that name none themselves. No default: without it, such
+    /// requests are refused.
     #[serde(default)]
     pub bar_adjustment: Option<BarAdjustment>,
     /// `[[adopt]]` rules: on a journal's first start, the positions the

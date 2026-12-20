@@ -33,38 +33,9 @@ use stratwright_core::{
     Bar, Event, EventKind, Quote, SessionEvent, SessionPhase, SymbolId, Timestamp, Trade, VecFeed,
 };
 
-/// How bar prices are adjusted for corporate actions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Adjustment {
-    /// As traded.
-    Raw,
-    /// Splits applied back in time.
-    Split,
-    /// Splits and dividends applied back in time.
-    All,
-}
-
-impl Adjustment {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Adjustment::Raw => "raw",
-            Adjustment::Split => "split",
-            Adjustment::All => "all",
-        }
-    }
-}
-
-impl std::str::FromStr for Adjustment {
-    type Err = String;
-    fn from_str(s: &str) -> Result<Self, String> {
-        match s {
-            "raw" => Ok(Adjustment::Raw),
-            "split" => Ok(Adjustment::Split),
-            "all" => Ok(Adjustment::All),
-            _ => Err(format!("adjustment {s:?}: expected raw, split or all")),
-        }
-    }
-}
+/// How bar prices are adjusted for corporate actions (defined in core, so
+/// a bar request can name one).
+pub use stratwright_core::Adjustment;
 
 /// What a file holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

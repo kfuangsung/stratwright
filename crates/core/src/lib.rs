@@ -38,7 +38,7 @@ pub use ids::{
 };
 pub use instrument::{AssetClass, Instrument, InstrumentId, Instruments, OccError, Right};
 pub use ledger::{Fill, Ledger, MissingMark, Position};
-pub use market::{Bar, Quote, Trade};
+pub use market::{Adjustment, Bar, Quote, Trade};
 pub use num::{Money, Price, Qty, notional};
 pub use order::{
     FillDelta, Order, OrderIntent, OrderKind, OrderStatus, OrderType, OrderUpdate, PositionIntent,

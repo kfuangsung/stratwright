@@ -63,8 +63,10 @@ pub fn store_symbol(id: &InstrumentId) -> Option<String> {
 #[derive(Debug)]
 pub struct StoreBars {
     h: History,
-    days:
-        std::collections::BTreeMap<(String, u32, jiff::civil::Date), Vec<stratwright_data::BarRow>>,
+    days: std::collections::BTreeMap<
+        (String, u32, Adjustment, jiff::civil::Date),
+        Vec<stratwright_data::BarRow>,
+    >,
 }
 
 impl StoreBars {
@@ -89,10 +91,13 @@ impl stratwright_sim::DataProvider for StoreBars {
             timeframe_secs,
             start,
             end,
+            adjustment,
         } = req
         else {
             return None;
         };
+        // As asked, else as the run's bars are.
+        let adjustment = adjustment.unwrap_or(self.h.adjustment);
         let Some(symbol) = instruments.get(*sym).and_then(|i| store_symbol(&i.id)) else {
             return Some(DataPayload::Error(
                 "no stored bars for this instrument".into(),
@@ -109,24 +114,25 @@ impl stratwright_sim::DataProvider for StoreBars {
                 .tomorrow()
                 .unwrap_or(stratwright_data::utc_date(last)),
         ) {
-            let key = (symbol.clone(), *timeframe_secs, d);
+            let key = (symbol.clone(), *timeframe_secs, adjustment, d);
             if !self.days.contains_key(&key) {
                 // The downloader files empty days too: a missing file was
                 // never downloaded, which the answer says rather than hides.
                 let kind = stratwright_data::Kind::Bars {
                     span_secs: *timeframe_secs,
-                    adjustment: self.h.adjustment,
+                    adjustment,
                 };
                 if !self.h.store.has(&self.h.venue, kind, &symbol, d) {
                     return Some(DataPayload::Error(format!(
-                        "{symbol} {timeframe_secs}s bars for {d} are not in the store: run `stratwright download`"
+                        "{symbol} {timeframe_secs}s {} bars for {d} are not in the store: run `stratwright download`",
+                        adjustment.as_str()
                     )));
                 }
                 let got = match self.h.store.read_bars(
                     &self.h.venue,
                     &symbol,
                     *timeframe_secs,
-                    self.h.adjustment,
+                    adjustment,
                     d,
                 ) {
                     Ok(r) => r,
