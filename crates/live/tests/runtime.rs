@@ -536,12 +536,16 @@ async fn the_kill_switch_stops_new_orders_and_is_journaled() {
     assert_eq!(fresh.halted(), Some("operator"));
 }
 
-#[tokio::test(start_paused = true)]
-async fn the_daily_loss_limit_halts() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("j.jsonl");
-    // Buys 10 shares at 500; the venue then quotes falling prices.
-    let mut lc = LiveConfig::new(SEED, path.clone());
+/// Buys 10 shares at 500, then quotes a price falling by `step` every
+/// half second, `quotes` times, from `start`, under a daily loss limit of
+/// 30.
+async fn falling(
+    path: &std::path::Path,
+    start: Timestamp,
+    step: f64,
+    quotes: usize,
+) -> stratwright_live::Summary {
+    let mut lc = LiveConfig::new(SEED, path.to_path_buf());
     lc.reconcile_every = None;
     lc.max_daily_loss = Some(Money(dec!(30)));
     let (h, inputs) = channels(&lc);
@@ -558,25 +562,84 @@ async fn the_daily_loss_limit_halts() {
         venue.clone(),
         h.clone(),
         inputs,
-        Clock::starting_at(t0()),
+        Clock::starting_at(start),
         lc,
     ));
     let mut px = 500.0;
-    for _ in 0..40 {
+    for _ in 0..quotes {
         h.market.quote(quote(px));
-        px -= 0.25;
+        px -= step;
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     h.stop().await;
-    let s = task.await.unwrap().unwrap();
+    task.await.unwrap().unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_daily_loss_limit_halts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    // 10 shares falling 0.25 a half second: 5 of loss a second.
+    let s = falling(&path, t0(), 0.25, 40).await;
     let why = s.halted.expect("halted");
     assert!(why.starts_with("daily loss"), "{why}");
+    // At the first check past the limit, and not before. Checks come once
+    // a second of stamp time, so the halt lands on a whole second: 35, not
+    // the 32.5 a check on every quote would see.
+    let loss: Decimal = why
+        .strip_prefix("daily loss ")
+        .and_then(|r| r.strip_suffix(" exceeds 30"))
+        .unwrap_or_else(|| panic!("{why}"))
+        .parse()
+        .unwrap();
+    assert_eq!(loss, dec!(35), "{why}");
     assert_eq!(
         s.final_engine.halt_kind(),
         Some(stratwright_engine::HaltKind::Automatic)
     );
     let records = journal::read(&path).unwrap();
-    assert!(records.iter().any(|r| matches!(r, journal::Record::In { input: journal::Input::AutoHalt(w), .. } if w.starts_with("daily loss"))));
+    let halts: Vec<_> = records
+        .iter()
+        .filter_map(|r| match r {
+            journal::Record::In {
+                input: journal::Input::AutoHalt(w),
+                ..
+            } => Some(w),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(halts, [&why], "halted once, and not checked again after");
+}
+
+/// The limit is per UTC day: the loss counts from the first check of each
+/// day. About 20 lost before midnight and 20 after is no halt; the same 40
+/// in one day is.
+#[tokio::test(start_paused = true)]
+async fn the_daily_loss_counts_from_each_days_first_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let midnight = 86_400 * (t0().as_nanos() / 1_000_000_000 / 86_400 + 1);
+    // 10 shares falling 0.2 a half second: 4 a second, for 10 s.
+    let across = falling(
+        &dir.path().join("a.jsonl"),
+        Timestamp::from_secs(midnight - 5),
+        0.2,
+        20,
+    )
+    .await;
+    assert_eq!(across.halted, None, "two days of about 20 each");
+    assert_eq!(
+        across.final_engine.ledger().positions().count(),
+        1,
+        "it bought"
+    );
+    let within = falling(
+        &dir.path().join("b.jsonl"),
+        Timestamp::from_secs(midnight + 60),
+        0.2,
+        20,
+    )
+    .await;
+    assert!(within.halted.is_some_and(|w| w.starts_with("daily loss")));
 }
 
 #[tokio::test(start_paused = true)]
@@ -802,6 +865,39 @@ async fn a_silent_feed_halts_while_data_is_expected() {
     )
     .await;
     assert_eq!(s.summary.halted, None);
+}
+
+/// A resumed session remembers, from its journal, whether the market was
+/// open: a feed silent from the resume then halts only if it was.
+#[tokio::test(start_paused = true)]
+async fn a_resumed_session_knows_whether_the_market_was_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let stale = |c: &mut LiveConfig| c.stale_after = Some(Duration::from_secs(5));
+    fn open_then_close(h: &stratwright_live::Handles) {
+        open_session(h);
+        h.market
+            .event(EventKind::Session(SessionEvent::new(SessionPhase::Close)));
+    }
+    let resumed_after = |name: &str, during: fn(&stratwright_live::Handles)| {
+        let path = dir.path().join(name);
+        async move {
+            // Quotes throughout, so nothing halts before the crash.
+            session_with(&path, engine(0, dec!(1)), vec![], |_| {}, during, 3, 3).await;
+            crash_before_stop(&path);
+            // No quotes at all after the resume, for 13 s.
+            session_with(&path, engine(0, dec!(1)), vec![], stale, |_| {}, 13, 0).await
+        }
+    };
+    let s = resumed_after("open.jsonl", open_session).await;
+    assert!(s.summary.resumed);
+    let why = s
+        .summary
+        .halted
+        .expect("open when it crashed: data is expected");
+    assert!(why.contains("market data stale"), "{why}");
+    let s = resumed_after("closed.jsonl", open_then_close).await;
+    assert!(s.summary.resumed);
+    assert_eq!(s.summary.halted, None, "closed when it crashed");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1623,12 +1719,21 @@ async fn only_a_crashed_sessions_unanswered_requests_are_asked_again() {
         unreachable!()
     };
     records.truncate(last);
+    let write = |path: &Path, records: &[journal::Record]| {
+        let text: String = records
+            .iter()
+            .map(|r| serde_json::to_string(r).unwrap() + "\n")
+            .collect();
+        std::fs::write(path, text).unwrap();
+    };
+    // Had it crashed there, a resume would ask it again, once.
+    let crashed = dir.path().join("crashed.jsonl");
+    write(&crashed, &records);
+    let s = session(&crashed, engine(4, dec!(1)), vec![], |_| {}, |_| {}, 3).await;
+    assert!(s.summary.resumed);
+    assert_eq!(replies_to(&crashed, req), 1, "a crashed session's request");
     records.push(journal::Record::Stop { ts });
-    let text: String = records
-        .iter()
-        .map(|r| serde_json::to_string(r).unwrap() + "\n")
-        .collect();
-    std::fs::write(&path, text).unwrap();
+    write(&path, &records);
     assert_eq!(replies_to(&path, req), 0);
 
     // A clean restart does not ask it again.
