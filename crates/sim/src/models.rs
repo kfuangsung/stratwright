@@ -569,6 +569,324 @@ mod tests {
         assert_eq!(f.qty, Some(Qty(dec!(3))), "3 shown at the ask");
     }
 
+    fn bar_at(close_at: i64, span: u32, (open, high, low): (f64, f64, f64)) -> (Timestamp, Bar) {
+        (
+            Timestamp::from_secs(close_at),
+            Bar {
+                sym: SymbolId(0),
+                span_secs: span,
+                open,
+                high,
+                low,
+                close: open,
+                volume: 40.0,
+            },
+        )
+    }
+
+    fn px(f: Option<FillAt>) -> Option<(f64, bool)> {
+        f.map(|f| (f.px, f.maker))
+    }
+
+    #[test]
+    fn quote_touch_needs_a_two_sided_quote_and_sells_cross_down() {
+        let m = SymMarket::default();
+        let sell = intent(Side::Sell, OrderKind::Market);
+        let v = view(&sell, Effective::Limit(10.0));
+        // One-sided: nothing, even an ask under a buy's limit.
+        assert_eq!(
+            px(QuoteTouch.fill(&v, Trigger::Quote(&quote(0.0, 10.2)), &m)),
+            None
+        );
+        let buy = intent(Side::Buy, OrderKind::Market);
+        assert_eq!(
+            px(QuoteTouch.fill(
+                &view(&buy, Effective::Limit(10.0)),
+                Trigger::Quote(&quote(0.0, 9.0)),
+                &m
+            )),
+            None
+        );
+        // A sell limit rests until the bid reaches it, then fills at it.
+        assert_eq!(
+            px(QuoteTouch.fill(&v, Trigger::Quote(&quote(9.9, 10.1)), &m)),
+            None
+        );
+        assert_eq!(
+            px(QuoteTouch.fill(&v, Trigger::Quote(&quote(10.0, 10.1)), &m)),
+            Some((10.0, true))
+        );
+        // Trades and bars never wake it.
+        let t = Trade {
+            sym: SymbolId(0),
+            price: 11.0,
+            size: 1.0,
+        };
+        assert_eq!(px(QuoteTouch.fill(&v, Trigger::Trade(&t), &m)), None);
+    }
+
+    #[test]
+    fn next_quote_trades_at_the_touch_of_a_later_quote_only() {
+        let m = SymMarket {
+            quote: Some(quote(9.9, 10.1)),
+            ..Default::default()
+        };
+        let buy = intent(Side::Buy, OrderKind::Market);
+        let sell = intent(Side::Sell, OrderKind::Market);
+        let q = quote(9.9, 10.1);
+        assert_eq!(
+            px(NextQuote.fill(&view(&buy, Effective::Market), Trigger::Arrival, &m)),
+            None
+        );
+        assert_eq!(
+            px(NextQuote.fill(
+                &view(&buy, Effective::Market),
+                Trigger::Quote(&quote(9.9, 0.0)),
+                &m
+            )),
+            None,
+            "one-sided"
+        );
+        assert_eq!(
+            px(NextQuote.fill(&view(&buy, Effective::Market), Trigger::Quote(&q), &m)),
+            Some((10.1, false))
+        );
+        assert_eq!(
+            px(NextQuote.fill(&view(&sell, Effective::Market), Trigger::Quote(&q), &m)),
+            Some((9.9, false))
+        );
+        // Limits: at the limit trades, beyond it does not.
+        let lim = |i, l| NextQuote.fill(&view(i, Effective::Limit(l)), Trigger::Quote(&q), &m);
+        assert_eq!(px(lim(&buy, 10.1)), Some((10.1, false)));
+        assert_eq!(px(lim(&buy, 10.05)), None);
+        assert_eq!(px(lim(&sell, 9.9)), Some((9.9, false)));
+        assert_eq!(px(lim(&sell, 9.95)), None);
+    }
+
+    #[test]
+    fn next_bar_open_takes_an_instant_bar_only_after_arrival_and_sells_at_the_better() {
+        let m = SymMarket::default();
+        let buy = intent(Side::Buy, OrderKind::Market);
+        let v = view(&buy, Effective::Market); // arrived at 100
+        // A zero-span bar (a print at an instant) at arrival is not after it.
+        let (ts, b) = bar_at(100, 0, (10.0, 10.0, 10.0));
+        assert_eq!(px(NextBarOpen.fill(&v, Trigger::Bar(ts, &b), &m)), None);
+        let (ts, b) = bar_at(101, 0, (10.0, 10.0, 10.0));
+        assert_eq!(
+            px(NextBarOpen.fill(&v, Trigger::Bar(ts, &b), &m)),
+            Some((10.0, false))
+        );
+        // A sell limit fills when the high reaches it, at the better of it
+        // and the open.
+        let sell = intent(Side::Sell, OrderKind::Market);
+        let (ts, b) = bar_at(160, 60, (10.0, 11.0, 9.0));
+        let at =
+            |l| px(NextBarOpen.fill(&view(&sell, Effective::Limit(l)), Trigger::Bar(ts, &b), &m));
+        assert_eq!(at(11.0), Some((11.0, true)));
+        assert_eq!(at(9.5), Some((10.0, true)), "the open is better");
+        assert_eq!(at(11.5), None);
+        // Quotes never wake it.
+        assert_eq!(
+            px(NextBarOpen.fill(&v, Trigger::Quote(&quote(1.0, 2.0)), &m)),
+            None
+        );
+    }
+
+    #[test]
+    fn mid_plus_slippage_moves_the_mark_against_the_order() {
+        let m = SymMarket {
+            quote: Some(quote(99.0, 101.0)),
+            ..Default::default()
+        };
+        let mut model = MidPlusSlippage { bps: 10.0 };
+        let buy = intent(Side::Buy, OrderKind::Market);
+        let sell = intent(Side::Sell, OrderKind::Market);
+        let close = |a: Option<(f64, bool)>, b: (f64, bool)| {
+            let (a, maker) = a.expect("a fill");
+            assert!(
+                (a - b.0).abs() < 1e-9 && maker == b.1,
+                "{a} {maker} vs {b:?}"
+            );
+        };
+        close(
+            px(model.fill(&view(&buy, Effective::Market), Trigger::Arrival, &m)),
+            (100.1, false),
+        );
+        close(
+            px(model.fill(&view(&sell, Effective::Market), Trigger::Arrival, &m)),
+            (99.9, false),
+        );
+        // Limits fill at the slipped price when it is within them.
+        close(
+            px(model.fill(&view(&buy, Effective::Limit(100.2)), Trigger::Arrival, &m)),
+            (100.1, true),
+        );
+        assert_eq!(
+            px(model.fill(&view(&buy, Effective::Limit(100.0)), Trigger::Arrival, &m)),
+            None
+        );
+        close(
+            px(model.fill(&view(&sell, Effective::Limit(99.8)), Trigger::Arrival, &m)),
+            (99.9, true),
+        );
+        assert_eq!(
+            px(model.fill(&view(&sell, Effective::Limit(100.0)), Trigger::Arrival, &m)),
+            None
+        );
+        // A bar closing by arrival is old news; a later one is not.
+        let (ts, b) = bar_at(100, 60, (1.0, 1.0, 1.0));
+        assert_eq!(
+            px(model.fill(&view(&buy, Effective::Market), Trigger::Bar(ts, &b), &m)),
+            None
+        );
+        let (ts, b) = bar_at(101, 60, (1.0, 1.0, 1.0));
+        close(
+            px(model.fill(&view(&buy, Effective::Market), Trigger::Bar(ts, &b), &m)),
+            (100.1, false),
+        );
+        // No mark at all: nothing.
+        assert_eq!(
+            px(model.fill(
+                &view(&buy, Effective::Market),
+                Trigger::Arrival,
+                &SymMarket::default()
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn trade_through_on_bars_and_for_sells() {
+        let m = SymMarket::default();
+        let buy = intent(Side::Buy, OrderKind::Market);
+        let sell = intent(Side::Sell, OrderKind::Market);
+        // A bar that began before arrival is skipped.
+        let (ts, b) = bar_at(130, 60, (10.0, 11.0, 9.0));
+        assert_eq!(
+            px(LimitTradeThrough.fill(&view(&buy, Effective::Market), Trigger::Bar(ts, &b), &m)),
+            None
+        );
+        let (ts, b) = bar_at(160, 60, (10.0, 11.0, 9.0));
+        let on_bar = |i, e| px(LimitTradeThrough.fill(&view(i, e), Trigger::Bar(ts, &b), &m));
+        assert_eq!(
+            on_bar(&buy, Effective::Market),
+            Some((10.0, false)),
+            "the open"
+        );
+        assert_eq!(on_bar(&buy, Effective::Limit(9.5)), Some((9.5, true)));
+        assert_eq!(
+            on_bar(&buy, Effective::Limit(10.5)),
+            Some((10.0, true)),
+            "the open is better"
+        );
+        assert_eq!(
+            on_bar(&buy, Effective::Limit(9.0)),
+            None,
+            "touched, not traded through"
+        );
+        assert_eq!(on_bar(&sell, Effective::Limit(10.5)), Some((10.5, true)));
+        assert_eq!(
+            on_bar(&sell, Effective::Limit(9.5)),
+            Some((10.0, true)),
+            "the open is better"
+        );
+        assert_eq!(
+            on_bar(&sell, Effective::Limit(11.0)),
+            None,
+            "touched, not traded through"
+        );
+        // A market order takes the next print; quotes never wake it.
+        let t = Trade {
+            sym: SymbolId(0),
+            price: 10.2,
+            size: 1.0,
+        };
+        assert_eq!(
+            px(LimitTradeThrough.fill(&view(&sell, Effective::Market), Trigger::Trade(&t), &m)),
+            Some((10.2, false))
+        );
+        assert_eq!(
+            px(LimitTradeThrough.fill(
+                &view(&buy, Effective::Market),
+                Trigger::Quote(&quote(1.0, 2.0)),
+                &m
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn participation_caps_by_the_volume_on_the_side_that_trades() {
+        let i = intent(Side::Sell, OrderKind::Market);
+        let v = view(&i, Effective::Market); // 10 to sell
+        let m = SymMarket::default();
+        let mut half = Participation {
+            inner: NextQuote,
+            max_frac: 0.5,
+        };
+        // A sell takes from the bid: 8 shown, half is 4 (the ask's 100 is
+        // the other side).
+        let q = Quote {
+            sym: SymbolId(0),
+            bid: 9.9,
+            ask: 10.1,
+            bid_size: 8.0,
+            ask_size: 100.0,
+        };
+        assert_eq!(
+            half.fill(&v, Trigger::Quote(&q), &m).unwrap().qty,
+            Some(Qty(dec!(4)))
+        );
+        // Unreported size does not cap; too little to take one share stops.
+        let none = Quote { bid_size: 0.0, ..q };
+        assert_eq!(half.fill(&v, Trigger::Quote(&none), &m).unwrap().qty, None);
+        let one = Quote { bid_size: 1.0, ..q };
+        assert!(half.fill(&v, Trigger::Quote(&one), &m).is_none());
+        // A trade's size and a bar's volume cap too.
+        let mut through = Participation {
+            inner: LimitTradeThrough,
+            max_frac: 0.5,
+        };
+        let t = Trade {
+            sym: SymbolId(0),
+            price: 10.0,
+            size: 6.0,
+        };
+        assert_eq!(
+            through.fill(&v, Trigger::Trade(&t), &m).unwrap().qty,
+            Some(Qty(dec!(3)))
+        );
+        let (ts, b) = bar_at(160, 60, (10.0, 11.0, 9.0)); // volume 40
+        assert_eq!(
+            through.fill(&v, Trigger::Bar(ts, &b), &m).unwrap().qty,
+            Some(Qty(dec!(10))),
+            "20 > 10 left"
+        );
+    }
+
+    #[test]
+    fn per_contract_and_bps_fees() {
+        let opt = Instrument::with_defaults(InstrumentId::parse_occ("SPY270115P00600000").unwrap());
+        let spy = Instrument::with_defaults(InstrumentId::Equity {
+            ticker: "SPY".into(),
+        });
+        let at = |inst, qty, px| FeeInput {
+            inst,
+            side: Side::Sell,
+            qty: Qty(qty),
+            px: Price(px),
+            maker: false,
+            tif: TimeInForce::Day,
+        };
+        let pc = PerContract { fee: dec!(0.65) };
+        assert_eq!(pc.fee(&at(&opt, dec!(3), dec!(2))), Money(dec!(1.95)));
+        assert_eq!(pc.fee(&at(&spy, dec!(3), dec!(2))), Money::ZERO);
+        // 3 contracts × 2.00 × 100 = 600 notional; 2 bps is 0.12.
+        let bps = BpsOfNotional { bps: dec!(2) };
+        assert_eq!(bps.fee(&at(&opt, dec!(3), dec!(2))), Money(dec!(0.12)));
+        assert_eq!(NoFees.fee(&at(&opt, dec!(3), dec!(2))), Money::ZERO);
+    }
+
     #[test]
     fn fees() {
         let inst = Instrument::with_defaults(InstrumentId::Equity {

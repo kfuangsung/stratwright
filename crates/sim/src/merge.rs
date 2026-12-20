@@ -98,4 +98,40 @@ mod tests {
             .collect();
         assert_eq!(got, [(1, 0), (2, 1), (3, 0), (3, 1), (4, 1), (5, 0)]);
     }
+
+    #[test]
+    fn peeks_by_priority_at_a_tie_and_says_how_many_feeds() {
+        let mut m = Merge::new();
+        assert!(m.peek().is_none() && m.peek_key().is_none());
+        let open = Event::new(
+            Timestamp::from_secs(3),
+            EventKind::Session(stratwright_core::SessionEvent::new(
+                stratwright_core::SessionPhase::Open,
+            )),
+        );
+        m.add(Box::new(VecFeed::new(vec![tr(3, 0)])));
+        m.add(Box::new(VecFeed::new(vec![open])));
+        m.add(Box::new(VecFeed::new(vec![])));
+        assert_eq!(format!("{m:?}"), "Merge { feeds: 3 }");
+        // At one instant a session event goes before a trade, whatever the
+        // feed order.
+        assert_eq!(m.peek_key(), Some((Timestamp::from_secs(3), 0)));
+        assert!(matches!(
+            m.peek().map(|e| &e.kind),
+            Some(EventKind::Session(_))
+        ));
+        assert!(matches!(
+            Feed::peek(&m).map(|e| &e.kind),
+            Some(EventKind::Session(_))
+        ));
+        assert!(matches!(
+            m.next().map(|e| e.kind),
+            Some(EventKind::Session(_))
+        ));
+        assert!(matches!(
+            m.next().map(|e| e.kind),
+            Some(EventKind::Trade(_))
+        ));
+        assert!(m.next().is_none());
+    }
 }
