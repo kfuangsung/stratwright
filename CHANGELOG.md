@@ -294,6 +294,18 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Fixed
 
+- **Backtest equity for positions only the venue marks.** The report
+  valued positions at the engine's marks. A request-driven strategy's
+  contracts, quoted to the venue alone (`DataProvider::venue_quotes`),
+  had none, so every equity sample was NaN. Equity is now valued at the
+  simulated venue's mark (`SimBroker::mark`, now public, from all it has
+  seen), as a live account values it, else at the engine's. Streamed
+  symbols are valued as before, since both see the stream. A data
+  reply's old quote no longer stands in for the venue's current one.
+- **`max_drawdown` is NaN, not 0, when an equity sample is missing**
+  (or any return isn't finite). A run with missing marks reported no
+  drawdown, and parameter sweeps, which rank NaN last, ranked it best on
+  drawdown.
 - **A restarted session's venue knows the contracts earlier sessions
   registered.** A venue adapter built by a new process knows only the
   instruments the engine was built with. Rebuilding the engine from the

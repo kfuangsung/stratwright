@@ -36,11 +36,13 @@ struct Seen {
 
 /// Subscribes to SPY only and buys one share on its first quote. Trades
 /// the put from timers, never subscribing to it: sells one at 2.00 at
-/// 30 s, buys it back at 3.00 at 330 s; asks for the account at 150, 270
-/// and 450 s.
+/// 30 s, buys it back at 3.00 at 330 s (unless it `holds`); asks for the
+/// account at 150, 270 and 450 s. Holding, it also asks for the put's
+/// quote at 20 s, so the engine has an (old) mark for it.
 struct Seller {
     seen: Arc<Mutex<Seen>>,
     bought: bool,
+    holds: bool,
 }
 
 impl Strategy for Seller {
@@ -49,9 +51,10 @@ impl Strategy for Seller {
     }
     fn on_start(&mut self, ctx: &mut Ctx<'_>) {
         ctx.subscribe(SPY);
-        for (at, tag) in [(30, 1), (150, 0), (270, 0), (330, 2), (450, 0)] {
+        for (at, tag) in [(30, 1), (150, 0), (270, 0), (450, 0)] {
             ctx.schedule(t(at), tag);
         }
+        ctx.schedule(t(if self.holds { 20 } else { 330 }), 2);
     }
     fn on_event(&mut self, ev: &Event, ctx: &mut Ctx<'_>) {
         let mut seen = self.seen.lock().unwrap();
@@ -87,6 +90,9 @@ impl Strategy for Seller {
                     1 => {
                         ctx.submit(put(Side::Sell, dec!(2.00)));
                     }
+                    2 if self.holds => {
+                        ctx.request(DataRequest::Quotes { syms: vec![PUT] });
+                    }
                     2 => {
                         ctx.submit(put(Side::Buy, dec!(3.00)));
                     }
@@ -96,6 +102,9 @@ impl Strategy for Seller {
                 }
             }
             EventKind::Data(d) => {
+                if let DataPayload::Quotes(_) = d.payload.as_ref() {
+                    return;
+                }
                 let DataPayload::Account(a) = d.payload.as_ref() else {
                     panic!("{:?}", d.payload);
                 };
@@ -173,6 +182,10 @@ impl DataProvider for Store {
 }
 
 fn run() -> (stratwright_sim::Finished, Arc<Mutex<Seen>>, Calls) {
+    run_with(false)
+}
+
+fn run_with(holds: bool) -> (stratwright_sim::Finished, Arc<Mutex<Seen>>, Calls) {
     let mut inst = Instruments::new();
     inst.intern(Instrument::with_defaults(InstrumentId::equity("SPY")));
     inst.intern(Instrument::with_defaults(
@@ -191,6 +204,7 @@ fn run() -> (stratwright_sim::Finished, Arc<Mutex<Seen>>, Calls) {
         .add_strategy(Box::new(Seller {
             seen: seen.clone(),
             bought: false,
+            holds,
         }))
         .unwrap();
     // The underlying by the minute: the only feed.
@@ -313,6 +327,7 @@ fn without_venue_quotes_an_unsubscribed_contract_never_fills() {
         .add_strategy(Box::new(Seller {
             seen,
             bought: false,
+            holds: false,
         }))
         .unwrap();
     let events = (0..=10)
@@ -467,4 +482,132 @@ fn orders_on_their_way_and_combo_legs_are_of_interest() {
     );
     assert_eq!(done.bt.broker().open_orders(), 1, "the single order works");
     assert!(done.bt.broker().fills().is_empty());
+}
+
+/// A position only the venue can mark (its quotes come from the provider,
+/// never a stream) values the report at the venue's mark, as a live
+/// account would, ahead of the engine's old one from a data reply. A
+/// streamed position is valued as the strategies see it.
+#[test]
+fn the_report_values_what_nothing_streams_at_the_venues_mark() {
+    let (done, seen, _) = run_with(true);
+    let e = done.bt.engine();
+    assert_eq!(e.ledger().qty(PUT), Qty(dec!(-1)), "held to the end");
+    // The engine's mark is the reply's at 20 s, its 1.90 / 2.10.
+    assert_eq!(e.market().mark(PUT), Some(2.0));
+    assert_eq!(done.bt.broker().mark(PUT), Some(Price(dec!(2.6))));
+    // Cash: 100,000, less the share at 500.10, plus the put at 2.00 × 100.
+    // The share at its 500.05 mid; the put at the venue's 2.60 mid.
+    let want = 100_000.0 - 500.1 + 200.0 + 500.05 - 260.0;
+    let r = &done.report;
+    assert!(!r.curve.is_empty());
+    assert!(r.curve.iter().all(|(_, e)| e.is_finite()), "{:?}", r.curve);
+    assert!((r.final_equity - want).abs() < 1e-9, "{}", r.final_equity);
+    assert!(r.total_return.is_finite() && r.max_drawdown.is_finite());
+    // The strategy never saw a venue quote.
+    assert!(seen.lock().unwrap().quotes.iter().all(|s| *s == SPY));
+}
+
+/// Answers quotes requests as the store does; has no venue quotes.
+#[derive(Debug)]
+struct RepliesOnly;
+
+impl DataProvider for RepliesOnly {
+    fn answer(
+        &mut self,
+        now: Timestamp,
+        req: &DataRequest,
+        inst: &Instruments,
+    ) -> Option<DataPayload> {
+        Store::default().answer(now, req, inst)
+    }
+}
+
+/// Streams SPY; at 20 s asks for the put's quote, if it `asks`.
+struct Asker {
+    asks: bool,
+}
+
+impl Strategy for Asker {
+    fn name(&self) -> &str {
+        "asker"
+    }
+    fn on_start(&mut self, ctx: &mut Ctx<'_>) {
+        ctx.subscribe(SPY);
+        if self.asks {
+            ctx.schedule(t(20), 0);
+        }
+    }
+    fn on_event(&mut self, ev: &Event, ctx: &mut Ctx<'_>) {
+        if let EventKind::Timer(_) = ev.kind {
+            ctx.request(DataRequest::Quotes { syms: vec![PUT] });
+        }
+    }
+}
+
+/// A position the venue cannot mark (it has had no quote for it, none
+/// streamed and none from the provider: here, one adopted) is valued at
+/// the engine's mark from a data reply, as before. With neither, the
+/// samples are missing, and the drawdown says so rather than reading 0.
+#[test]
+fn what_the_venue_cannot_mark_is_valued_at_the_engines_mark_or_not_at_all() {
+    for asks in [true, false] {
+        let mut inst = Instruments::new();
+        inst.intern(Instrument::with_defaults(InstrumentId::equity("SPY")));
+        let put = Instrument::with_defaults(InstrumentId::parse_occ("SPY270115P00500000").unwrap());
+        inst.intern(put.clone());
+        let caps = VenueCapabilities::permissive();
+        let mut engine = Engine::new(
+            EngineConfig::new(caps.clone(), Money(dec!(100000))),
+            inst.clone(),
+        );
+        engine.add_strategy(Box::new(Asker { asks })).unwrap();
+        engine
+            .adopt(&stratwright_core::Adoption {
+                strategy: "asker".into(),
+                instrument: put,
+                qty: Qty(dec!(-1)),
+                avg_cost: Price(dec!(4.2)),
+            })
+            .unwrap();
+        let events = (0..=10)
+            .map(|m| {
+                Event::new(
+                    t(60 * m),
+                    EventKind::Quote(Quote {
+                        sym: SPY,
+                        bid: 500.0,
+                        ask: 500.1,
+                        bid_size: 10.0,
+                        ask_size: 10.0,
+                    }),
+                )
+            })
+            .collect();
+        let mut feeds = Merge::new();
+        feeds.add(Box::new(VecFeed::new(events)));
+        let done = Backtest::new(
+            engine,
+            SimBroker::new(caps, inst, Box::new(QuoteTouch)),
+            feeds,
+        )
+        .with_data(Box::new(RepliesOnly))
+        .run()
+        .unwrap();
+        assert_eq!(done.bt.broker().mark(PUT), None, "the venue never saw it");
+        let r = &done.report;
+        assert!(!r.curve.is_empty());
+        if asks {
+            // The reply's 1.90 / 2.10: 2.00 × 100 owed.
+            assert!(
+                (r.final_equity - 99_800.0).abs() < 1e-9,
+                "{}",
+                r.final_equity
+            );
+            assert!(r.max_drawdown.is_finite());
+        } else {
+            assert!(r.final_equity.is_nan());
+            assert!(r.max_drawdown.is_nan(), "{}", r.max_drawdown);
+        }
+    }
 }

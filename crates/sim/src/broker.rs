@@ -412,8 +412,8 @@ impl SimBroker {
     }
 
     /// The venue's mark for `sym`: mid, else last trade, else last bar
-    /// close.
-    fn mark(&self, sym: SymbolId) -> Option<Price> {
+    /// close, from the market it has seen (venue quotes included).
+    pub fn mark(&self, sym: SymbolId) -> Option<Price> {
         Price::from_f64(self.market.get(sym.0 as usize)?.mark()?)
     }
 
