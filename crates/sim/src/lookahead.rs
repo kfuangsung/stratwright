@@ -153,3 +153,140 @@ where
     }
     Ok(points.len())
 }
+
+#[cfg(test)]
+mod tests {
+    use stratwright_core::{
+        Bar, LogLevel, Quote, SessionEvent, SessionPhase, SymbolId, Trade, VecFeed,
+    };
+
+    use super::*;
+
+    fn t(s: i64) -> Timestamp {
+        Timestamp::from_secs(1_700_000_000 + s)
+    }
+
+    fn events() -> Vec<Event> {
+        let bar = EventKind::Bar(Bar {
+            sym: SymbolId(0),
+            span_secs: 60,
+            open: 10.0,
+            high: 12.0,
+            low: 9.0,
+            close: 11.0,
+            volume: 5.0,
+        });
+        let quote = EventKind::Quote(Quote {
+            sym: SymbolId(0),
+            bid: 10.0,
+            ask: 10.5,
+            bid_size: 1.0,
+            ask_size: 2.0,
+        });
+        let trade = EventKind::Trade(Trade {
+            sym: SymbolId(0),
+            price: 10.2,
+            size: 3.0,
+        });
+        let session = EventKind::Session(SessionEvent::new(SessionPhase::Open));
+        vec![
+            Event::new(t(1), bar.clone()),
+            Event::new(t(2), quote.clone()),
+            Event::new(t(3), bar),
+            Event::new(t(4), quote),
+            Event::new(t(5), trade),
+            Event::new(t(6), session),
+        ]
+    }
+
+    #[test]
+    fn perturb_scales_every_price_after_the_cut_by_one_uniform_factor_each() {
+        let (seed, amp) = (9, 0.05);
+        let mut p = Perturb::new(VecFeed::new(events()), t(2), seed, amp);
+        // The factors the feed must have drawn, in order: one per event
+        // after the cut.
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let mut k = || 1.0 + amp * (2.0 * (rng.next_u64() as f64 / u64::MAX as f64) - 1.0);
+        let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
+        assert_eq!(p.peek().map(|e| e.ts), Some(t(1)));
+        let got: Vec<Event> = std::iter::from_fn(|| p.next()).collect();
+        assert_eq!(got.len(), 6);
+        // At or before the cut: untouched.
+        assert_eq!(format!("{:?}", &got[..2]), format!("{:?}", &events()[..2]));
+        let EventKind::Bar(b) = got[2].kind else {
+            panic!()
+        };
+        let k1 = k();
+        assert!((1.0 - amp..=1.0 + amp).contains(&k1) && k1 != 1.0);
+        assert!(close(b.open, 10.0 * k1) && close(b.high, 12.0 * k1));
+        assert!(close(b.low, 9.0 * k1) && close(b.close, 11.0 * k1));
+        assert_eq!(b.volume, 5.0, "volume is not a price");
+        let EventKind::Quote(q) = got[3].kind else {
+            panic!()
+        };
+        let k2 = k();
+        assert!(close(q.bid, 10.0 * k2) && close(q.ask, 10.5 * k2));
+        assert_eq!((q.bid_size, q.ask_size), (1.0, 2.0));
+        let EventKind::Trade(tr) = got[4].kind else {
+            panic!()
+        };
+        assert!(close(tr.price, 10.2 * k()));
+        assert_eq!(tr.size, 3.0);
+        assert!(matches!(got[5].kind, EventKind::Session(_)));
+        assert!(p.peek().is_none() && p.next().is_none());
+
+        // Many draws stay in the band and centre on 1.
+        let many: Vec<f64> = (0..2000).map(|_| k()).collect();
+        assert!(many.iter().all(|f| (1.0 - amp..=1.0 + amp).contains(f)));
+        let mean = many.iter().sum::<f64>() / many.len() as f64;
+        assert!((mean - 1.0).abs() < 0.005, "{mean}");
+    }
+
+    fn cmd(n: i64) -> Command {
+        Command::Subscribe {
+            sym: SymbolId(n as u32),
+        }
+    }
+
+    fn log() -> Command {
+        Command::Log {
+            strategy: None,
+            level: LogLevel::Info,
+            msg: "x".into(),
+        }
+    }
+
+    #[test]
+    fn cuts_spread_over_commands_and_ignore_logs() {
+        let mut journal: Vec<(Timestamp, Command)> = (1..=10).map(|s| (t(s), cmd(s))).collect();
+        journal.push((t(100), log()));
+        journal.insert(0, (t(0), log()));
+        // Indices 9·k/4 for k = 1..3 of the ten commands: 2, 4, 6.
+        assert_eq!(auto_cuts(&journal, 3), [t(3), t(5), t(7)]);
+        assert_eq!(auto_cuts(&journal, 0), Vec::<Timestamp>::new());
+        assert_eq!(auto_cuts(&[(t(1), log())], 3), Vec::<Timestamp>::new());
+        let same: Vec<(Timestamp, Command)> = (0..5).map(|n| (t(7), cmd(n))).collect();
+        assert_eq!(auto_cuts(&same, 3), [t(7)], "one instant, one cut");
+
+        let upto = orders_until(&journal, t(3));
+        assert_eq!(upto, [(t(1), cmd(1)), (t(2), cmd(2)), (t(3), cmd(3))]);
+    }
+
+    #[test]
+    fn a_leak_says_where_and_what() {
+        let leak = Leak {
+            cut: t(5),
+            index: 2,
+            clean: Some((t(4), cmd(1))),
+            perturbed: None,
+        };
+        assert_eq!(
+            leak.to_string(),
+            format!(
+                "lookahead: command #2 at or before {} differs when only later prices change\n  clean:     Some(({:?}, Subscribe {{ sym: SymbolId(1) }}))\n  perturbed: None",
+                t(5),
+                t(4)
+            )
+        );
+    }
+}

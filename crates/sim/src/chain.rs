@@ -314,6 +314,230 @@ mod tests {
         assert_eq!(m.quote_greeks(&id, f64::NAN, monday()), None);
     }
 
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-12
+    }
+
+    #[test]
+    fn the_vol_skews_with_moneyness_and_is_floored() {
+        let m = ChainModel::default();
+        assert!(close(m.vol(600.0, 600.0), 0.20));
+        assert!(close(m.vol(600.0, 660.0), 0.20 - 0.10 * 1.1f64.ln()));
+        assert!(close(m.vol(600.0, 540.0), 0.20 - 0.10 * 0.9f64.ln()));
+        let steep = ChainModel { skew: -10.0, ..m };
+        assert_eq!(steep.vol(100.0, 200.0), 0.01, "floored at 1%");
+    }
+
+    #[test]
+    fn the_spread_is_the_wider_of_a_floor_and_a_fraction_and_bids_stay_positive() {
+        let m = ChainModel::default(); // 0.01 or 2%
+        let (b, a) = m.touch(10.0);
+        assert!(close(b, 9.8) && close(a, 10.2), "{b} {a}");
+        let (b, a) = m.touch(0.1);
+        assert!(close(b, 0.09) && close(a, 0.11), "{b} {a}");
+        assert_eq!(m.touch(0.004).0, 0.0);
+        assert!(close(m.touch(0.004).1, 0.014));
+        // No quote at a spot that is not a price.
+        let id = contract(Right::Put, 600, jiff::civil::date(2026, 1, 16));
+        for spot in [0.0, -1.0, f64::INFINITY] {
+            assert_eq!(m.quote(&id, spot, monday()), None, "{spot}");
+        }
+    }
+
+    fn whole(underlying: &str) -> ChainRequest {
+        ChainRequest {
+            underlying: underlying.into(),
+            expiry_from: jiff::civil::date(2026, 1, 1),
+            expiry_to: jiff::civil::date(2027, 1, 1),
+            right: None,
+            strike_min: None,
+            strike_max: None,
+        }
+    }
+
+    #[test]
+    fn the_chain_lists_weekly_fridays_on_a_strike_grid_around_spot() {
+        let chain = ModelChain::new("SPY", ChainModel::default());
+        let c = chain.listed(600.0, monday(), &whole("SPY"));
+        // ±30% of 600 on the 5-wide grid (the widest no more than 1% of
+        // spot): 420 to 780, 73 strikes, puts and calls, eight Fridays.
+        assert_eq!(c.len(), 8 * 2 * 73);
+        let mut expiries = BTreeSet::new();
+        let mut strikes = BTreeSet::new();
+        for q in &c {
+            let InstrumentId::EquityOption { expiry, strike, .. } = &q.id else {
+                panic!()
+            };
+            expiries.insert(*expiry);
+            strikes.insert(strike.0);
+        }
+        let fridays: Vec<Date> = (0..8)
+            .map(|w| {
+                jiff::civil::date(2026, 1, 9)
+                    .checked_add((7 * w).days())
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(expiries.into_iter().collect::<Vec<_>>(), fridays);
+        assert_eq!(
+            strikes.first().copied(),
+            Some(rust_decimal::Decimal::from(420))
+        );
+        assert_eq!(
+            strikes.last().copied(),
+            Some(rust_decimal::Decimal::from(780))
+        );
+        assert!(strikes.contains(&rust_decimal::Decimal::from(605)));
+        assert!(c.windows(2).all(|w| w[0].id < w[1].id), "sorted");
+
+        // From a Saturday the first expiry is the next Friday; on a Friday
+        // before its close, that Friday; after its close, the next.
+        let first = |now: Timestamp| {
+            chain
+                .listed(600.0, now, &whole("SPY"))
+                .iter()
+                .filter_map(|q| match &q.id {
+                    InstrumentId::EquityOption { expiry, .. } => Some(*expiry),
+                    _ => None,
+                })
+                .min()
+        };
+        let day = 86_400;
+        assert_eq!(
+            first(Timestamp::from_secs(1_767_625_200 + 5 * day)),
+            Some(jiff::civil::date(2026, 1, 16))
+        );
+        assert_eq!(
+            first(Timestamp::from_secs(1_767_625_200 + 4 * day)),
+            Some(jiff::civil::date(2026, 1, 9))
+        );
+        assert_eq!(
+            first(Timestamp::from_secs(1_767_625_200 + 4 * day + 8 * 3600)),
+            Some(jiff::civil::date(2026, 1, 16)),
+            "23:00 UTC Friday: that Friday has closed"
+        );
+    }
+
+    #[test]
+    fn the_underlyings_prices_move_spot_and_quote_subscribed_contracts() {
+        let friday = jiff::civil::date(2026, 1, 16);
+        let mut inst = Instruments::new();
+        let spy = inst.intern(stratwright_core::Instrument::with_defaults(
+            InstrumentId::equity("SPY"),
+        ));
+        let qqq = inst.intern(stratwright_core::Instrument::with_defaults(
+            InstrumentId::equity("QQQ"),
+        ));
+        let put = inst.intern(stratwright_core::Instrument::with_defaults(contract(
+            Right::Put,
+            600,
+            friday,
+        )));
+        let other = inst.intern(stratwright_core::Instrument::with_defaults(
+            InstrumentId::EquityOption {
+                underlying: "QQQ".into(),
+                expiry: friday,
+                right: Right::Put,
+                strike: Price(rust_decimal::Decimal::from(500)),
+            },
+        ));
+        let subscribed: BTreeSet<SymbolId> = [spy, qqq, put, other].into();
+        let m = ChainModel::default();
+        let mut chain = ModelChain::new("SPY", m);
+        let req = DataRequest::OptionChain(whole("SPY"));
+        // Before any price: an error answer; other requests are not ours.
+        assert!(matches!(
+            chain.answer(monday(), &req, &inst),
+            Some(DataPayload::Error(e)) if e == "no price for SPY yet"
+        ));
+        assert!(
+            chain
+                .answer(monday(), &DataRequest::OptionChain(whole("QQQ")), &inst)
+                .is_none()
+        );
+        assert!(
+            chain
+                .answer(monday(), &DataRequest::Account, &inst)
+                .is_none()
+        );
+
+        let ev = |kind| Event::new(monday(), kind);
+        let bar = |sym, close| {
+            ev(EventKind::Bar(stratwright_core::Bar {
+                sym,
+                span_secs: 60,
+                open: close,
+                high: close,
+                low: close,
+                close,
+                volume: 1.0,
+            }))
+        };
+        let quote = |sym, bid, ask| {
+            ev(EventKind::Quote(Quote {
+                sym,
+                bid,
+                ask,
+                bid_size: 1.0,
+                ask_size: 1.0,
+            }))
+        };
+        let trade = |sym, price| {
+            ev(EventKind::Trade(stratwright_core::Trade {
+                sym,
+                price,
+                size: 1.0,
+            }))
+        };
+        let quotes_at =
+            |chain: &mut ModelChain, e: &Event| chain.quotes_before(e, &subscribed, &inst);
+        let want = |spot: f64| {
+            let (bid, ask) = m
+                .quote(&contract(Right::Put, 600, friday), spot, monday())
+                .unwrap();
+            vec![Quote {
+                sym: put,
+                bid,
+                ask,
+                bid_size: 10.0,
+                ask_size: 10.0,
+            }]
+        };
+        // Only the SPY contract, at the new spot, from a bar, a trade or a
+        // two-sided quote's mid.
+        assert_eq!(quotes_at(&mut chain, &bar(spy, 600.0)), want(600.0));
+        assert_eq!(quotes_at(&mut chain, &trade(spy, 590.0)), want(590.0));
+        assert_eq!(
+            quotes_at(&mut chain, &quote(spy, 609.0, 611.0)),
+            want(610.0)
+        );
+        assert_eq!(
+            quotes_at(&mut chain, &quote(spy, 610.0, 610.0)),
+            want(610.0),
+            "locked is fine"
+        );
+        // Not the underlying, one-sided, crossed or not a price: nothing,
+        // and spot stays.
+        for e in [
+            bar(qqq, 400.0),
+            trade(qqq, 400.0),
+            quote(qqq, 399.0, 401.0),
+            quote(spy, 0.0, 611.0),
+            quote(spy, 612.0, 611.0),
+            bar(spy, f64::NAN),
+            trade(spy, 0.0),
+            ev(EventKind::Session(stratwright_core::SessionEvent::new(
+                stratwright_core::SessionPhase::Open,
+            ))),
+        ] {
+            assert!(quotes_at(&mut chain, &e).is_empty(), "{e:?}");
+        }
+        assert_eq!(chain.spot, Some(610.0));
+        assert!(
+            matches!(chain.answer(monday(), &req, &inst), Some(DataPayload::OptionChain(c)) if !c.is_empty())
+        );
+    }
+
     /// Chain answers carry the model's IV and Greeks, the time of asking,
     /// and no open interest: nothing a backtest cannot know.
     #[test]

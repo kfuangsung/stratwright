@@ -297,7 +297,204 @@ svg{{width:100%;height:auto;border:1px solid #8884}}polyline{{fill:none;stroke:#
 
 #[cfg(test)]
 mod tests {
+    use rust_decimal_macros::dec;
+    use stratwright_core::{ClientOrderId, Money, Qty};
+
     use super::*;
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() <= 1e-9 * (1.0 + b.abs())
+    }
+
+    fn fill(
+        side: Side,
+        qty: rust_decimal::Decimal,
+        px: rust_decimal::Decimal,
+        mid: Option<f64>,
+    ) -> FillRecord {
+        FillRecord {
+            ts: Timestamp::from_secs(1),
+            cid: ClientOrderId::from_random_bits(1),
+            sym: SymbolId(0),
+            side,
+            qty: Qty(qty),
+            px: Price(px),
+            fee: Money::ZERO,
+            maker: false,
+            mid,
+        }
+    }
+
+    #[test]
+    fn the_recorder_samples_at_a_close_and_at_a_new_utc_day() {
+        let day = 86_400;
+        let t = Timestamp::from_secs;
+        let mut l = Ledger::new(Money(dec!(100)));
+        let mut rec = Recorder::default();
+        let none = |_| None;
+        // Neither: nothing.
+        rec.end_instant(t(10), t(20), &l, none);
+        assert!(rec.sessions.is_empty() && rec.days.is_empty());
+        // A close: a session sample, once.
+        rec.saw_close();
+        rec.end_instant(t(30), t(40), &l, none);
+        rec.end_instant(t(40), t(50), &l, none);
+        assert_eq!(rec.sessions, [(t(30), 100.0)]);
+        assert!(rec.days.is_empty());
+        // The next instant on another UTC day: a day sample.
+        l.apply_account(&stratwright_core::AccountEvent::Cash {
+            amount: Money(dec!(5)),
+            reason: stratwright_core::CashReason::Interest,
+        })
+        .unwrap();
+        rec.end_instant(t(day - 1), t(day), &l, none);
+        assert_eq!(rec.days, [(t(day - 1), 105.0)]);
+        assert_eq!(rec.sessions.len(), 1);
+        // A position with no mark: NaN, not a guess.
+        l.apply(&stratwright_core::Fill::at_price(
+            SymbolId(0),
+            Side::Buy,
+            Qty(dec!(1)),
+            Price(dec!(1)),
+            Money::ZERO,
+            1,
+        ))
+        .unwrap();
+        rec.saw_close();
+        rec.end_instant(t(day + 5), t(day + 6), &l, none);
+        assert!(rec.sessions[1].1.is_nan());
+    }
+
+    /// Three sessions: +10%, −10%, +10%; three fills, two of them against a
+    /// quote.
+    fn report() -> Report {
+        let t = Timestamp::from_secs;
+        let rec = Recorder {
+            sessions: vec![(t(1), 110.0), (t(2), 99.0), (t(3), 108.9)],
+            days: vec![(t(3), 1.0)],
+            ..Recorder::default()
+        };
+        let fills = [
+            fill(Side::Buy, dec!(10), dec!(101), Some(100.0)), // 100 bp paid on 1010
+            fill(Side::Sell, dec!(5), dec!(99.5), Some(100.0)), // 50 bp paid on 497.5
+            fill(Side::Buy, dec!(1), dec!(50), None),
+            fill(Side::Buy, dec!(1), dec!(50), Some(0.0)),
+        ];
+        Report::build(
+            100.0,
+            &rec,
+            &Ledger::new(Money::ZERO),
+            &fills,
+            Some("a <b> & c".into()),
+        )
+    }
+
+    #[test]
+    fn a_report_by_hand() {
+        let r = report();
+        assert_eq!(
+            (r.period, r.periods_per_year),
+            ("session", 252.0),
+            "sessions win"
+        );
+        assert_eq!((r.initial, r.final_equity), (100.0, 108.9));
+        for (got, want) in r.returns.iter().zip([0.1, -0.1, 0.1]) {
+            assert!(close(*got, want), "{:?}", r.returns);
+        }
+        assert!(close(r.total_return, 0.089));
+        let (m, s) = (0.1 / 3.0, (0.08f64 / 6.0).sqrt());
+        assert!(close(r.mean, m) && close(r.sd, s), "{} {}", r.mean, r.sd);
+        assert!(close(r.sharpe, m / s * 252f64.sqrt()), "{}", r.sharpe);
+        // Downside deviation over all three periods: √(0.01 / 3).
+        assert!(
+            close(r.sortino, m / (0.01f64 / 3.0).sqrt() * 252f64.sqrt()),
+            "{}",
+            r.sortino
+        );
+        assert!(close(r.max_drawdown, 0.1));
+        assert_eq!(r.fills, 4);
+        assert!(close(r.traded_notional, 1010.0 + 497.5 + 50.0 + 50.0));
+        assert!(close(
+            r.turnover,
+            r.traded_notional / ((110.0 + 99.0 + 108.9) / 3.0)
+        ));
+        assert!(
+            close(r.slippage_bps, (100.0 * 1010.0 + 50.0 * 497.5) / 1507.5),
+            "{}",
+            r.slippage_bps
+        );
+
+        // Without sessions, UTC days; no quotes, no slippage; no equity, no
+        // turnover.
+        let rec = Recorder {
+            days: vec![(Timestamp::from_secs(1), 0.0)],
+            ..Recorder::default()
+        };
+        let r = Report::build(
+            100.0,
+            &rec,
+            &Ledger::new(Money::ZERO),
+            &[fill(Side::Buy, dec!(1), dec!(5), None)],
+            None,
+        );
+        assert_eq!((r.period, r.periods_per_year), ("utc-day", 365.0));
+        assert!(r.slippage_bps.is_nan() && r.turnover.is_nan());
+        assert!(close(r.total_return, -1.0));
+    }
+
+    #[test]
+    fn a_report_prints_as_text_csv_and_html() {
+        let r = report();
+        let s = r.summary();
+        assert!(
+            s.starts_with("equity 100.00 → 108.90 (+8.90%) over 3 sessions\n"),
+            "{s}"
+        );
+        assert!(s.contains("max drawdown 10.00%"), "{s}");
+        assert!(s.contains("fills 4  fees 0.00  turnover "), "{s}");
+        assert!(s.contains("slippage vs mid 83.50 bp"), "{s}");
+        assert!(s.ends_with("HALTED: a <b> & c\n"), "{s}");
+        let mut quiet = report();
+        quiet.slippage_bps = f64::NAN;
+        quiet.halted = None;
+        let s = quiet.summary();
+        assert!(
+            s.contains("slippage vs mid n/a (no quotes)") && !s.contains("HALTED"),
+            "{s}"
+        );
+
+        assert_eq!(
+            r.curve_csv(),
+            "ts_ns,equity\n1000000000,110\n2000000000,99\n3000000000,108.9\n"
+        );
+
+        let h = r.to_html("Run <1> & co");
+        assert!(h.starts_with("<!DOCTYPE html>"), "{h}");
+        assert!(h.contains("<title>Run &lt;1&gt; &amp; co</title>"), "{h}");
+        assert!(
+            h.contains("<p class=\"halt\">Halted: a &lt;b&gt; &amp; c</p>"),
+            "{h}"
+        );
+        // 110 at the top, 99 at the bottom, 108.9 nine tenths of the way up.
+        assert!(
+            h.contains(r#"<polyline points="0.0,0.0 450.0,260.0 900.0,26.0"/>"#),
+            "{h}"
+        );
+        assert!(
+            h.contains("<tr><th>Period</th><td>session (3 of them)</td></tr>"),
+            "{h}"
+        );
+        // A flat curve sits on the floor of the chart.
+        let mut flat = report();
+        flat.curve = vec![
+            (Timestamp::from_secs(1), 5.0),
+            (Timestamp::from_secs(2), 5.0),
+        ];
+        assert!(
+            flat.to_html("f")
+                .contains(r#"points="0.0,260.0 900.0,260.0""#)
+        );
+    }
 
     #[test]
     fn drawdown_and_moments() {
@@ -306,6 +503,11 @@ mod tests {
         assert!((mean(&[1.0, 2.0, 3.0]) - 2.0).abs() < 1e-12);
         assert!((sd(&[1.0, 2.0, 3.0]) - 1.0).abs() < 1e-12);
         assert!(sd(&[1.0]).is_nan());
+        assert!(sd(&[]).is_nan() && mean(&[]).is_nan());
+        assert!(
+            (sd(&[1.0, 3.0]) - 2f64.sqrt()).abs() < 1e-12,
+            "two are enough"
+        );
     }
 
     #[test]

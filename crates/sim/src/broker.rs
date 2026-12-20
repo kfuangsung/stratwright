@@ -1326,6 +1326,194 @@ mod tests {
             .collect()
     }
 
+    fn setup_with(model: Box<dyn FillModel>) -> (SimBroker, SymbolId) {
+        let mut inst = Instruments::default();
+        let sym = inst.intern(Instrument::with_defaults(InstrumentId::Equity {
+            ticker: "SPY".into(),
+        }));
+        let b = SimBroker::new(VenueCapabilities::permissive(), inst, model)
+            .with_latency(Box::new(FixedLatency(Duration::from_millis(5))));
+        (b, sym)
+    }
+
+    fn trade(ts: i64, sym: SymbolId, price: f64, size: f64) -> Event {
+        Event::new(
+            Timestamp::from_secs(ts),
+            EventKind::Trade(stratwright_core::Trade { sym, price, size }),
+        )
+    }
+
+    fn day_bar(ts: i64, sym: SymbolId, span_secs: u32, open: f64, close: f64) -> Event {
+        Event::new(
+            Timestamp::from_secs(ts),
+            EventKind::Bar(Bar {
+                sym,
+                span_secs,
+                open,
+                high: open.max(close) + 1.0,
+                low: open.min(close) - 1.0,
+                close,
+                volume: 1e6,
+            }),
+        )
+    }
+
+    fn fill_of(u: &OrderUpdate) -> Option<(Decimal, Decimal)> {
+        match u {
+            OrderUpdate::Fill {
+                cum_qty, avg_px, ..
+            } => Some((cum_qty.0, avg_px.0)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn partial_fills_on_trades_average_their_prices() {
+        let (mut b, sym) = setup_with(Box::new(crate::models::Participation {
+            inner: crate::models::LimitTradeThrough,
+            max_frac: 0.5,
+        }));
+        b.send(
+            Timestamp::from_secs(1),
+            &submit(
+                1,
+                sym,
+                Side::Buy,
+                dec!(5),
+                OrderKind::Market,
+                TimeInForce::Gtc,
+            ),
+        );
+        b.arrive_until(Timestamp::from_secs(2));
+        drain(&mut b);
+        b.on_market(&trade(3, sym, 10.0, 6.0)); // half of 6: 3
+        b.on_market(&trade(4, sym, 9.0, 8.0)); // half of 8 is 4, 2 left
+        let fills: Vec<(Decimal, Decimal)> = drain(&mut b)
+            .iter()
+            .filter_map(|(_, u)| fill_of(u))
+            .collect();
+        assert_eq!(fills, [(dec!(3), dec!(10)), (dec!(5), dec!(9.6))]);
+        assert_eq!(b.open_orders(), 0);
+        assert_eq!(b.stats().fills, 2);
+        // The venue kept the last trade, for its marks.
+        assert_eq!(b.mark(sym), Some(Price(dec!(9))));
+    }
+
+    #[test]
+    fn auction_orders_wait_for_their_auction() {
+        let (mut b, sym) = setup();
+        b.send(
+            Timestamp::from_secs(1),
+            &submit(
+                1,
+                sym,
+                Side::Buy,
+                dec!(1),
+                OrderKind::Market,
+                TimeInForce::Opg,
+            ),
+        );
+        b.send(
+            Timestamp::from_secs(1),
+            &submit(
+                2,
+                sym,
+                Side::Buy,
+                dec!(1),
+                OrderKind::Market,
+                TimeInForce::Cls,
+            ),
+        );
+        b.arrive_until(Timestamp::from_secs(2));
+        drain(&mut b);
+        // Before the open, and on a minute bar: neither fills.
+        b.on_market(&day_bar(3, sym, 60, 100.0, 101.0));
+        assert!(drain(&mut b).is_empty());
+        // After the open, the opening order takes the next bar's open; the
+        // closing order waits for the daily bar's close.
+        b.on_market(&Event::new(
+            Timestamp::from_secs(4),
+            EventKind::Session(SessionEvent::new(SessionPhase::Open)),
+        ));
+        b.on_market(&day_bar(5, sym, 60, 102.0, 103.0));
+        let r = drain(&mut b);
+        assert_eq!(r.len(), 1);
+        assert_eq!(fill_of(&r[0].1), Some((dec!(1), dec!(102))));
+        b.on_market(&day_bar(6, sym, 86_400, 99.0, 104.5));
+        let r = drain(&mut b);
+        assert_eq!(fill_of(&r[0].1), Some((dec!(1), dec!(104.5))));
+        assert_eq!(b.open_orders(), 0);
+    }
+
+    #[test]
+    fn fill_or_kill_takes_all_or_nothing_and_stops_trigger_at_the_stop() {
+        let (mut b, sym) = setup_with(Box::new(crate::models::Participation {
+            inner: QuoteTouch,
+            max_frac: 1.0,
+        }));
+        // 100 shown at the ask: 101 is too many, 100 is all of it.
+        b.on_market(&quote(1, sym, 99.0, 100.0));
+        b.send(
+            Timestamp::from_secs(1),
+            &submit(
+                1,
+                sym,
+                Side::Buy,
+                dec!(101),
+                OrderKind::Market,
+                TimeInForce::Fok,
+            ),
+        );
+        b.send(
+            Timestamp::from_secs(1),
+            &submit(
+                2,
+                sym,
+                Side::Buy,
+                dec!(100),
+                OrderKind::Market,
+                TimeInForce::Fok,
+            ),
+        );
+        b.arrive_until(Timestamp::from_secs(2));
+        let r = drain(&mut b);
+        let ups: Vec<&OrderUpdate> = r.iter().map(|(_, u)| u).collect();
+        assert_eq!(ups.len(), 4, "{ups:?}");
+        assert_eq!(*ups[1], OrderUpdate::Canceled, "{ups:?}");
+        assert_eq!(fill_of(ups[3]), Some((dec!(100), dec!(100))), "{ups:?}");
+
+        // A buy stop at 101 triggers when the ask reaches it exactly; a
+        // one-sided quote triggers nothing.
+        let stop = |cid, side, px| {
+            submit(
+                cid,
+                sym,
+                side,
+                dec!(1),
+                OrderKind::Stop { stop: Price(px) },
+                TimeInForce::Gtc,
+            )
+        };
+        b.send(Timestamp::from_secs(3), &stop(3, Side::Buy, dec!(101)));
+        b.send(Timestamp::from_secs(3), &stop(4, Side::Sell, dec!(98)));
+        b.arrive_until(Timestamp::from_secs(4));
+        drain(&mut b);
+        b.on_market(&quote(5, sym, 0.0, 102.0));
+        b.on_market(&quote(5, sym, 97.0, 0.0));
+        assert!(drain(&mut b).is_empty(), "one-sided quotes trigger no stop");
+        b.on_market(&quote(6, sym, 100.5, 101.0));
+        let r = drain(&mut b);
+        assert_eq!(r.len(), 1);
+        assert_eq!(fill_of(&r[0].1), Some((dec!(1), dec!(101))));
+        b.on_market(&quote(7, sym, 98.0, 98.5));
+        let r = drain(&mut b);
+        assert_eq!(
+            fill_of(&r[0].1),
+            Some((dec!(1), dec!(98))),
+            "a sell stop at its bid"
+        );
+    }
+
     #[test]
     fn market_order_waits_out_latency_then_fills_at_the_touch() {
         let (mut b, sym) = setup();
@@ -1361,6 +1549,14 @@ mod tests {
         );
         assert_eq!(b.open_orders(), 0);
         assert_eq!(b.fills()[0].mid, Some(100.0));
+        assert_eq!(
+            b.stats(),
+            BrokerStats {
+                accepted: 1,
+                fills: 1,
+                ..BrokerStats::default()
+            }
+        );
     }
 
     #[test]
@@ -1421,6 +1617,15 @@ mod tests {
             "order 7 dies at the close"
         );
         assert_eq!(b.open_orders(), 0);
+        assert_eq!(
+            b.stats(),
+            BrokerStats {
+                accepted: 1,
+                rejected: 2,
+                expired: 1,
+                ..BrokerStats::default()
+            }
+        );
     }
 
     #[test]
@@ -1465,6 +1670,16 @@ mod tests {
         b.arrive_until(Timestamp::from_secs(4));
         let r = drain(&mut b);
         assert_eq!(r[1].1, OrderUpdate::Canceled);
+        assert_eq!(
+            b.stats(),
+            BrokerStats {
+                accepted: 3,
+                fills: 1,
+                canceled: 1,
+                replaced: 1,
+                ..BrokerStats::default()
+            }
+        );
     }
 
     #[test]
@@ -1515,6 +1730,14 @@ mod tests {
         ));
         let r = drain(&mut b);
         assert!(matches!(r[0].1, OrderUpdate::Fill { avg_px, .. } if avg_px == Price(dec!(97.25))));
+        assert_eq!(
+            b.stats(),
+            BrokerStats {
+                accepted: 2,
+                fills: 2,
+                ..BrokerStats::default()
+            }
+        );
     }
 
     fn opt(strike: i64, right: Right) -> Instrument {
@@ -1616,6 +1839,64 @@ mod tests {
         assert_eq!(
             exp.iter().filter(|u| **u == OrderUpdate::Expired).count(),
             2
+        );
+        assert_eq!(
+            b.stats(),
+            BrokerStats {
+                accepted: 4,
+                fills: 2,
+                expired: 2,
+                ..BrokerStats::default()
+            }
+        );
+    }
+
+    #[test]
+    fn a_combo_fills_at_exactly_its_net_limit_per_unit() {
+        let (mut b, _spy) = setup();
+        let (c1, c2) = (SymbolId(1), SymbolId(2));
+        for (sym, k) in [(c1, 700), (c2, 750)] {
+            b.send(
+                Timestamp::from_secs(1),
+                &Command::Register {
+                    sym,
+                    instrument: opt(k, Right::Call),
+                },
+            );
+        }
+        b.on_market(&quote(5, c1, 20.0, 21.0));
+        b.on_market(&quote(5, c2, 5.0, 5.5));
+        // Two units of 2 legs each: per unit, 2 × 21 − 2 × 5 = 32 debit.
+        let combo = |cid: u128, limit: Decimal| Command::SubmitCombo {
+            strategy: StrategyId(0),
+            combo: ClientOrderId::from_random_bits(cid),
+            legs: vec![
+                leg(cid, c1, Side::Buy, dec!(4)),
+                leg(cid + 1, c2, Side::Sell, dec!(4)),
+            ],
+            units: Qty(dec!(2)),
+            net_limit: Some(Price(limit)),
+            tif: TimeInForce::Ioc,
+        };
+        b.send(Timestamp::from_secs(10), &combo(10, dec!(31.99)));
+        b.send(Timestamp::from_secs(10), &combo(20, dec!(32)));
+        b.arrive_until(Timestamp::from_secs(11));
+        let ups = drain_orders(&mut b);
+        let fills = ups
+            .iter()
+            .filter(|u| matches!(u, OrderUpdate::Fill { .. }))
+            .count();
+        assert_eq!(fills, 2, "{ups:?}");
+        assert_eq!((b.position(c1), b.position(c2)), (dec!(4), dec!(-4)));
+        assert_eq!(
+            b.stats(),
+            BrokerStats {
+                accepted: 4,
+                fills: 2,
+                canceled: 2,
+                ..BrokerStats::default()
+            },
+            "the 31.99 limit, IOC, is canceled leg by leg"
         );
     }
 
@@ -2291,6 +2572,104 @@ mod tests {
         assert!(u.iter().all(|u| matches!(u, OrderUpdate::Rejected(RejectReason::Other(m)) if m.contains("exceeds the 0 available"))), "{u:?}");
     }
 
+    #[test]
+    fn a_close_counts_only_its_own_side_and_symbol() {
+        use stratwright_core::PositionIntent::*;
+        let (b, spy) = setup();
+        let mut b = b.with_cash(Money(dec!(10000)));
+        let put = SymbolId(1);
+        b.send(
+            Timestamp::from_secs(0),
+            &Command::Register {
+                sym: put,
+                instrument: opt(590, Right::Put),
+            },
+        );
+        b.on_market(&quote(1, spy, 99.0, 101.0));
+        assert_eq!(
+            b.latest_quote(spy).map(|q| (q.bid, q.ask)),
+            Some((99.0, 101.0))
+        );
+        assert_eq!(b.latest_quote(put), None);
+        let mut n = 0;
+        let mut send = |b: &mut SimBroker, sym, side, qty, pi| {
+            n += 1;
+            let mut c = submit(
+                n,
+                sym,
+                side,
+                qty,
+                OrderKind::Limit {
+                    limit: Price(dec!(110)),
+                },
+                TimeInForce::Gtc,
+            );
+            if let Command::Submit { intent, .. } = &mut c {
+                intent.position_intent = pi;
+            }
+            b.send(Timestamp::from_secs(10 + n as i64), &c);
+            b.arrive_until(Timestamp::from_secs(11 + n as i64));
+            drain_orders(b)
+        };
+        send(&mut b, spy, Side::Buy, dec!(5), Some(BuyToOpen));
+        // A buy cannot close a long, whatever is working.
+        let u = send(&mut b, spy, Side::Buy, dec!(1), Some(BuyToClose));
+        assert!(
+            matches!(&u[..], [OrderUpdate::Rejected(RejectReason::Other(m))] if m.contains("exceeds the 0 available")),
+            "{u:?}"
+        );
+        // A sell resting on another symbol holds none of SPY, alone or as
+        // a combo's leg.
+        b.on_market(&quote(30, put, 1.0, 1.2));
+        let u = send(&mut b, put, Side::Sell, dec!(1), None);
+        assert_eq!(u, [OrderUpdate::Accepted]);
+        let (l1, i1) = leg(20, put, Side::Sell, dec!(1));
+        let (l2, i2) = leg(21, put, Side::Sell, dec!(1));
+        b.send(
+            Timestamp::from_secs(40),
+            &Command::SubmitCombo {
+                strategy: StrategyId(0),
+                combo: l1,
+                legs: vec![(l1, i1), (l2, i2)],
+                units: Qty(dec!(1)),
+                net_limit: Some(Price(dec!(-100))),
+                tif: TimeInForce::Gtc,
+            },
+        );
+        b.arrive_until(Timestamp::from_secs(41));
+        assert_eq!(drain_orders(&mut b).len(), 2, "two legs accepted, working");
+        let u = send(&mut b, spy, Side::Sell, dec!(5), Some(SellToClose));
+        assert_eq!(u, [OrderUpdate::Accepted], "all five");
+
+        // A replace may not reuse an id the venue has seen.
+        b.send(
+            Timestamp::from_secs(50),
+            &Command::Replace {
+                strategy: StrategyId(0),
+                cid: ClientOrderId::from_random_bits(4),
+                new_cid: ClientOrderId::from_random_bits(1),
+                qty: Qty(dec!(4)),
+                kind: OrderKind::Limit {
+                    limit: Price(dec!(111)),
+                },
+            },
+        );
+        b.arrive_until(Timestamp::from_secs(51));
+        assert_eq!(drain_orders(&mut b), [OrderUpdate::ReplaceRejected]);
+        assert_eq!(b.stats().replaced, 0);
+        // A cancel is counted.
+        b.send(
+            Timestamp::from_secs(60),
+            &Command::Cancel {
+                strategy: StrategyId(0),
+                cid: ClientOrderId::from_random_bits(4),
+            },
+        );
+        b.arrive_until(Timestamp::from_secs(61));
+        assert_eq!(drain_orders(&mut b), [OrderUpdate::Canceled]);
+        assert_eq!(b.stats().canceled, 1);
+    }
+
     fn drain_orders(b: &mut SimBroker) -> Vec<OrderUpdate> {
         all(b)
             .into_iter()
@@ -2319,8 +2698,72 @@ mod tests {
                 instrument: opt(690, Right::Put),
             },
         );
-        b.on_market(&quote(1, call, 1.0, 1.1));
-        b.on_market(&quote(1, put, 1.0, 1.1));
+        // A call a cent out of the money, and a put on an underlying the
+        // venue has no price for.
+        let (otm, blind) = (SymbolId(3), SymbolId(4));
+        b.send(
+            Timestamp::from_secs(0),
+            &Command::Register {
+                sym: otm,
+                instrument: opt(701, Right::Call),
+            },
+        );
+        b.send(
+            Timestamp::from_secs(0),
+            &Command::Register {
+                sym: blind,
+                instrument: Instrument::with_defaults(InstrumentId::EquityOption {
+                    underlying: "QQQ".into(),
+                    expiry: jiff::civil::date(2026, 12, 18),
+                    right: Right::Put,
+                    strike: Price(Decimal::from(500)),
+                }),
+            },
+        );
+        for sym in [call, put, otm, blind] {
+            b.on_market(&quote(1, sym, 1.0, 1.1));
+        }
+        for (cid, sym) in [(3, otm), (4, blind)] {
+            b.send(
+                Timestamp::from_secs(1),
+                &submit(
+                    cid,
+                    sym,
+                    Side::Buy,
+                    dec!(1),
+                    OrderKind::Market,
+                    TimeInForce::Day,
+                ),
+            );
+        }
+        // A bid resting on SPY, which does not expire.
+        b.send(
+            Timestamp::from_secs(1),
+            &submit(
+                6,
+                spy,
+                Side::Buy,
+                dec!(1),
+                OrderKind::Limit {
+                    limit: Price(dec!(1)),
+                },
+                TimeInForce::Gtc,
+            ),
+        );
+        // A bid resting on the call when it expires.
+        b.send(
+            Timestamp::from_secs(1),
+            &submit(
+                5,
+                call,
+                Side::Buy,
+                dec!(1),
+                OrderKind::Limit {
+                    limit: Price(dec!(0.5)),
+                },
+                TimeInForce::Gtc,
+            ),
+        );
         b.send(
             Timestamp::from_secs(1),
             &submit(
@@ -2352,14 +2795,44 @@ mod tests {
             close,
             EventKind::Session(SessionEvent::new(SessionPhase::Close)),
         ));
-        let acct: Vec<AccountEvent> = all(&mut b)
+        let evs = all(&mut b);
+        let expired_orders: Vec<ClientOrderId> = evs
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::Order(o) if o.update == OrderUpdate::Expired => Some(o.cid),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(expired_orders, [ClientOrderId::from_random_bits(5)]);
+        let acct: Vec<AccountEvent> = evs
             .into_iter()
             .filter_map(|e| match e.kind {
                 EventKind::Account(a) => Some(a),
                 _ => None,
             })
             .collect();
-        assert_eq!(acct.len(), 2);
+        assert_eq!(acct.len(), 3);
+        let AccountEvent::OptionExpiry {
+            option,
+            kind,
+            fills,
+            ..
+        } = &acct[2]
+        else {
+            panic!()
+        };
+        assert_eq!(
+            (*option, *kind, fills.len()),
+            (otm, ExpiryKind::Expired, 1),
+            "a cent out"
+        );
+        assert_eq!(b.position(otm), dec!(0));
+        assert_eq!(
+            b.position(blind),
+            dec!(1),
+            "left open: no price to settle at"
+        );
+        assert_eq!(b.open_orders(), 1, "the SPY bid works on");
         let AccountEvent::OptionExpiry { kind, fills, .. } = &acct[0] else {
             panic!()
         };
@@ -2375,7 +2848,11 @@ mod tests {
         };
         assert_eq!((*kind, fills.len()), (ExpiryKind::Expired, 1));
         assert_eq!((b.position(call), b.position(spy)), (dec!(0), dec!(200)));
-        assert_eq!(b.stats().option_expiries, 2);
+        let st = b.stats();
+        assert_eq!(
+            (st.option_expiries, st.unsettled_expiries, st.expired),
+            (3, 1, 1)
+        );
     }
 
     #[test]
@@ -2412,10 +2889,17 @@ mod tests {
             Timestamp::from_secs(3),
             EventKind::Corporate(CorporateAction::Split {
                 sym: spy,
-                from: 1,
-                to: 4,
+                from: 2,
+                to: 3,
             }),
         ));
+        // A split with a zero side changes nothing.
+        for (from, to) in [(0, 3), (2, 0)] {
+            b.on_market(&Event::new(
+                Timestamp::from_secs(3),
+                EventKind::Corporate(CorporateAction::Split { sym: spy, from, to }),
+            ));
+        }
         b.on_market(&Event::new(
             Timestamp::from_secs(4),
             EventKind::Corporate(CorporateAction::CashDividend {
@@ -2427,14 +2911,16 @@ mod tests {
         assert!(matches!(&evs[0].kind, EventKind::Order(o) if o.update == OrderUpdate::Canceled));
         assert!(matches!(
             &evs[1].kind,
-            EventKind::Account(AccountEvent::Split { from: 1, to: 4, .. })
+            EventKind::Account(AccountEvent::Split { from: 2, to: 3, .. })
         ));
         assert!(
-            matches!(&evs[2].kind, EventKind::Account(AccountEvent::Cash { amount, .. }) if *amount == Money(dec!(10)))
+            matches!(&evs[2].kind, EventKind::Account(AccountEvent::Cash { amount, .. }) if *amount == Money(dec!(3.75)))
         );
-        assert_eq!(b.position(spy), dec!(40));
+        assert_eq!(evs.len(), 3);
+        assert_eq!(b.position(spy), dec!(15));
+        assert_eq!(b.stats().canceled, 1);
         // The venue's books took the split and the dividend too.
-        assert_eq!(b.book().qty(spy), Qty(dec!(40)));
+        assert_eq!(b.book().qty(spy), Qty(dec!(15)));
         let f = b.fills()[0];
         let cost = stratwright_core::notional(f.qty, f.px, 1);
         let p = b.book().position(spy).unwrap();
@@ -2445,7 +2931,7 @@ mod tests {
         );
         assert_eq!(
             b.book().cash(),
-            Money(dec!(10) - cost.0 - f.fee.0),
+            Money(dec!(3.75) - cost.0 - f.fee.0),
             "dividend booked"
         );
     }
