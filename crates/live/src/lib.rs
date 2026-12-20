@@ -29,8 +29,8 @@ pub use clock::Clock;
 pub use journal::{Input, Journal, Record, ReplayReport, read, read_valid, replay, seed_of};
 pub use recon::{CID_PREFIX, parse_cid, render_cid};
 pub use runner::{
-    Control, Handles, Health, Inputs, LiveConfig, LiveError, MarketTx, Summary, channels, run,
-    spawn_watchdog,
+    Control, DataTimeouts, Handles, Health, Inputs, LiveConfig, LiveError, MarketTx, Summary,
+    channels, run, spawn_watchdog,
 };
 pub use sim_venue::{DryRun, SimVenue};
 pub use venue::{OrderState, Snapshot, Venue, VenueError, VenueOrder};
