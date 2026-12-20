@@ -122,6 +122,13 @@ enum Cmd {
         /// `avg_entry_price`. A journal that already began ignores it.
         #[arg(long, value_name = "FILE", requires = "dry_run")]
         seed_account: Option<PathBuf>,
+        /// On the journal's first start, the strategies start from these
+        /// states. JSON: an object from a strategy, by id ("1") or name, to
+        /// the text its `load` takes. Refused if a strategy saves no state
+        /// or does not take it, and by a journal that began from other
+        /// states (one that began from these ignores it).
+        #[arg(long, value_name = "FILE")]
+        seed_state: Option<PathBuf>,
     },
     /// Trade on a LIVE, real-money Alpaca account. Needs --live,
     /// STRATWRIGHT_MODE=live, a terminal, and a typed confirmation naming
@@ -130,6 +137,9 @@ enum Cmd {
         config: PathBuf,
         #[arg(long)]
         live: bool,
+        /// As for `paper`.
+        #[arg(long, value_name = "FILE")]
+        seed_state: Option<PathBuf>,
     },
     /// Check a paper (or dry-run, or live) config as a start would, without
     /// starting: the registry's check, the config, every strategy's
@@ -144,6 +154,9 @@ enum Cmd {
         /// As `live` starts: live caps.
         #[arg(long)]
         live: bool,
+        /// As a start takes it: each state tried on its strategy.
+        #[arg(long, value_name = "FILE")]
+        seed_state: Option<PathBuf>,
     },
     /// Replay a paper config's journal through a fresh engine and check that
     /// it reproduces every command, and every checkpoint's state.
@@ -473,27 +486,36 @@ fn real_main() -> Result<(), String> {
             config,
             dry_run,
             seed_account,
+            seed_state,
         } => {
             let cfg = paper::read_checked(registry::registry(), &config)?;
+            let seed_state = seed_state.as_deref();
             if dry_run {
-                print!("{}", paper::dry_run(cfg, config, seed_account.as_deref())?);
+                let seed_account = seed_account.as_deref();
+                print!("{}", paper::dry_run(cfg, config, seed_account, seed_state)?);
             } else {
-                print!("{}", paper::paper(cfg, config)?);
+                print!("{}", paper::paper(cfg, config, seed_state)?);
             }
         }
         Cmd::Check {
             config,
             dry_run,
             live,
+            seed_state,
         } => {
             let cfg = paper::read_checked(registry::registry(), &config)?;
-            print!("{}", paper::check(cfg, &config, dry_run, live)?);
+            let seed_state = seed_state.as_deref();
+            print!("{}", paper::check(cfg, &config, dry_run, live, seed_state)?);
         }
-        Cmd::Live { config, live } => {
+        Cmd::Live {
+            config,
+            live,
+            seed_state,
+        } => {
             // The flag is checked before the config is even read.
             paper::live_preflight(live, Some("live"), true)?;
             let cfg = paper::read_checked(registry::registry(), &config)?;
-            println!("{}", paper::live(cfg, live, config)?);
+            println!("{}", paper::live(cfg, live, config, seed_state.as_deref())?);
         }
         Cmd::Decisions(DecisionsCmd::Export {
             config,

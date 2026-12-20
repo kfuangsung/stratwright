@@ -82,6 +82,7 @@ fn live_orders_get_simulated_twins_and_the_gap_is_measured() {
             target: None,
             adopted: vec![],
             cash: None,
+            seeded: vec![],
         },
         quote(1, 99.99, 100.01),
         // A: marketable; the venue filled it two cents worse than the ask.
@@ -159,6 +160,7 @@ fn orders_sent_on_a_stale_quote_are_left_out_of_the_statistics() {
             target: None,
             adopted: vec![],
             cash: None,
+            seeded: vec![],
         },
         quote(1, 99.99, 100.01),
         // Two minutes without a quote, then a marketable buy.

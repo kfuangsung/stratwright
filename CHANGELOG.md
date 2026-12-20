@@ -9,6 +9,30 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **Seeded strategy states** (`paper|live [--dry-run] CONFIG --seed-state
+  FILE`, and `check CONFIG --seed-state FILE`). On a journal's first
+  start, strategies start from states given in FILE: a JSON object from a
+  strategy, by id (`"1"`) or name, to the text its `load` takes. That's for
+  a cutover from another program, or a new journal after a change that a
+  replay can't cross, when strategies keep risk inputs only the old run
+  knows. Each state is loaded before the engine starts (so `on_start` sees
+  it) and before anything is adopted. It is journaled in that first
+  `Start` (`seeded`), so a replay or restart takes it from there and never
+  reads the file again. With `--seed-account`, a dry run rehearses the
+  whole cutover. Refused, before keys are read or anything is written:
+  - a key that names no strategy, or a name two strategies share;
+  - a strategy that saves no state;
+  - a state its strategy doesn't take: its `load` panics, it reports a
+    `load_error`, or it then saves nothing.
+
+  A journal that began from the same states treats the flag as done (a
+  restart can keep it); one that began from other states, or none,
+  refuses it.
+- **`Engine::seed_state(id, state)`** and **`Strategy::load_error()`**.
+  `seed_state` loads a strategy's state before the engine first starts;
+  `load_error` (default `None`) lets a strategy say why a load didn't
+  take. `LiveConfig::seed_state` and `journal::Seeded` carry them through
+  the runtime.
 - **`stratwright check CONFIG [--dry-run | --live]`** checks a config as
   a start would, without starting. It runs the registry's check, the
   config, every strategy's factory and the exercisers' checks, the caps,
@@ -389,6 +413,8 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Changed
 
+- `EngineError` has a `SeedState` variant, and `Record::Start` a
+  `seeded` field (omitted when empty, so older journals read as before).
 - An option chain request now waits up to 60 s for its answer, not 15 s:
   on Alpaca it takes the snapshots and the contract list (open interest),
   page by page. Other data requests keep 15 s.

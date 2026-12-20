@@ -88,6 +88,7 @@ fn recorded(saves: bool) -> (Vec<Record>, Engine) {
         target: Some(journal::build_target()),
         adopted: vec![],
         cash: None,
+        seeded: vec![],
     }];
     let emit = |out: &mut Vec<Record>, cmds: Vec<Command>| {
         if !cmds.is_empty() {
@@ -500,6 +501,7 @@ fn resume_path_replays_every_journal_shape_as_resume_does_whatever_it_keeps() {
         target: Some(journal::build_target()),
         adopted: vec![],
         cash: None,
+        seeded: vec![],
     });
     same_as_resume(&write(dir.path(), "two", &two, ""), true);
     // An output after the restored checkpoint, and one in a journal with

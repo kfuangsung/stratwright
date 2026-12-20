@@ -11,7 +11,7 @@
 //!   are refused.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
     sync::atomic::Ordering::Relaxed,
@@ -25,7 +25,9 @@ use stratwright_core::{
     EventKind, Instrument, InstrumentId, Instruments, LogLevel, Money, Price, StrategyId, Timestamp,
 };
 use stratwright_engine::{Engine, EngineConfig};
-use stratwright_live::{Clock, DataTimeouts, LiveConfig, channels, journal, run, spawn_watchdog};
+use stratwright_live::{
+    Clock, DataTimeouts, LiveConfig, Seeded, channels, journal, run, spawn_watchdog,
+};
 use stratwright_strategies::{Exerciser, ExerciserConfig};
 
 /// Hard caps on paper (the plan's ground rules).
@@ -1007,11 +1009,14 @@ pub fn live_config(cfg: &PaperConfig, seed: u64, seeded: bool) -> Result<LiveCon
     Ok(lc)
 }
 
-pub fn paper(cfg: PaperConfig, path: PathBuf) -> Result<String, String> {
+/// `seed_state` ([`read_seed_state`]): on the journal's first start, the
+/// strategies start from these states.
+pub fn paper(cfg: PaperConfig, path: PathBuf, seed_state: Option<&Path>) -> Result<String, String> {
     if std::env::var("STRATWRIGHT_MODE").as_deref() != Ok("paper") {
         return Err("refusing: run under scripts/paper-env.sh (paper keys only)".into());
     }
-    session(cfg, Mode::Paper, path, None)
+    let seed_state = seed_state.map(read_seed_state).transpose()?;
+    session(cfg, Mode::Paper, path, None, seed_state)
 }
 
 /// `paper --dry-run`: the paper session on Alpaca market data (polled over
@@ -1026,17 +1031,105 @@ pub fn paper(cfg: PaperConfig, path: PathBuf) -> Result<String, String> {
 /// `seed_account` ([`read_seed_account`]): on the dry journal's first
 /// start, adopt from that recorded account instead of the real one, and
 /// take its cash in place of `budget_usd`. The first `Start` records both,
-/// so a restart or replay never reads the file again.
+/// so a restart or replay never reads the file again. `seed_state`, as for
+/// [`paper`]: with both, a dry run rehearses a cutover from another
+/// program, its book and its strategies' states.
 pub fn dry_run(
     cfg: PaperConfig,
     path: PathBuf,
     seed_account: Option<&Path>,
+    seed_state: Option<&Path>,
 ) -> Result<String, String> {
     if std::env::var("STRATWRIGHT_MODE").as_deref() != Ok("paper") {
         return Err("refusing: run under scripts/paper-env.sh (paper keys only)".into());
     }
     let seed_account = seed_account.map(read_seed_account).transpose()?;
-    session(cfg, Mode::DryRun, path, seed_account)
+    let seed_state = seed_state.map(read_seed_state).transpose()?;
+    session(cfg, Mode::DryRun, path, seed_account, seed_state)
+}
+
+/// Strategies' states for a journal's first start (`--seed-state`): a
+/// JSON object from a strategy, by its id (`"1"`) or its name, to the text
+/// its `load` takes (what its `save` gives). A key of digits is always an
+/// id.
+pub fn read_seed_state(path: &Path) -> Result<BTreeMap<String, String>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let states: BTreeMap<String, String> = serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "{}: not an object of strategy ids or names to states: {e}",
+            path.display()
+        )
+    })?;
+    if states.is_empty() {
+        return Err(format!("{}: no states", path.display()));
+    }
+    Ok(states)
+}
+
+/// The strategies of `engine` that `states` name, in id order: a key of
+/// digits is an id, any other the name of exactly one strategy.
+fn seeds_for(engine: &Engine, states: &BTreeMap<String, String>) -> Result<Vec<Seeded>, String> {
+    let names: Vec<&str> = (0..)
+        .map_while(|i| engine.strategy_name(StrategyId(i)))
+        .collect();
+    let mut by_id: BTreeMap<u16, (&str, &str)> = BTreeMap::new();
+    for (key, state) in states {
+        let id = if !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit()) {
+            key.parse::<u16>()
+                .ok()
+                .filter(|&i| usize::from(i) < names.len())
+        } else {
+            let named: Vec<u16> = (0..names.len())
+                .filter(|&i| names[i] == key)
+                .map(|i| i as u16)
+                .collect();
+            if named.len() > 1 {
+                return Err(format!(
+                    "seed state: {} strategies are named {key:?}: give its id",
+                    named.len()
+                ));
+            }
+            named.first().copied()
+        };
+        let Some(id) = id else {
+            return Err(format!("seed state: {key:?} names no strategy"));
+        };
+        if let Some((other, _)) = by_id.insert(id, (key, state)) {
+            return Err(format!(
+                "seed state: {other:?} and {key:?} are both strategy {id}"
+            ));
+        }
+    }
+    Ok(by_id
+        .into_iter()
+        .map(|(id, (_, state))| Seeded {
+            strategy: StrategyId(id),
+            state: state.to_owned(),
+        })
+        .collect())
+}
+
+/// Runs `f` with panics unreported: a strategy's `load` may panic on a
+/// state it does not read, and the refusal says why already. Only where
+/// no other thread runs (a start's checks come before any).
+fn quietly<T>(f: impl FnOnce() -> T) -> T {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let out = f();
+    std::panic::set_hook(hook);
+    out
+}
+
+/// The states the journal at `path` began from: its first record's, if
+/// that is a `Start`.
+fn began_from(path: &Path) -> Result<Option<Vec<Seeded>>, String> {
+    let first = journal::records(path)
+        .and_then(|mut it| it.next().transpose())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(match first {
+        Some((_, journal::Record::Start { seeded, .. })) => Some(seeded),
+        _ => None,
+    })
 }
 
 /// A recorded account for `paper --dry-run --seed-account`: an
@@ -1140,7 +1233,12 @@ pub fn live_phrase(account: &str) -> String {
 
 /// Trades on a **live** Alpaca account, with the same strategies, caps and
 /// journal as `paper`. Never run by stratwright's own automation (ADR-0008).
-pub fn live(cfg: PaperConfig, flag: bool, path: PathBuf) -> Result<String, String> {
+pub fn live(
+    cfg: PaperConfig,
+    flag: bool,
+    path: PathBuf,
+    seed_state: Option<&Path>,
+) -> Result<String, String> {
     use std::io::IsTerminal;
     let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
     live_preflight(
@@ -1161,7 +1259,8 @@ pub fn live(cfg: PaperConfig, flag: bool, path: PathBuf) -> Result<String, Strin
         cfg.limits.effective().open_orders,
         cfg.limits.effective().daily_loss,
     );
-    session(cfg, Mode::Live, path, None)
+    let seed_state = seed_state.map(read_seed_state).transpose()?;
+    session(cfg, Mode::Live, path, None, seed_state)
 }
 
 /// The config file's new `text` as the running session reads it: its
@@ -1262,12 +1361,17 @@ struct Planned {
     lc: LiveConfig,
     seed_account: Option<stratwright_core::AccountSnapshot>,
     note: Option<String>,
+    /// The states this start gives strategies (in `lc` too).
+    seeded: Vec<Seeded>,
+    /// The journal began from the states given: nothing to seed.
+    seeds_taken: bool,
 }
 
 fn plan(
     mut cfg: PaperConfig,
     mode: Mode,
     seed_account: Option<stratwright_core::AccountSnapshot>,
+    seed_state: Option<BTreeMap<String, String>>,
 ) -> Result<Planned, String> {
     seed_allowed(mode, seed_account.is_some())?;
     if mode == Mode::DryRun {
@@ -1325,7 +1429,33 @@ fn plan(
     if existed {
         startup.extend(settings);
     }
-    let lc = live_config(&cfg, seed, seed_account.is_some())?;
+    // Strategies' states: for a journal's first start, which tries them
+    // on an engine of its own; a journal that began took them, or refuses.
+    let (seeded, seeds_taken) = match seed_state {
+        None => (vec![], false),
+        Some(states) => {
+            let seeds = seeds_for(&engine, &states)?;
+            if existed {
+                if began_from(&cfg.journal)?.as_ref() != Some(&seeds) {
+                    return Err(format!(
+                        "refusing: {} has begun, and not from these states: a seeded state \
+                         is only for a journal's first start",
+                        cfg.journal.display()
+                    ));
+                }
+                (vec![], true)
+            } else {
+                let mut probe = build_engine(&origin, seed)?;
+                for s in &seeds {
+                    quietly(|| probe.seed_state(s.strategy, &s.state))
+                        .map_err(|e| e.to_string())?;
+                }
+                (seeds, false)
+            }
+        }
+    };
+    let mut lc = live_config(&cfg, seed, seed_account.is_some())?;
+    lc.seed_state.clone_from(&seeded);
     Ok(Planned {
         cfg,
         caps,
@@ -1338,6 +1468,8 @@ fn plan(
         lc,
         seed_account,
         note,
+        seeded,
+        seeds_taken,
     })
 }
 
@@ -1355,7 +1487,13 @@ fn plan(
 /// journal has begun. If it has, it lists what in the file differs from
 /// the config the journal began with: the settings a start sends that
 /// change something ([`reload_changes`]).
-pub fn check(cfg: PaperConfig, path: &Path, dry_run: bool, live: bool) -> Result<String, String> {
+pub fn check(
+    cfg: PaperConfig,
+    path: &Path,
+    dry_run: bool,
+    live: bool,
+    seed_state: Option<&Path>,
+) -> Result<String, String> {
     use std::fmt::Write as _;
     let mode = match (dry_run, live) {
         (true, true) => return Err("refusing: --dry-run or --live, not both".into()),
@@ -1363,7 +1501,8 @@ pub fn check(cfg: PaperConfig, path: &Path, dry_run: bool, live: bool) -> Result
         (false, true) => Mode::Live,
         (false, false) => Mode::Paper,
     };
-    let p = plan(cfg, mode, None)?;
+    let seed_state = seed_state.map(read_seed_state).transpose()?;
+    let p = plan(cfg, mode, None, seed_state)?;
     let c = &p.cfg;
     let exercisers = c.exerciser.len();
     let mut what = std::collections::BTreeMap::new();
@@ -1387,6 +1526,20 @@ pub fn check(cfg: PaperConfig, path: &Path, dry_run: bool, live: bool) -> Result
     let mut out = format!("ok: a {kind} session of {} would start\n", path.display());
     for (id, w) in &what {
         let _ = writeln!(out, "strategy {id}: {w}");
+    }
+    for s in &p.seeded {
+        let _ = writeln!(
+            out,
+            "seed state: strategy {} starts from the {} bytes given",
+            s.strategy,
+            s.state.len()
+        );
+    }
+    if p.seeds_taken {
+        let _ = writeln!(
+            out,
+            "seed state: the journal began from these states; a start seeds nothing"
+        );
     }
     let lim = c.effective();
     let _ = writeln!(
@@ -1443,6 +1596,7 @@ fn session(
     mode: Mode,
     path: PathBuf,
     seed_account: Option<stratwright_core::AccountSnapshot>,
+    seed_state: Option<BTreeMap<String, String>>,
 ) -> Result<String, String> {
     let Planned {
         cfg,
@@ -1455,11 +1609,18 @@ fn session(
         lc,
         seed_account,
         note,
+        seeds_taken,
         ..
-    } = plan(cfg, mode, seed_account)?;
+    } = plan(cfg, mode, seed_account, seed_state)?;
     let creds = Credentials::from_env()?;
     if let Some(n) = note {
         eprintln!("{n}");
+    }
+    if seeds_taken {
+        eprintln!(
+            "note: {} began from the states given (--seed-state): nothing to seed",
+            cfg.journal.display()
+        );
     }
     let lim = cfg.effective();
     if let Some(dir) = cfg.journal.parent() {
@@ -2294,7 +2455,7 @@ every_minutes = 30
     #[test]
     fn live_refuses_before_reading_keys() {
         // No --live: refused at once, whatever the environment holds.
-        let e = live(cfg(""), false, PathBuf::from("unused.toml")).unwrap_err();
+        let e = live(cfg(""), false, PathBuf::from("unused.toml"), None).unwrap_err();
         assert!(e.contains("--live"), "{e}");
     }
 
@@ -2304,7 +2465,7 @@ every_minutes = 30
         if std::env::var("STRATWRIGHT_MODE").as_deref() == Ok("paper") {
             return;
         }
-        let e = paper(cfg(""), PathBuf::from("unused.toml")).unwrap_err();
+        let e = paper(cfg(""), PathBuf::from("unused.toml"), None).unwrap_err();
         assert!(e.contains("paper-env.sh"), "{e}");
     }
 }
@@ -2362,6 +2523,85 @@ slow = 20
 weight = 0.1
 "#;
 
+    /// Seeds go to the strategies they name, by id or name, in id order; a
+    /// name two strategies share must be given by id. The plan hands them
+    /// to the session; an archived journal (its first start in its
+    /// archive) refuses them.
+    #[test]
+    fn seeds_go_to_the_strategies_they_name_in_id_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("j.jsonl");
+        let sma = "[[strategy]]\nkind = \"sma_cross\"\nsymbol = \"SPY\"\nfast = 5\nslow = 20\nweight = 0.1\n";
+        let text = format!(
+            "journal = {journal:?}\nseed = 1\nbudget_usd = 1000\n\
+             [[exerciser]]\nsymbol = \"BTC/USD\"\nqty = \"0.0001\"\nevery_minutes = 30\n\
+             {sma}{sma}"
+        );
+        let c = PaperConfig::parse(&text).unwrap();
+        let engine = build_engine(&c, 1).unwrap();
+        let ex = engine.strategy_name(StrategyId(0)).unwrap().to_owned();
+        let m = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect()
+        };
+        let seeded = |id, state: &str| Seeded {
+            strategy: StrategyId(id),
+            state: state.into(),
+        };
+        assert_eq!(
+            seeds_for(&engine, &m(&[("2", "b"), (&ex, "a")])),
+            Ok(vec![seeded(0, "a"), seeded(2, "b")])
+        );
+        assert_eq!(
+            seeds_for(&engine, &m(&[("sma5x20", "x")])),
+            Err("seed state: 2 strategies are named \"sma5x20\": give its id".into())
+        );
+        for key in ["", "3", "70000", "-1", "1 "] {
+            assert_eq!(
+                seeds_for(&engine, &m(&[(key, "x")])),
+                Err(format!("seed state: {key:?} names no strategy"))
+            );
+        }
+
+        let state = engine_state(&c, 1);
+        let p = plan(c.clone(), Mode::DryRun, None, Some(m(&[("1", &state)]))).unwrap();
+        assert_eq!(p.seeded, [seeded(1, &state)]);
+        assert_eq!(p.lc.seed_state, p.seeded);
+        assert!(!p.seeds_taken);
+        let p = plan(c.clone(), Mode::DryRun, None, None).unwrap();
+        assert!(p.seeded.is_empty() && p.lc.seed_state.is_empty());
+
+        let link = journal::Record::Link {
+            archive: "j.dry.1.jsonl".into(),
+            sha256: "0".repeat(64),
+            records: 9,
+            part: 1,
+            seed: 1,
+            target: None,
+        };
+        let dry = dry_journal(&journal);
+        std::fs::write(&dry, serde_json::to_string(&link).unwrap() + "\n").unwrap();
+        std::fs::write(origin_path(&dry), &text).unwrap();
+        assert_eq!(
+            plan(c, Mode::DryRun, None, Some(m(&[("1", &state)]))).err(),
+            Some(format!(
+                "refusing: {} has begun, and not from these states: a seeded state is only \
+                 for a journal's first start",
+                dry.display()
+            ))
+        );
+    }
+
+    /// Strategy `id`'s state as a fresh engine of `c` saves it.
+    fn engine_state(c: &PaperConfig, id: u16) -> String {
+        build_engine(c, 1).unwrap().snapshot().strategies()[usize::from(id)]
+            .state
+            .clone()
+            .unwrap()
+    }
+
     /// `check` numbers strategies as the engine does (exercisers, then
     /// tables) and names what each trades; it takes one kind of session.
     #[test]
@@ -2376,7 +2616,7 @@ weight = 0.1
              [[strategy]]\nkind = \"sma_cross\"\nsymbol = \"QQQ\"\nfast = 2\nslow = 9\nweight = 0.2\n"
         );
         let c = PaperConfig::parse(&text).unwrap();
-        let out = check(c.clone(), Path::new("c.toml"), true, false).unwrap();
+        let out = check(c.clone(), Path::new("c.toml"), true, false, None).unwrap();
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines[0], "ok: a dry-run session of c.toml would start");
         assert_eq!(
@@ -2389,7 +2629,7 @@ weight = 0.1
             ]
         );
         assert_eq!(
-            check(c.clone(), Path::new("c.toml"), true, true).unwrap_err(),
+            check(c.clone(), Path::new("c.toml"), true, true, None).unwrap_err(),
             "refusing: --dry-run or --live, not both"
         );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
@@ -2397,7 +2637,7 @@ weight = 0.1
         // What the session would send first: on a new journal only the
         // caps record (its strategies are built from this file); on one
         // that began, every setting too, as absolute values.
-        let p = plan(c.clone(), Mode::DryRun, None).unwrap();
+        let p = plan(c.clone(), Mode::DryRun, None, None).unwrap();
         assert!(!p.existed);
         assert_eq!(p.startup, [caps_record(&p.caps)]);
         let dry = dry_journal(&journal);
@@ -2407,10 +2647,11 @@ weight = 0.1
             target: None,
             adopted: vec![],
             cash: None,
+            seeded: vec![],
         };
         std::fs::write(&dry, serde_json::to_string(&start).unwrap() + "\n").unwrap();
         std::fs::write(origin_path(&dry), &text).unwrap();
-        let p = plan(c.clone(), Mode::DryRun, None).unwrap();
+        let p = plan(c.clone(), Mode::DryRun, None, None).unwrap();
         assert!(p.existed);
         let mut want = vec![caps_record(&p.caps)];
         want.extend(hot_settings(&p.cfg).unwrap());
@@ -2646,6 +2887,7 @@ every_minutes = 30
             target: Some(journal::build_target()),
             adopted: vec![],
             cash: None,
+            seeded: vec![],
         }];
         let cmds = e.start(ts).unwrap().to_vec();
         records.push(journal::Record::Out { cmds });
@@ -2736,6 +2978,7 @@ every_minutes = 30
             target: Some(journal::build_target()),
             adopted: vec![],
             cash: None,
+            seeded: vec![],
         }];
         let cmds = e.start(t(0)).unwrap().to_vec();
         records.push(journal::Record::Out { cmds });
@@ -2825,6 +3068,7 @@ every_minutes = 30
             target: Some(journal::build_target()),
             adopted: vec![],
             cash: None,
+            seeded: vec![],
         }];
         let cmds = e.start(ts).unwrap().to_vec();
         records.push(journal::Record::Out { cmds });
@@ -2965,6 +3209,7 @@ every_minutes = 30
             target: Some(journal::build_target()),
             adopted: vec![],
             cash: None,
+            seeded: vec![],
         }];
         let cmds = e.start(t(0)).unwrap().to_vec();
         records.push(journal::Record::Out { cmds });

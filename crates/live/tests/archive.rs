@@ -104,6 +104,7 @@ fn sessions(n: usize, at_stop: bool) -> (Vec<Record>, Vec<usize>) {
             target: Some(journal::build_target()),
             adopted: vec![],
             cash: None,
+            seeded: vec![],
         });
         let cmds = e.start(t(t0)).unwrap().to_vec();
         emit(&mut out, cmds);
@@ -434,6 +435,7 @@ fn a_checkpoint_right_after_the_first_start_is_a_cut_but_not_after_a_link() {
         target: Some(journal::build_target()),
         adopted: vec![],
         cash: None,
+        seeded: vec![],
     }];
     assert!(e.start(t(0)).unwrap().is_empty());
     records.push(journal::checkpoint(&e, t(0)).unwrap());

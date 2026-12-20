@@ -86,6 +86,11 @@ pub struct LiveConfig {
     /// seeded from a recorded account: a real account's cash is not one
     /// engine's alone. The account must report its cash.
     pub adopt_cash: bool,
+    /// On a journal's first start, give these strategies these states
+    /// ([`Engine::seed_state`]) before the engine starts and before
+    /// anything is adopted, and journal them in that first `Start`. A
+    /// journal that began refuses them: its strategies' states are its own.
+    pub seed_state: Vec<crate::journal::Seeded>,
     /// Called with each `Log` command (they are journaled regardless), and
     /// with the runtime's own notes (strategy `None`): how a restart
     /// resumed.
@@ -107,6 +112,7 @@ impl LiveConfig {
             checkpoint_every: Some(Duration::from_secs(15 * 60)),
             adopt: Vec::new(),
             adopt_cash: false,
+            seed_state: Vec::new(),
             log: None,
         }
     }
@@ -808,6 +814,16 @@ pub async fn run<V: Venue>(
         valid,
         session_open,
     } = open_journal(&mut engine, &cfg)?;
+    if replayed && !cfg.seed_state.is_empty() {
+        return Err(LiveError::Engine(EngineError::SeedState(format!(
+            "{} has begun: only a journal's first start takes a seeded state",
+            cfg.journal.display()
+        ))));
+    }
+    // The states first, so a state a strategy refuses costs no venue call.
+    for s in &cfg.seed_state {
+        engine.seed_state(s.strategy, &s.state)?;
+    }
     // A journal's first start takes in what the venue holds, before
     // anything is written: a refusal leaves the journal as it was.
     let (adopted, cash) = if replayed || (cfg.adopt.is_empty() && !cfg.adopt_cash) {
@@ -950,8 +966,28 @@ pub async fn run<V: Venue>(
             target: Some(crate::journal::build_target()),
             adopted: adopted.clone(),
             cash,
+            seeded: core.cfg.seed_state.clone(),
         })?;
         cmds.extend_from_slice(core.engine.start(ts)?);
+        if let Some(log) = core.cfg.log
+            && !core.cfg.seed_state.is_empty()
+        {
+            let list: Vec<String> = core
+                .cfg
+                .seed_state
+                .iter()
+                .map(|s| {
+                    let name = core.engine.strategy_name(s.strategy).unwrap_or("?");
+                    format!("{} ({name}, {} bytes)", s.strategy, s.state.len())
+                })
+                .collect();
+            log(
+                ts,
+                None,
+                LogLevel::Info,
+                &format!("seeded the state of strategies {}", list.join(", ")),
+            );
+        }
         if let (Some(log), Some(c)) = (core.cfg.log, cash) {
             let note = if c == configured {
                 String::new()

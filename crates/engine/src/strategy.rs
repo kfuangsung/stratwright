@@ -56,6 +56,15 @@ pub trait Strategy: Send {
     /// `on_start` is not called again: the strategy goes on from the next
     /// event.
     fn load(&mut self, _state: &str) {}
+
+    /// Why the last [`load`](Self::load) did not take, if it did not: a
+    /// state from another version, a value out of range. `None`, the
+    /// default, if it took or the strategy cannot tell. Asked after a
+    /// seeded state is loaded ([`Engine::seed_state`](crate::Engine::seed_state)),
+    /// which is then refused with this reason.
+    fn load_error(&self) -> Option<String> {
+        None
+    }
 }
 
 /// A strategy's view of the engine during one callback. Reads see the state
