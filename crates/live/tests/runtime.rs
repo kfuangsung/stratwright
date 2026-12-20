@@ -106,6 +106,9 @@ struct Book {
     account_asks: usize,
     /// It never answers an `Account` request.
     account_hangs: bool,
+    /// How long it takes to answer each kind of data request (by
+    /// [`stratwright_live::DataTimeouts::of`]'s name); else at once.
+    answer_after: BTreeMap<&'static str, Duration>,
     /// Times it was asked to look for account activity.
     activity_polls: usize,
     script: VecDeque<Mode>,
@@ -205,6 +208,11 @@ impl Venue for MockVenue {
     async fn answer(&self, req: &DataRequest) -> DataPayload {
         if matches!(req, DataRequest::Account) && self.book.lock().unwrap().account_hangs {
             std::future::pending::<()>().await;
+        }
+        let (_, kind) = stratwright_live::DataTimeouts::all(Duration::ZERO).of(req);
+        let after = self.book.lock().unwrap().answer_after.get(kind).copied();
+        if let Some(after) = after {
+            tokio::time::sleep(after).await;
         }
         match req {
             DataRequest::Quotes { syms } => DataPayload::Quotes(
@@ -1890,4 +1898,172 @@ async fn an_option_mismatch_is_graced_while_the_venue_is_asked_for_its_activity(
         why.contains("SPY270115P00500000: engine -1, venue 0"),
         "{why}"
     );
+}
+
+/// Asks once for each kind of data, a second in: bars, quotes, a chain,
+/// the account.
+struct Asker;
+
+impl Strategy for Asker {
+    fn name(&self) -> &str {
+        "asker"
+    }
+    fn on_start(&mut self, ctx: &mut Ctx<'_>) {
+        ctx.schedule(ctx.now().saturating_add(Duration::from_secs(1)), 0);
+    }
+    fn on_event(&mut self, ev: &Event, ctx: &mut Ctx<'_>) {
+        if let EventKind::Timer(_) = ev.kind {
+            let now = ctx.now();
+            ctx.request(DataRequest::Bars {
+                sym: SPY,
+                timeframe_secs: 60,
+                start: now.saturating_sub(Duration::from_secs(3600)),
+                end: now,
+                adjustment: None,
+            });
+            ctx.request(DataRequest::Quotes { syms: vec![SPY] });
+            let day = "2026-06-19".parse().unwrap();
+            ctx.request(DataRequest::OptionChain(stratwright_core::ChainRequest {
+                underlying: "SPY".into(),
+                expiry_from: day,
+                expiry_to: day,
+                right: None,
+                strike_min: None,
+                strike_max: None,
+            }));
+            ctx.request(DataRequest::Account);
+        }
+    }
+}
+
+/// Each kind of data request waits as long as its own limit says: an
+/// answer just inside it arrives, one just past it is a timeout that names
+/// the kind and the limit, and the late answer is dropped.
+#[tokio::test(start_paused = true)]
+async fn each_kind_of_data_request_waits_as_long_as_its_own_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    let mut inst = Instruments::new();
+    inst.intern(Instrument::with_defaults(InstrumentId::equity("SPY")));
+    let mut cfg = EngineConfig::new(VenueCapabilities::permissive(), Money(dec!(10000)));
+    cfg.seed = SEED;
+    let mut eng = Engine::new(cfg, inst);
+    eng.add_strategy(Box::new(Asker)).unwrap();
+    let secs = Duration::from_secs;
+    let book = Book {
+        answer_after: BTreeMap::from([
+            ("bars", secs(6)),
+            ("quotes", secs(9)),
+            ("option chain", secs(59)),
+            ("account", secs(21)),
+        ]),
+        ..Book::default()
+    };
+    let (s, _) = run_session(
+        &path,
+        eng,
+        book,
+        |lc| {
+            lc.data_timeouts = stratwright_live::DataTimeouts {
+                bars: secs(5),
+                quotes: secs(10),
+                option_chain: secs(60),
+                account: secs(20),
+            };
+        },
+        |_| {},
+        120,
+        u64::MAX,
+    )
+    .await;
+    s.unwrap();
+    let replies: Vec<(u64, DataPayload)> = journal::read(&path)
+        .unwrap()
+        .into_iter()
+        .filter_map(|r| match r {
+            journal::Record::In {
+                input: journal::Input::Data { req, payload },
+                ..
+            } => Some((req.0, payload)),
+            _ => None,
+        })
+        .collect();
+    let error = |e: &str| DataPayload::Error(e.into());
+    let quoted = |p: &DataPayload| matches!(p, DataPayload::Quotes(q) if q.len() == 1);
+    // In the order they came: requests 1 to 4 were bars, quotes, chain,
+    // account.
+    assert_eq!(replies.len(), 4, "{replies:?}");
+    assert_eq!(replies[0], (1, error("bars request timed out after 5s")));
+    assert!(replies[1].0 == 2 && quoted(&replies[1].1), "{replies:?}");
+    assert_eq!(
+        replies[2],
+        (4, error("account request timed out after 20s"))
+    );
+    assert_eq!(replies[3], (3, error("not scripted")));
+}
+
+#[test]
+fn data_timeouts_default_to_15_seconds_and_a_minute_for_a_chain() {
+    let d = stratwright_live::DataTimeouts::default();
+    let s = Duration::from_secs;
+    assert_eq!(
+        d,
+        stratwright_live::DataTimeouts {
+            bars: s(15),
+            quotes: s(15),
+            option_chain: s(60),
+            account: s(15),
+        }
+    );
+    assert_eq!(LiveConfig::new(1, "j".into()).data_timeouts, d);
+    assert_eq!(
+        stratwright_live::DataTimeouts::all(s(3)),
+        stratwright_live::DataTimeouts {
+            bars: s(3),
+            quotes: s(3),
+            option_chain: s(3),
+            account: s(3),
+        }
+    );
+}
+
+/// The account read that adopts at a journal's first start waits as long
+/// as the account's own limit: an answer at 20 s adopts under a 30 s limit
+/// and is refused under the default 15 s.
+#[tokio::test(start_paused = true)]
+async fn adoption_waits_as_long_as_the_account_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let slow = || Book {
+        answer_after: BTreeMap::from([("account", Duration::from_secs(20))]),
+        ..holding()
+    };
+    let path = dir.path().join("j.jsonl");
+    let (s, _) = run_session(
+        &path,
+        saving(3, dec!(1)),
+        slow(),
+        adopt_rules,
+        |_| {},
+        1,
+        u64::MAX,
+    )
+    .await;
+    assert_eq!(
+        s.unwrap_err().to_string(),
+        "adoption refused:\n  - the venue's account: no reply in time"
+    );
+    let (s, _) = run_session(
+        &path,
+        saving(3, dec!(1)),
+        slow(),
+        |lc| {
+            adopt_rules(lc);
+            lc.data_timeouts.account = Duration::from_secs(30);
+        },
+        |_| {},
+        1,
+        u64::MAX,
+    )
+    .await;
+    assert_eq!(s.unwrap().adopted, 2);
 }

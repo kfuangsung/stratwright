@@ -9,6 +9,15 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **Per-kind data timeouts.** `LiveConfig.data_timeouts: DataTimeouts`
+  holds one limit each for bars, quotes, option chains and the account,
+  with `DataTimeouts::all(limit)` and `of(&request)`. A timed-out request
+  is answered with an error that names its kind and limit, for example
+  `option chain request timed out after 60s`. The adoption account read
+  at a journal's first start uses the account limit. Paper configs take
+  `[data_timeouts]` with `bars_seconds`, `quotes_seconds`,
+  `option_chain_seconds` and `account_seconds` (more than zero; a change
+  needs a restart). **Breaking:** this replaces `LiveConfig.data_timeout`.
 - **`SessionEvent.opens_at`**: an `Open` carries the session's scheduled
   open as well as its close, also when it is announced late by a process
   started mid-session, whose event time is then the start. Alpaca takes
@@ -318,6 +327,9 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Changed
 
+- An option chain request now waits up to 60 s for its answer, not 15 s:
+  on Alpaca it takes the snapshots and the contract list (open interest),
+  page by page. Other data requests keep 15 s.
 - **Backtest reports value a one-sided book.** A position with no mark is
   valued at what closing it would take, first by the venue's quote and then
   by the engine's: a long at the bid (zero with no bid), a short at the ask

@@ -24,8 +24,8 @@ use std::{
 };
 
 use stratwright_core::{
-    ClientOrderId, Command, DataEvent, DataPayload, EventKind, LogLevel, Money, Price, Quote,
-    StrategyId, SymbolId, Timestamp,
+    ClientOrderId, Command, DataEvent, DataPayload, DataRequest, EventKind, LogLevel, Money, Price,
+    Quote, StrategyId, SymbolId, Timestamp,
 };
 use stratwright_engine::{Engine, EngineError, HaltKind, Stats};
 use tokio::{
@@ -55,7 +55,8 @@ pub struct LiveConfig {
     pub max_daily_loss: Option<Money>,
     /// Bars, trades and sessions buffered before new ones are dropped.
     pub market_buffer: usize,
-    pub data_timeout: Duration,
+    /// How long a data request may wait for the venue's answer, by kind.
+    pub data_timeouts: DataTimeouts,
     /// Halt when a subscribed symbol that should be trading (crypto always,
     /// anything else while the session is open) has had no quote, trade or
     /// bar for this long: strategies must not act on a dead feed.
@@ -93,13 +94,60 @@ impl LiveConfig {
             exec: ExecConfig::default(),
             max_daily_loss: None,
             market_buffer: 65_536,
-            data_timeout: Duration::from_secs(15),
+            data_timeouts: DataTimeouts::default(),
             stale_after: Some(Duration::from_secs(300)),
             reconcile_every: Some(Duration::from_secs(60)),
             reconcile_grace: Duration::from_secs(300),
             checkpoint_every: Some(Duration::from_secs(15 * 60)),
             adopt: Vec::new(),
             log: None,
+        }
+    }
+}
+
+/// How long the runtime waits for a venue to answer each kind of
+/// [`DataRequest`]. Past it, the strategy is answered with an error that
+/// names the kind and the limit. A late answer is dropped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataTimeouts {
+    pub bars: Duration,
+    pub quotes: Duration,
+    /// A chain can take many round trips: on Alpaca, the snapshots and
+    /// the contract list (open interest), page by page.
+    pub option_chain: Duration,
+    /// Also the account read that adopts positions at a journal's first
+    /// start.
+    pub account: Duration,
+}
+
+impl DataTimeouts {
+    /// The same limit for every kind.
+    pub const fn all(limit: Duration) -> Self {
+        Self {
+            bars: limit,
+            quotes: limit,
+            option_chain: limit,
+            account: limit,
+        }
+    }
+
+    /// The limit for `request`'s kind, and the kind's name.
+    pub fn of(&self, request: &DataRequest) -> (Duration, &'static str) {
+        match request {
+            DataRequest::Bars { .. } => (self.bars, "bars"),
+            DataRequest::Quotes { .. } => (self.quotes, "quotes"),
+            DataRequest::OptionChain(_) => (self.option_chain, "option chain"),
+            DataRequest::Account => (self.account, "account"),
+        }
+    }
+}
+
+impl Default for DataTimeouts {
+    /// 15 s each, but 60 s for an option chain.
+    fn default() -> Self {
+        Self {
+            option_chain: Duration::from_secs(60),
+            ..Self::all(Duration::from_secs(15))
         }
     }
 }
@@ -442,11 +490,16 @@ impl<V: Venue> Core<V> {
             Command::Request { req, request, .. } => {
                 let venue = self.venue.clone();
                 let tx = self.reports.clone();
-                let limit = self.cfg.data_timeout;
+                let (limit, kind) = self.cfg.data_timeouts.of(&request);
                 tokio::spawn(async move {
-                    let payload = timeout(limit, venue.answer(&request))
-                        .await
-                        .unwrap_or_else(|_| DataPayload::Error("data request timed out".into()));
+                    let payload =
+                        timeout(limit, venue.answer(&request))
+                            .await
+                            .unwrap_or_else(|_| {
+                                DataPayload::Error(format!(
+                                    "{kind} request timed out after {limit:?}"
+                                ))
+                            });
                     let _ = tx.send(EventKind::Data(DataEvent {
                         req,
                         payload: Arc::new(payload),
@@ -753,7 +806,7 @@ pub async fn run<V: Venue>(
     let adopted = if replayed || cfg.adopt.is_empty() {
         vec![]
     } else {
-        let account = venue_account(venue.as_ref(), cfg.data_timeout).await?;
+        let account = venue_account(venue.as_ref(), cfg.data_timeouts.account).await?;
         let names: Vec<String> = (0..)
             .map_while(|i| engine.strategy_name(StrategyId(i)).map(str::to_owned))
             .collect();

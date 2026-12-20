@@ -25,7 +25,7 @@ use stratwright_core::{
     EventKind, Instrument, InstrumentId, Instruments, LogLevel, Money, Price, StrategyId, Timestamp,
 };
 use stratwright_engine::{Engine, EngineConfig};
-use stratwright_live::{Clock, LiveConfig, channels, journal, run, spawn_watchdog};
+use stratwright_live::{Clock, DataTimeouts, LiveConfig, channels, journal, run, spawn_watchdog};
 use stratwright_strategies::{Exerciser, ExerciserConfig};
 
 /// Hard caps on paper (the plan's ground rules).
@@ -63,6 +63,10 @@ pub struct PaperConfig {
     /// too, into its in-process venue.
     #[serde(default)]
     pub adopt: Vec<stratwright_live::adopt::AdoptRule>,
+    /// `[data_timeouts]`: how long each kind of data request may wait for
+    /// the venue's answer. Fixed for the run.
+    #[serde(default)]
+    pub data_timeouts: DataTimeoutsCfg,
     /// The ceilings `limits` can only tighten below. Never read from the
     /// file: the session sets them (see [`session_caps`]).
     #[serde(skip)]
@@ -258,6 +262,57 @@ pub struct Limits {
     pub band_max_age_seconds: Option<Band>,
 }
 
+/// `[data_timeouts]`: how long, in seconds, a strategy's data request of
+/// each kind may wait for the venue's answer before it is answered with a
+/// timeout instead. Each absent key keeps the runtime's default (15; 60 for
+/// an option chain).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataTimeoutsCfg {
+    pub bars_seconds: Option<f64>,
+    pub quotes_seconds: Option<f64>,
+    pub option_chain_seconds: Option<f64>,
+    /// Also the account read that adopts positions at a journal's first
+    /// start.
+    pub account_seconds: Option<f64>,
+}
+
+impl DataTimeoutsCfg {
+    /// The limits the runtime takes: each given one, read as its shortest
+    /// decimal form in whole nanoseconds, else its default.
+    pub fn resolve(&self) -> Result<DataTimeouts, String> {
+        let d = DataTimeouts::default();
+        let pick = |key: &str, v: Option<f64>, default: Duration| {
+            let Some(v) = v else { return Ok(default) };
+            let bad = || {
+                format!(
+                    "[data_timeouts] {key} = {v}: must be more than zero seconds, under 2^64 ns"
+                )
+            };
+            let secs: Decimal = v.to_string().parse().map_err(|_| bad())?;
+            let ns = secs
+                .checked_mul(Decimal::from(1_000_000_000u64))
+                .ok_or_else(bad)?;
+            // Whole nanoseconds: the conversion drops any fraction.
+            u64::try_from(ns)
+                .ok()
+                .filter(|n| *n > 0)
+                .map(Duration::from_nanos)
+                .ok_or_else(bad)
+        };
+        Ok(DataTimeouts {
+            bars: pick("bars_seconds", self.bars_seconds, d.bars)?,
+            quotes: pick("quotes_seconds", self.quotes_seconds, d.quotes)?,
+            option_chain: pick(
+                "option_chain_seconds",
+                self.option_chain_seconds,
+                d.option_chain,
+            )?,
+            account: pick("account_seconds", self.account_seconds, d.account)?,
+        })
+    }
+}
+
 /// `price_band` or `band_max_age_seconds`: a number, or `"none"`.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(untagged)]
@@ -383,6 +438,7 @@ impl PaperConfig {
         if let Some(a) = &c.limits.band_max_age_seconds {
             a.age()?;
         }
+        c.data_timeouts.resolve()?;
         Ok(c)
     }
 }
@@ -450,6 +506,9 @@ pub fn reload_changes(
     }
     if old.bar_adjustment != new.bar_adjustment {
         return fixed("bar_adjustment");
+    }
+    if old.data_timeouts != new.data_timeouts {
+        return fixed("[data_timeouts]");
     }
     if old.effective().daily_loss != new.effective().daily_loss {
         return fixed("max_daily_loss_usd");
@@ -842,6 +901,16 @@ fn write_status(path: &Path, v: &serde_json::Value) {
     }
 }
 
+/// The runtime's settings for a session of `cfg` with id seed `seed`.
+pub fn live_config(cfg: &PaperConfig, seed: u64) -> Result<LiveConfig, String> {
+    let mut lc = LiveConfig::new(seed, cfg.journal.clone());
+    lc.max_daily_loss = Some(Money(cfg.effective().daily_loss));
+    lc.adopt = cfg.adopt.clone();
+    lc.log = Some(log_line);
+    lc.data_timeouts = cfg.data_timeouts.resolve()?;
+    Ok(lc)
+}
+
 pub fn paper(cfg: PaperConfig, path: PathBuf) -> Result<String, String> {
     if std::env::var("STRATWRIGHT_MODE").as_deref() != Ok("paper") {
         return Err("refusing: run under scripts/paper-env.sh (paper keys only)".into());
@@ -1089,11 +1158,8 @@ fn session(mut cfg: PaperConfig, mode: Mode, path: PathBuf) -> Result<String, St
             cfg.journal.display()
         );
     }
+    let lc = live_config(&cfg, seed)?;
     rt.block_on(async move {
-        let mut lc = LiveConfig::new(seed, cfg.journal.clone());
-        lc.max_daily_loss = Some(Money(lim.daily_loss));
-        lc.adopt = cfg.adopt.clone();
-        lc.log = Some(log_line);
         let (h, inputs) = channels(&lc);
         let acfg = AdapterConfig {
             guard: PaperGuard {
@@ -1566,6 +1632,74 @@ every_minutes = 30
                 .text
                 .ends_with("\nband_max_age=2.5")
         );
+    }
+
+    #[test]
+    fn data_timeouts_are_seconds_per_kind_and_need_a_restart() {
+        let s = Duration::from_secs;
+        // Absent: the runtime's defaults, into the session's settings.
+        let plain = cfg("");
+        assert_eq!(
+            live_config(&plain, 1).unwrap().data_timeouts,
+            DataTimeouts::default()
+        );
+        let set = cfg(
+            "[data_timeouts]\noption_chain_seconds = 90\nbars_seconds = 2.5\nquotes_seconds = 0.1\naccount_seconds = 30",
+        );
+        let lc = live_config(&set, 1).unwrap();
+        assert_eq!(
+            lc.data_timeouts,
+            DataTimeouts {
+                bars: Duration::from_millis(2500),
+                quotes: Duration::from_millis(100),
+                option_chain: s(90),
+                account: s(30),
+            }
+        );
+        // The rest of the session's settings are as before.
+        assert_eq!(lc.seed, 1);
+        assert_eq!(lc.max_daily_loss, Some(Money(set.effective().daily_loss)));
+        // Whole nanoseconds: a fraction of one is dropped.
+        let fine = cfg("[data_timeouts]\nbars_seconds = 1.0000000005");
+        assert_eq!(fine.data_timeouts.resolve().unwrap().bars, s(1));
+        // One key leaves the others at their defaults.
+        let one = cfg("[data_timeouts]\nquotes_seconds = 4");
+        assert_eq!(
+            one.data_timeouts.resolve().unwrap(),
+            DataTimeouts {
+                quotes: s(4),
+                ..DataTimeouts::default()
+            }
+        );
+        for (bad, key) in [
+            ("bars_seconds = 0", "bars_seconds"),
+            ("quotes_seconds = -1", "quotes_seconds"),
+            ("option_chain_seconds = 1e-10", "option_chain_seconds"),
+            ("account_seconds = 1e30", "account_seconds"),
+            ("account_seconds = nan", "account_seconds"),
+            ("bars_seconds = inf", "bars_seconds"),
+        ] {
+            let text = format!(
+                "journal = \"x.jsonl\"\nseed = 1\nbudget_usd = 1000\n[data_timeouts]\n{bad}\n[[exerciser]]\nsymbol = \"BTC/USD\"\nqty = \"0.0001\"\nevery_minutes = 30\n"
+            );
+            let err = PaperConfig::parse(&text).unwrap_err();
+            assert!(
+                err.contains(&format!("[data_timeouts] {key}")),
+                "{bad}: {err}"
+            );
+        }
+        let text = "journal = \"x.jsonl\"\nseed = 1\nbudget_usd = 1000\n[data_timeouts]\nchain_seconds = 9\n[[exerciser]]\nsymbol = \"BTC/USD\"\nqty = \"0.0001\"\nevery_minutes = 30\n";
+        assert!(
+            PaperConfig::parse(text)
+                .unwrap_err()
+                .contains("chain_seconds")
+        );
+        // The runner reads them once.
+        assert_eq!(
+            reload_changes(&plain, &one).unwrap_err(),
+            "restart needed: [data_timeouts] changed"
+        );
+        assert!(reload_changes(&one, &one.clone()).unwrap().is_empty());
     }
 
     #[test]
