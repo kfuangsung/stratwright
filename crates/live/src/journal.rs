@@ -22,7 +22,7 @@
 use std::{
     borrow::Borrow,
     fs::{File, OpenOptions},
-    io::{self, BufRead, BufReader, BufWriter, Seek, SeekFrom, Write},
+    io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::Path,
     sync::Arc,
 };
@@ -301,17 +301,56 @@ pub fn read_valid(path: &Path) -> io::Result<(Vec<Record>, u64)> {
 /// byte offset it begins at: memory for one record, however long the
 /// journal.
 pub fn records(path: &Path) -> io::Result<Records> {
-    records_at(path, 0, 0)
+    records_from(path, 0, 0)
 }
 
-/// [`records`] from the record beginning at byte `offset`, record `index`.
-fn records_at(path: &Path, offset: u64, index: usize) -> io::Result<Records> {
+/// [`records`] from the record that begins at byte `offset` and is record
+/// `index` (counted from 0), without reading what comes before it. A
+/// reader that stops resumes with `records_from(path, r.valid(),
+/// r.index())`, where `r` is the [`Records`] it stopped with.
+///
+/// For a journal that is still being written, a last line that is only
+/// partly written is not read: the records end there, and `valid()` and
+/// `index()` stay at that line's start. A later call from the same place
+/// reads the line once it is complete.
+///
+/// An `offset` past the file's end, or one in the middle of a line, is an
+/// error of kind [`io::ErrorKind::InvalidInput`], and so is record 0 at
+/// any `offset` other than 0. A line holds no newline of its own, so the
+/// check is exact, and it reads one byte. `index` is otherwise taken on
+/// trust: it numbers the records, and the lines an error names.
+///
+/// Offsets hold for this file only. [`crate::archive`] replaces the file
+/// with one that begins with a [`Record::Link`], and its records are
+/// numbered from 0 again.
+pub fn records_from(path: &Path, offset: u64, index: usize) -> io::Result<Records> {
+    let refuse = |why: String| Err(io::Error::new(io::ErrorKind::InvalidInput, why));
     let mut f = File::open(path)?;
-    f.seek(SeekFrom::Start(offset))?;
+    let len = f.metadata()?.len();
+    if offset > len {
+        return refuse(format!(
+            "journal offset {offset} is past its end ({len} bytes)"
+        ));
+    }
+    if offset == 0 && index != 0 {
+        return refuse(format!("journal offset 0 is record 0, not record {index}"));
+    }
+    if offset > 0 {
+        // The byte before a record is the newline that ended the one
+        // before it. Reading it leaves the file at `offset`.
+        f.seek(SeekFrom::Start(offset - 1))?;
+        let mut before = [0u8];
+        f.read_exact(&mut before)?;
+        if before != *b"\n" {
+            return refuse(format!(
+                "journal offset {offset} is not where a record begins"
+            ));
+        }
+    }
     Ok(Records {
         r: BufReader::new(f),
         buf: String::new(),
-        lines: index,
+        index,
         valid: offset,
         done: false,
     })
@@ -322,16 +361,23 @@ fn records_at(path: &Path, offset: u64, index: usize) -> io::Result<Records> {
 pub struct Records {
     r: BufReader<File>,
     buf: String,
-    lines: usize,
+    index: usize,
     valid: u64,
     done: bool,
 }
 
 impl Records {
     /// The bytes of whole records read so far: once the records are done,
-    /// where appending must resume.
+    /// where appending must resume. Also where the next record begins.
     pub fn valid(&self) -> u64 {
         self.valid
+    }
+
+    /// The index of the next record: the number of whole records before
+    /// [`valid`](Self::valid), counting from the `index` the reader began
+    /// at ([`records_from`]).
+    pub fn index(&self) -> usize {
+        self.index
     }
 
     fn read(&mut self) -> io::Result<Option<(u64, Record)>> {
@@ -342,17 +388,17 @@ impl Records {
         let Some(line) = self.buf.strip_suffix('\n') else {
             return Ok(None);
         };
-        self.lines += 1;
         match serde_json::from_str(line) {
             Ok(rec) => {
                 let at = self.valid;
                 self.valid += len as u64;
+                self.index += 1;
                 Ok(Some((at, rec)))
             }
             Err(_) if self.r.fill_buf()?.is_empty() => Ok(None),
             Err(e) => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("journal line {}: {e}", self.lines),
+                format!("journal line {}: {e}", self.index + 1),
             )),
         }
     }
@@ -758,7 +804,7 @@ fn stream(
     offset: u64,
     index: usize,
 ) -> Result<impl Iterator<Item = Result<(usize, Record), ReplayError>>, ReplayError> {
-    let it = records_at(path, offset, index).map_err(ReplayError::Io)?;
+    let it = records_from(path, offset, index).map_err(ReplayError::Io)?;
     Ok(it
         .enumerate()
         .map(move |(k, r)| r.map(|(_, rec)| (index + k, rec)).map_err(ReplayError::Io)))

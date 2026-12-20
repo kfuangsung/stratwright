@@ -601,6 +601,126 @@ fn records_come_one_at_a_time_with_their_offsets_and_seed_of_reads_only_the_head
     assert_eq!(journal::seed_of(&empty).unwrap(), None);
 }
 
+/// A reader of a journal that is still being written resumes where it
+/// stopped, from `valid()` and `index()`. A partly written last line is
+/// left for the next call, which reads it once it is complete. An offset
+/// that is not where a record begins is refused.
+#[test]
+fn records_from_resumes_where_a_reader_stopped() {
+    use std::io::{ErrorKind, Write as _};
+    let dir = tempfile::tempdir().unwrap();
+    let (full, _) = recorded(true);
+    let lines: Vec<String> = full
+        .iter()
+        .map(|r| serde_json::to_string(r).unwrap() + "\n")
+        .collect();
+    let half = full.len() / 2;
+    let path = write(dir.path(), "j", &full[..half], "");
+    let append = |text: &str| {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+    };
+    let len = |p: &std::path::Path| std::fs::metadata(p).unwrap().len();
+    let place = |it: &journal::Records| (it.valid(), it.index());
+
+    // The first batch: all there is.
+    let mut it = journal::records_from(&path, 0, 0).unwrap();
+    assert_eq!(it.by_ref().count(), half);
+    let at = place(&it);
+    assert_eq!(at, (len(&path), half));
+    // Nothing new: nothing read, the same place.
+    let mut it = journal::records_from(&path, at.0, at.1).unwrap();
+    assert!(it.next().is_none());
+    assert_eq!(place(&it), at);
+
+    // A line partly written: not read, and the place stays at its start.
+    let next = &lines[half];
+    let (a, b) = next.split_at(next.len() / 2);
+    for part in [a, b.trim_end_matches('\n')] {
+        append(part);
+        let mut it = journal::records_from(&path, at.0, at.1).unwrap();
+        assert!(it.next().is_none(), "still partly written");
+        assert_eq!(place(&it), at);
+    }
+    // Complete, and more after it: read from the same place.
+    append("\n");
+    for l in &lines[half + 1..] {
+        append(l);
+    }
+    let mut it = journal::records_from(&path, at.0, at.1).unwrap();
+    let rest: Vec<_> = it.by_ref().map(Result::unwrap).collect();
+    assert_eq!(place(&it), (len(&path), full.len()));
+    let whole: Vec<_> = journal::records(&path)
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(rest[..], whole[half..], "the same offsets and records");
+    assert_eq!(rest[0].0, at.0);
+
+    // A line that ends but does not read is partly written while it is
+    // last: the place stays. Once something follows it, it is an error,
+    // numbered from the index given.
+    let end = place(&it);
+    append("{\"In\":\n");
+    let mut it = journal::records_from(&path, end.0, end.1).unwrap();
+    assert!(it.next().is_none());
+    assert_eq!(place(&it), end);
+    append(&lines[0]);
+    let err = journal::records_from(&path, end.0, end.1)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData);
+    assert!(
+        err.to_string()
+            .starts_with(&format!("journal line {}: ", full.len() + 1)),
+        "{err}"
+    );
+
+    // Refused: the middle of a line, past the end, record 0 elsewhere.
+    let n = len(&path);
+    for (offset, index, why) in [
+        (
+            at.0 + 1,
+            at.1,
+            format!("journal offset {} is not where a record begins", at.0 + 1),
+        ),
+        (
+            at.0 - 1,
+            at.1,
+            format!("journal offset {} is not where a record begins", at.0 - 1),
+        ),
+        (
+            n + 1,
+            at.1,
+            format!("journal offset {} is past its end ({n} bytes)", n + 1),
+        ),
+        (
+            0,
+            3,
+            "journal offset 0 is record 0, not record 3".to_owned(),
+        ),
+    ] {
+        let err = journal::records_from(&path, offset, index).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.to_string(), why);
+    }
+    // The very end is a place to resume from.
+    let mut it = journal::records_from(&path, n, 99).unwrap();
+    assert!(it.next().is_none());
+    assert_eq!(place(&it), (n, 99));
+    assert_eq!(
+        journal::records_from(&dir.path().join("none"), 0, 0)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::NotFound
+    );
+}
+
 /// What follows the latest checkpoint is held only while it fits: with no
 /// room, it is read again, so a change made after the first pass shows.
 #[test]
