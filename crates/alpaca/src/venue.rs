@@ -976,8 +976,9 @@ impl AlpacaVenue {
                 };
                 if let Some((cid, u)) = map::trade_update(&tu, by) {
                     me.remember(cid, tu.order.id);
+                    let filled = me.record_fill(cid, &tu.order);
                     me.send(cid, u);
-                    me.after_fill(cid, &tu.order).await;
+                    me.after_fill(cid, filled).await;
                 }
             }
         });
@@ -1056,11 +1057,12 @@ impl AlpacaVenue {
             if !self.lock().open.contains(&cid) {
                 continue;
             }
+            let filled = self.record_fill(cid, &o);
             self.send(cid, s.updates);
             if !s.open {
                 self.lock().open.remove(&cid);
             }
-            self.after_fill(cid, &o).await;
+            self.after_fill(cid, filled).await;
         }
     }
 
@@ -1092,33 +1094,49 @@ impl AlpacaVenue {
         }
     }
 
-    /// After a report on one of our orders: adds what it filled since the
-    /// last report to its symbol's running total; for crypto buys, compares
-    /// the venue's position with the total and books the shortfall as the
-    /// fee Alpaca kept in the asset.
+    /// Records what one of our orders has filled, by the venue's copy `o`,
+    /// and returns how much that is since the last record. Called before
+    /// the order's report goes out: a strategy that replaces the order on
+    /// seeing a fill must have the replacement's cover sized against that
+    /// fill, not the one before.
+    fn record_fill(&self, cid: ClientOrderId, o: &alpacars::trading::models::Order) -> Decimal {
+        let cum: Decimal = o
+            .filled_qty
+            .as_deref()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_default();
+        let mut st = self.lock();
+        if !st.intents.contains_key(&cid) {
+            return Decimal::ZERO;
+        }
+        let prev = st.cum.get(&cid).copied().unwrap_or_default();
+        if cum <= prev {
+            return Decimal::ZERO;
+        }
+        st.cum.insert(cid, cum);
+        cum - prev
+    }
+
+    /// After a report on one of our orders that filled `delta` more
+    /// ([`Self::record_fill`]): adds it to its symbol's running total; for
+    /// crypto buys, compares the venue's position with the total and books
+    /// the shortfall as the fee Alpaca kept in the asset.
     ///
     /// - A lookup that fails is retried, then left for the next fill: the
     ///   running total carries over, so nothing is lost.
     /// - A position above the total holds fills not reported yet: wait.
     /// - A shortfall over 1% of the buys is not a fee: re-base, book nothing,
     ///   and leave it to the reconciler.
-    async fn after_fill(&self, cid: ClientOrderId, o: &alpacars::trading::models::Order) {
+    async fn after_fill(&self, cid: ClientOrderId, delta: Decimal) {
+        if delta <= Decimal::ZERO {
+            return;
+        }
         let _serial = self.fee_lock.lock().await;
-        let cum: Decimal = o
-            .filled_qty
-            .as_deref()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or_default();
         let (sym, venue_sym) = {
             let mut st = self.lock();
             let Some(intent) = st.intents.get(&cid).copied() else {
                 return;
             };
-            let prev = st.cum.get(&cid).copied().unwrap_or_default();
-            if cum <= prev {
-                return;
-            }
-            st.cum.insert(cid, cum);
             let Some(inst) = st.instruments.get(intent.sym) else {
                 return;
             };
@@ -1126,7 +1144,6 @@ impl AlpacaVenue {
                 return;
             };
             let venue_sym = format!("{base}{quote}");
-            let delta = cum - prev;
             let e = st.since.entry(intent.sym).or_default();
             if intent.side == stratwright_core::Side::Buy {
                 e.0 += delta;
@@ -1928,12 +1945,14 @@ impl Venue for AlpacaVenue {
         if !s.open {
             self.lock().open.remove(&cid);
         }
-        // Fills learned here skip the stream: check them for an asset fee
-        // once the caller has delivered them (the fee must follow its fill).
+        // Fills learned here skip the stream: recorded now, before the
+        // caller delivers them, and checked for an asset fee after (the fee
+        // must follow its fill).
+        let filled = self.record_fill(cid, &o);
         if let Some(me) = self.me.upgrade() {
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                me.after_fill(cid, &o).await;
+                me.after_fill(cid, filled).await;
             });
         }
         Ok(Some(s))
