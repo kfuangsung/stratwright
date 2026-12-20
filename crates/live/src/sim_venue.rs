@@ -260,6 +260,9 @@ pub struct DryRun<D: Venue> {
     streamed: Mutex<BTreeSet<SymbolId>>,
     /// Quotes the in-process venue was shown by [`DryRun::poll_venue_quotes`].
     venue_quotes: AtomicU64,
+    /// Adopted from in place of the real account: see
+    /// [`DryRun::with_seed_account`].
+    seed_account: Option<stratwright_core::AccountSnapshot>,
 }
 
 impl<D: Venue> std::fmt::Debug for DryRun<D> {
@@ -275,7 +278,18 @@ impl<D: Venue> DryRun<D> {
             sim,
             streamed: Mutex::new(BTreeSet::new()),
             venue_quotes: AtomicU64::new(0),
+            seed_account: None,
         }
+    }
+
+    /// Adopts from `account` (a recorded one: another program's book, say)
+    /// instead of the real account, by the same rules and refusals. With
+    /// [`LiveConfig::adopt_cash`](crate::LiveConfig::adopt_cash) its cash
+    /// is the engine's too. Read only at a journal's first start, which
+    /// journals what it took: a replay or restart never needs it again.
+    pub fn with_seed_account(mut self, account: stratwright_core::AccountSnapshot) -> Self {
+        self.seed_account = Some(account);
+        self
     }
 
     pub fn sim(&self) -> &SimVenue {
@@ -377,9 +391,12 @@ impl<D: Venue> Venue for DryRun<D> {
     }
 
     /// The real account, read-only: what a dry run adopts is what the
-    /// account holds.
+    /// account holds. Or the seed account, if it was given one.
     async fn adoption_account(&self) -> DataPayload {
-        self.data.answer(&DataRequest::Account).await
+        match &self.seed_account {
+            Some(a) => DataPayload::Account(a.clone()),
+            None => self.data.answer(&DataRequest::Account).await,
+        }
     }
 
     /// The in-process venue starts from the engine's books: a restarted

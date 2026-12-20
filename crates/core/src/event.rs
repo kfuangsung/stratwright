@@ -180,9 +180,11 @@ pub struct AccountSnapshot {
     pub options_buying_power: Option<crate::Money>,
     pub maintenance_margin: Option<crate::Money>,
     /// Ordered by instrument.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub positions: Vec<AccountPosition>,
     /// Every open order: a combo is listed as its legs. Ordered by
     /// instrument, then venue id.
+    #[cfg_attr(feature = "serde", serde(default))]
     pub orders: Vec<AccountOrder>,
     /// Positions and orders the venue reported that are not in `positions`
     /// or `orders` because they could not be read as instruments this

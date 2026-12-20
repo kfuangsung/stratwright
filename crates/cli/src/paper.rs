@@ -901,9 +901,11 @@ fn write_status(path: &Path, v: &serde_json::Value) {
     }
 }
 
-/// The runtime's settings for a session of `cfg` with id seed `seed`.
-pub fn live_config(cfg: &PaperConfig, seed: u64) -> Result<LiveConfig, String> {
+/// The runtime's settings for a session of `cfg` with id seed `seed`;
+/// `seeded`: a dry run given a seed account, whose cash it takes.
+pub fn live_config(cfg: &PaperConfig, seed: u64, seeded: bool) -> Result<LiveConfig, String> {
     let mut lc = LiveConfig::new(seed, cfg.journal.clone());
+    lc.adopt_cash = seeded;
     lc.max_daily_loss = Some(Money(cfg.effective().daily_loss));
     lc.adopt = cfg.adopt.clone();
     lc.log = Some(log_line);
@@ -915,7 +917,7 @@ pub fn paper(cfg: PaperConfig, path: PathBuf) -> Result<String, String> {
     if std::env::var("STRATWRIGHT_MODE").as_deref() != Ok("paper") {
         return Err("refusing: run under scripts/paper-env.sh (paper keys only)".into());
     }
-    session(cfg, Mode::Paper, path)
+    session(cfg, Mode::Paper, path, None)
 }
 
 /// `paper --dry-run`: the paper session on Alpaca market data (polled over
@@ -926,11 +928,93 @@ pub fn paper(cfg: PaperConfig, path: PathBuf) -> Result<String, String> {
 /// it): on the dry journal's first start, the in-process venue takes the
 /// positions they adopt, and every restart starts it from the replayed
 /// books.
-pub fn dry_run(cfg: PaperConfig, path: PathBuf) -> Result<String, String> {
+///
+/// `seed_account` ([`read_seed_account`]): on the dry journal's first
+/// start, adopt from that recorded account instead of the real one, and
+/// take its cash in place of `budget_usd`. The first `Start` records both,
+/// so a restart or replay never reads the file again.
+pub fn dry_run(
+    cfg: PaperConfig,
+    path: PathBuf,
+    seed_account: Option<&Path>,
+) -> Result<String, String> {
     if std::env::var("STRATWRIGHT_MODE").as_deref() != Ok("paper") {
         return Err("refusing: run under scripts/paper-env.sh (paper keys only)".into());
     }
-    session(cfg, Mode::DryRun, path)
+    let seed_account = seed_account.map(read_seed_account).transpose()?;
+    session(cfg, Mode::DryRun, path, seed_account)
+}
+
+/// A recorded account for `paper --dry-run --seed-account`: an
+/// [`AccountSnapshot`](stratwright_core::AccountSnapshot) as JSON, as an
+/// account reply is journaled. It must report its cash; of its positions,
+/// `id`, `qty` and `avg_entry_price` are what an adoption reads, and it
+/// may leave out `positions` and `orders` when empty.
+pub fn read_seed_account(path: &Path) -> Result<stratwright_core::AccountSnapshot, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let a: stratwright_core::AccountSnapshot = serde_json::from_str(&text)
+        .map_err(|e| format!("{}: not an account: {e}", path.display()))?;
+    if a.cash.is_none() {
+        return Err(format!(
+            "{}: no cash: a seeded dry run takes its cash from it",
+            path.display()
+        ));
+    }
+    Ok(a)
+}
+
+/// Only a dry run may begin from a book the venue did not report.
+fn seed_allowed(mode: Mode, seeded: bool) -> Result<(), String> {
+    if seeded && mode != Mode::DryRun {
+        return Err(
+            "refusing: only a dry run may begin from a book the venue did not report".into(),
+        );
+    }
+    Ok(())
+}
+
+/// The seed account a session of `cfg` takes, and what it says of it: none
+/// once its journal `existed` (it began from the book its first start
+/// recorded).
+fn seed_for(
+    seed: Option<stratwright_core::AccountSnapshot>,
+    existed: bool,
+    cfg: &PaperConfig,
+) -> (Option<stratwright_core::AccountSnapshot>, Option<String>) {
+    match seed {
+        None => (None, None),
+        Some(_) if existed => (
+            None,
+            Some(format!(
+                "note: {} already began, from the book its first start recorded: the seed account is not read",
+                cfg.journal.display()
+            )),
+        ),
+        Some(a) => {
+            let note = seed_note(&a, cfg.budget_usd, cfg.adopt.len());
+            (Some(a), Some(note))
+        }
+    }
+}
+
+/// What a seeded dry run says it starts from: the seed's cash (and the
+/// `budget_usd` it replaces, if they differ) and its positions.
+fn seed_note(a: &stratwright_core::AccountSnapshot, budget: Decimal, rules: usize) -> String {
+    let cash = a.cash.map_or(Decimal::ZERO, |c| c.0);
+    let replaced = if cash == budget {
+        String::new()
+    } else {
+        format!(" in place of budget_usd {budget}")
+    };
+    let taken = if rules == 0 {
+        "no [[adopt]] rules, so none are adopted".to_owned()
+    } else {
+        format!("adopted by {rules} [[adopt]] rules")
+    };
+    format!(
+        "seed account: cash {cash}{replaced}; {} positions, {taken}",
+        a.positions.len()
+    )
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -983,7 +1067,7 @@ pub fn live(cfg: PaperConfig, flag: bool, path: PathBuf) -> Result<String, Strin
         cfg.limits.effective().open_orders,
         cfg.limits.effective().daily_loss,
     );
-    session(cfg, Mode::Live, path)
+    session(cfg, Mode::Live, path, None)
 }
 
 /// The config file's new `text` as the running session reads it: its
@@ -1058,7 +1142,13 @@ fn spawn_reloader(
     });
 }
 
-fn session(mut cfg: PaperConfig, mode: Mode, path: PathBuf) -> Result<String, String> {
+fn session(
+    mut cfg: PaperConfig,
+    mode: Mode,
+    path: PathBuf,
+    seed_account: Option<stratwright_core::AccountSnapshot>,
+) -> Result<String, String> {
+    seed_allowed(mode, seed_account.is_some())?;
     if mode == Mode::DryRun {
         cfg.journal = dry_journal(&cfg.journal);
     }
@@ -1067,6 +1157,10 @@ fn session(mut cfg: PaperConfig, mode: Mode, path: PathBuf) -> Result<String, St
     let existed = journal::seed_of(&cfg.journal)
         .map_err(|e| format!("{}: {e}", cfg.journal.display()))?
         .is_some();
+    let (seed_account, note) = seed_for(seed_account, existed, &cfg);
+    if let Some(n) = note {
+        eprintln!("{n}");
+    }
     let (caps, unsaved) = caps_for(mode, &cfg.journal, existed, || {
         std::env::var("SW_PAPER_CAPS").ok()
     })?;
@@ -1158,7 +1252,7 @@ fn session(mut cfg: PaperConfig, mode: Mode, path: PathBuf) -> Result<String, St
             cfg.journal.display()
         );
     }
-    let lc = live_config(&cfg, seed)?;
+    let lc = live_config(&cfg, seed, seed_account.is_some())?;
     rt.block_on(async move {
         let (h, inputs) = channels(&lc);
         let acfg = AdapterConfig {
@@ -1211,7 +1305,11 @@ fn session(mut cfg: PaperConfig, mode: Mode, path: PathBuf) -> Result<String, St
                 // then takes the engine's books as the session starts:
                 // what it adopted, or the replayed ones on a restart.
                 .with_cash(Money(cfg.budget_usd));
-                let v = Arc::new(stratwright_live::DryRun::new(data.clone(), sim));
+                let v = stratwright_live::DryRun::new(data.clone(), sim);
+                let v = Arc::new(match seed_account {
+                    Some(a) => v.with_seed_account(a),
+                    None => v,
+                });
                 // What it works or holds that nobody streams, polled for
                 // its fills and marks alone.
                 tasks.push(v.spawn_venue_quotes(Duration::from_secs(5)));
@@ -1640,13 +1738,13 @@ every_minutes = 30
         // Absent: the runtime's defaults, into the session's settings.
         let plain = cfg("");
         assert_eq!(
-            live_config(&plain, 1).unwrap().data_timeouts,
+            live_config(&plain, 1, false).unwrap().data_timeouts,
             DataTimeouts::default()
         );
         let set = cfg(
             "[data_timeouts]\noption_chain_seconds = 90\nbars_seconds = 2.5\nquotes_seconds = 0.1\naccount_seconds = 30",
         );
-        let lc = live_config(&set, 1).unwrap();
+        let lc = live_config(&set, 1, false).unwrap();
         assert_eq!(
             lc.data_timeouts,
             DataTimeouts {
@@ -1700,6 +1798,87 @@ every_minutes = 30
             "restart needed: [data_timeouts] changed"
         );
         assert!(reload_changes(&one, &one.clone()).unwrap().is_empty());
+    }
+
+    /// A seed account file: an account reply as JSON, decimals as text,
+    /// with only what an adoption reads; it must report its cash.
+    #[test]
+    fn a_seed_account_is_a_recorded_account_with_its_cash() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, text: &str| {
+            let p = dir.path().join(name);
+            std::fs::write(&p, text).unwrap();
+            p
+        };
+        let good = file(
+            "seed.json",
+            r#"{
+              "cash": "25000.50",
+              "positions": [
+                {"id": {"Equity": {"ticker": "SPY"}}, "qty": "100", "avg_entry_price": "480.25"},
+                {"id": {"EquityOption": {"underlying": "SPY", "expiry": "2027-01-15",
+                        "right": "Put", "strike": "500"}},
+                 "qty": "-2", "avg_entry_price": "4.20"}
+              ]
+            }"#,
+        );
+        let a = read_seed_account(&good).unwrap();
+        assert_eq!(a.cash, Some(Money(dec!(25000.50))));
+        assert_eq!(a.orders, vec![]);
+        assert_eq!(a.positions.len(), 2);
+        assert_eq!(a.positions[0].id, InstrumentId::equity("SPY"));
+        assert_eq!(a.positions[0].qty.0, dec!(100));
+        assert_eq!(a.positions[0].avg_entry_price, Some(Price(dec!(480.25))));
+        assert_eq!(
+            a.positions[1].id,
+            InstrumentId::parse_occ("SPY270115P00500000").unwrap()
+        );
+        assert_eq!(a.positions[1].qty.0, dec!(-2));
+        // What the session says it starts from: both cash figures when they
+        // differ, one when they agree.
+        assert_eq!(
+            seed_note(&a, dec!(1000), 2),
+            "seed account: cash 25000.50 in place of budget_usd 1000; 2 positions, adopted by 2 [[adopt]] rules"
+        );
+        assert_eq!(
+            seed_note(&a, dec!(25000.5), 0),
+            "seed account: cash 25000.50; 2 positions, no [[adopt]] rules, so none are adopted"
+        );
+
+        let refused = |name: &str, text: &str| read_seed_account(&file(name, text)).unwrap_err();
+        assert!(refused("a.json", r#"{"positions": []}"#).contains("a.json: no cash"));
+        assert!(refused("b.json", "not json").contains("b.json: not an account"));
+        assert!(
+            refused("c.json", r#"{"cash": 5}"#).contains("c.json: not an account"),
+            "a number, not decimal text"
+        );
+        let err = read_seed_account(&dir.path().join("none.json")).unwrap_err();
+        assert!(err.contains("none.json"), "{err}");
+        // Taken by a journal's first start alone.
+        let c = cfg("");
+        assert_eq!(seed_for(None, false, &c), (None, None));
+        let (taken, note) = seed_for(Some(a.clone()), false, &c);
+        assert_eq!(taken.as_ref(), Some(&a));
+        assert_eq!(note.unwrap(), seed_note(&a, c.budget_usd, 0));
+        let (taken, note) = seed_for(Some(a.clone()), true, &c);
+        assert_eq!(taken, None);
+        assert_eq!(
+            note.unwrap(),
+            "note: x.jsonl already began, from the book its first start recorded: the seed account is not read"
+        );
+        // A seeded session takes the seed's cash; another does not.
+        assert!(live_config(&c, 1, true).unwrap().adopt_cash);
+        assert!(!live_config(&c, 1, false).unwrap().adopt_cash);
+        // Only a dry run takes one, whatever calls the session (which
+        // checks this first, before anything else).
+        for mode in [Mode::Paper, Mode::Live] {
+            assert_eq!(
+                seed_allowed(mode, true).unwrap_err(),
+                "refusing: only a dry run may begin from a book the venue did not report"
+            );
+            assert_eq!(seed_allowed(mode, false), Ok(()));
+        }
+        assert_eq!(seed_allowed(Mode::DryRun, true), Ok(()));
     }
 
     #[test]
@@ -2008,6 +2187,7 @@ every_minutes = 30
             seed: 5,
             target: Some(journal::build_target()),
             adopted: vec![],
+            cash: None,
         }];
         let cmds = e.start(ts).unwrap().to_vec();
         records.push(journal::Record::Out { cmds });
@@ -2097,6 +2277,7 @@ every_minutes = 30
             seed: 5,
             target: Some(journal::build_target()),
             adopted: vec![],
+            cash: None,
         }];
         let cmds = e.start(t(0)).unwrap().to_vec();
         records.push(journal::Record::Out { cmds });
@@ -2185,6 +2366,7 @@ every_minutes = 30
             seed: 5,
             target: Some(journal::build_target()),
             adopted: vec![],
+            cash: None,
         }];
         let cmds = e.start(ts).unwrap().to_vec();
         records.push(journal::Record::Out { cmds });
@@ -2324,6 +2506,7 @@ every_minutes = 30
             seed: 9,
             target: Some(journal::build_target()),
             adopted: vec![],
+            cash: None,
         }];
         let cmds = e.start(t(0)).unwrap().to_vec();
         records.push(journal::Record::Out { cmds });

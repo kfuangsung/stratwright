@@ -99,6 +99,7 @@ SW_BLOCKED_SYMBOLS=        # optional: symbols another bot trades on this accoun
 ```sh
 scripts/paper-env.sh stratwright paper examples/paper/soak.toml          # trade on paper
 scripts/paper-env.sh stratwright paper examples/paper/sma-dry-run.toml --dry-run
+scripts/paper-env.sh stratwright paper examples/paper/sma-adopt.toml --dry-run --seed-account book.json  # from a recorded book
 stratwright replay examples/paper/soak.toml                             # replay check
 stratwright shadow examples/paper/soak.toml --day 2026-12-11            # fill-gap report
 stratwright journal archive examples/paper/soak.toml                    # archive history

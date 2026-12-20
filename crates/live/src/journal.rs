@@ -121,6 +121,13 @@ pub enum Record {
         /// [`crate::adopt`]). Only ever in a journal's first `Start`.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         adopted: Vec<Adoption>,
+        /// The account's cash when the journal began, in place of the
+        /// engine's configured cash ([`Engine::set_cash`]): taken from the
+        /// account adopted from, when the runtime is told to (a dry run
+        /// seeded from a recorded account). Only ever in a journal's first
+        /// `Start`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cash: Option<stratwright_core::Money>,
     },
     In {
         ts: Timestamp,
@@ -800,7 +807,12 @@ fn replay_records<R: Borrow<Record>>(
             check(rep, at, got, &[]);
         }
         match r {
-            Record::Start { ts, adopted, .. } => {
+            Record::Start {
+                ts, adopted, cash, ..
+            } => {
+                if let Some(c) = cash {
+                    engine.set_cash(*c).map_err(ReplayError::Engine)?;
+                }
                 let mut got = vec![];
                 for a in adopted {
                     got.extend(engine.adopt(a).map_err(ReplayError::Engine)?);
@@ -888,6 +900,7 @@ mod tests {
             seed: 9,
             target: target.map(str::to_owned),
             adopted: vec![],
+            cash: None,
         }
     }
 
@@ -908,10 +921,32 @@ mod tests {
             seed: 9,
             target: None,
             adopted: adopted.clone(),
+            cash: None,
         };
         let line = serde_json::to_string(&rec).unwrap();
         assert!(line.contains(r#""adopted":[{"strategy":"s","#), "{line}");
+        assert!(!line.contains("cash"), "{line}");
         assert_eq!(serde_json::from_str::<Record>(&line).unwrap(), rec);
+        // With the account's cash: written, read back.
+        let Record::Start {
+            ts, seed, target, ..
+        } = rec.clone()
+        else {
+            unreachable!()
+        };
+        let with_cash = Record::Start {
+            ts,
+            seed,
+            target,
+            adopted: adopted.clone(),
+            cash: Some(stratwright_core::Money(rust_decimal_macros::dec!(25000.5))),
+        };
+        let cash_line = serde_json::to_string(&with_cash).unwrap();
+        assert!(cash_line.contains(r#""cash":"#), "{cash_line}");
+        assert_eq!(
+            serde_json::from_str::<Record>(&cash_line).unwrap(),
+            with_cash
+        );
 
         struct Idle;
         impl stratwright_engine::Strategy for Idle {
@@ -935,6 +970,19 @@ mod tests {
         let mut e = engine();
         let rep = replay(&mut e, 9, &[rec.clone(), out.clone()]).unwrap();
         assert_eq!(rep.first_mismatch, None);
+        assert_eq!(
+            e.ledger().qty(stratwright_core::SymbolId(0)),
+            Qty(rust_decimal_macros::dec!(-2))
+        );
+        assert_eq!(e.ledger().cash(), stratwright_core::Money::ZERO);
+        // The journaled cash replaces the configured, before the adoption.
+        let mut e = engine();
+        let rep = replay(&mut e, 9, &[with_cash, out.clone()]).unwrap();
+        assert_eq!(rep.first_mismatch, None);
+        assert_eq!(
+            e.ledger().cash(),
+            stratwright_core::Money(rust_decimal_macros::dec!(25000.5))
+        );
         assert_eq!(
             e.ledger().qty(stratwright_core::SymbolId(0)),
             Qty(rust_decimal_macros::dec!(-2))
