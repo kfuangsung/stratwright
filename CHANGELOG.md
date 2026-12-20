@@ -24,6 +24,22 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
   holds `QuoteAt { quote, ts }`, with `QuoteAt::age_secs`. Live, `ts` is
   Alpaca's quote time; in backtests, when SimBroker received the quote.
 - `bsm::Greeks::rho`, `ChainQuote::new` and `ChainQuote::mid`.
+- **Open and close intents.** `OrderIntent::position_intent` and
+  `ComboLeg::position_intent` (`PositionIntent`: buy/sell to open/close)
+  say whether an order opens or closes. `OrderIntent::with_position_intent`
+  sets the side to match.
+  - The risk gate refuses an intent that names the other side. It also
+    refuses a close larger than the strategy's position or the account's,
+    with the open orders on its side counted as filled.
+  - A replace does not count the order it replaces, so an exit stepped by
+    replaces is checked once, at its new size. An order whose replace is
+    unconfirmed and its replacement count once, as the larger.
+  - Alpaca gets `position_intent` on option orders and multi-leg legs.
+    Equity and crypto orders keep their plain shape.
+  - SimBroker refuses, as Alpaca does, a close its books cannot cover, and
+    refuses a replace that would leave such a close (the old order stays).
+  - Python: `Ctx.submit(..., position_intent="sell_to_close")`.
+  - Journals from before the field read back without an intent, unchanged.
 - **Account requests.** `DataRequest::Account` is answered with
   `DataPayload::Account(AccountSnapshot)`, the venue's own view of the
   whole account:

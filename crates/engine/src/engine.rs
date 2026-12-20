@@ -840,6 +840,7 @@ impl State {
                         kind: OrderKind::Market,
                         tif: combo.tif,
                         extended_hours: false,
+                        position_intent: l.position_intent,
                     },
                 )
             })

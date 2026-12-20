@@ -53,6 +53,7 @@ impl Strategy for Pinger {
                     kind: OrderKind::Market,
                     tif: TimeInForce::Day,
                     extended_hours: false,
+                    position_intent: None,
                 });
                 ctx.request(DataRequest::Quotes { syms: vec![SPY] });
             }

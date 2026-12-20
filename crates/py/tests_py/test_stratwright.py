@@ -84,3 +84,36 @@ def test_an_object_without_on_event_is_refused():
         pytest.skip("no cached data")
     with pytest.raises(TypeError, match="on_event"):
         sw.backtest(SPY, data_dir=DATA, strategies=[object()])
+
+
+def test_position_intents_reach_the_risk_gate():
+    if not (DATA / "alpaca" / "bars_60s_split" / "SPY").exists():
+        pytest.skip("no cached data")
+
+    class Closer:
+        def __init__(self):
+            self.reasons, self.errors, self.sent = [], [], False
+
+        def on_start(self, ctx):
+            self.spy = ctx.lookup("SPY")
+            ctx.subscribe(self.spy)
+
+        def on_event(self, ev, ctx):
+            if ev.kind == "order" and ev.update == "rejected":
+                self.reasons.append(ev.reason)
+            if ev.kind == "bar" and not self.sent:
+                self.sent = True
+                try:
+                    ctx.submit(self.spy, "sell", 1, position_intent="close_everything")
+                except ValueError as e:
+                    self.errors.append(str(e))
+                ctx.submit(self.spy, "sell", 1, position_intent="sell_to_close")
+                ctx.submit(self.spy, "buy", 1, position_intent="sell_to_open")
+
+    c = Closer()
+    r = sw.backtest(SPY, data_dir=DATA, strategies=[c])
+    assert len(c.errors) == 1 and "sell_to_close" in c.errors[0]
+    assert len(c.reasons) == 2, c.reasons
+    assert "exceeds the strategy's position of 0" in c.reasons[0]
+    assert "disagrees with side Buy" in c.reasons[1]
+    assert r.fills.height == 0

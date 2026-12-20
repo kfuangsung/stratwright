@@ -1,5 +1,6 @@
 //! Option orders on the paper account, end to end: chain → pick → order →
-//! cancel, for one contract and for a two-leg combo. Places real paper
+//! cancel, for one contract and for a two-leg combo, and a close of a
+//! contract the account does not hold (refused). Places real paper
 //! orders, so it is ignored by default and run by hand:
 //! `scripts/paper-env.sh cargo test -p stratwright-alpaca --test
 //! paper_orders -- --ignored --nocapture`.
@@ -15,8 +16,8 @@ use rust_decimal_macros::dec;
 use stratwright_alpaca::{AdapterConfig, AlpacaVenue, Credentials, PaperGuard};
 use stratwright_core::{
     ChainQuote, ChainRequest, ClientOrderId, Command, DataPayload, DataRequest, EventKind,
-    Instrument, InstrumentId, Instruments, Money, OrderIntent, OrderKind, OrderUpdate, Price, Qty,
-    Right, Side, StrategyId, SymbolId, TimeInForce,
+    Instrument, InstrumentId, Instruments, Money, OrderIntent, OrderKind, OrderUpdate,
+    PositionIntent, Price, Qty, Right, Side, StrategyId, SymbolId, TimeInForce,
 };
 use stratwright_live::{LiveConfig, Venue, channels};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -187,8 +188,8 @@ fn option_orders_reach_alpaca_and_are_canceled() {
                 seed.wrapping_add(i.wrapping_mul(0x1000_0000_0000_0001)),
             )
         };
-        let (single, leg_hi, leg_lo) = (cid(1), cid(2), cid(3));
-        let ours = [single, leg_hi, leg_lo];
+        let (single, leg_hi, leg_lo, close) = (cid(1), cid(2), cid(3), cid(4));
+        let ours = [single, leg_hi, leg_lo, close];
         let intent = |sym, side, kind| OrderIntent {
             sym,
             side,
@@ -196,10 +197,11 @@ fn option_orders_reach_alpaca_and_are_canceled() {
             kind,
             tif: TimeInForce::Day,
             extended_hours: false,
+            position_intent: None,
         };
 
         let run = async {
-            // One contract, bid $0.01.
+            // One contract, bid $0.01, as an opening buy.
             let r = v
                 .execute(&Command::Submit {
                     strategy: S,
@@ -210,7 +212,8 @@ fn option_orders_reach_alpaca_and_are_canceled() {
                         OrderKind::Limit {
                             limit: Price(dec!(0.01)),
                         },
-                    ),
+                    )
+                    .with_position_intent(PositionIntent::BuyToOpen),
                 })
                 .await;
             println!("single: submit {r:?}");
@@ -218,6 +221,25 @@ fn option_orders_reach_alpaca_and_are_canceled() {
                 let a = wait(&mut rx, single, accepted_or_rejected).await;
                 println!("single: {a:?}");
                 assert!(a.contains(&OrderUpdate::Accepted), "{a:?}");
+                // Alpaca holds it with the intent we sent.
+                let DataPayload::Account(acct) = v.answer(&DataRequest::Account).await else {
+                    panic!("no account");
+                };
+                let mine = acct.orders.iter().find(|o| o.cid == Some(single));
+                println!(
+                    "single: listed {}, intent {:?}, status {:?}",
+                    mine.is_some(),
+                    mine.and_then(|o| o.position_intent),
+                    mine.map(|o| &o.status)
+                );
+                assert_eq!(
+                    mine.and_then(|o| o.position_intent),
+                    Some(PositionIntent::BuyToOpen)
+                );
+                assert!(
+                    !acct.positions.iter().any(|p| p.id == hi.id),
+                    "the account holds none of the contract"
+                );
                 v.execute(&Command::Cancel {
                     strategy: S,
                     cid: single,
@@ -227,6 +249,34 @@ fn option_orders_reach_alpaca_and_are_canceled() {
                 let c = wait(&mut rx, single, closed).await;
                 println!("single: {c:?}");
                 assert!(c.contains(&OrderUpdate::Canceled), "{c:?}");
+
+                // A close of a contract the account does not hold: Alpaca
+                // refuses it. Priced above the ask, so it could not fill
+                // even if it were taken.
+                let r = v
+                    .execute(&Command::Submit {
+                        strategy: S,
+                        cid: close,
+                        intent: intent(
+                            s_hi,
+                            Side::Sell,
+                            OrderKind::Limit {
+                                limit: Price(dec!(0.49)),
+                            },
+                        )
+                        .with_position_intent(PositionIntent::SellToClose),
+                    })
+                    .await;
+                println!("close without a position: submit {r:?}");
+                let refused = match r {
+                    Err(_) => true,
+                    Ok(()) => {
+                        let u = wait(&mut rx, close, accepted_or_rejected).await;
+                        println!("close without a position: {u:?}");
+                        u.iter().any(|u| matches!(u, OrderUpdate::Rejected(_)))
+                    }
+                };
+                assert!(refused, "Alpaca took a close of nothing");
             }
 
             // A put debit spread: buy the higher strike, sell the lower, for

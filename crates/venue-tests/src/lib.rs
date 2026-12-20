@@ -80,6 +80,7 @@ pub fn limit(side: Side, qty: &str, px: &str) -> OrderIntent {
         },
         tif: TimeInForce::Day,
         extended_hours: false,
+        position_intent: None,
     }
 }
 

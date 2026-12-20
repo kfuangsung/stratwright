@@ -97,7 +97,23 @@ pub fn order_request(
     r.time_in_force = tif(intent.tif);
     r.extended_hours = intent.extended_hours.then_some(true);
     r.client_order_id = Some(render_cid(cid));
+    // Options only: equity orders keep the plain shape Alpaca documents
+    // for them.
+    if matches!(id, InstrumentId::EquityOption { .. }) {
+        r.position_intent = intent.position_intent.map(alpaca_intent);
+    }
     Ok(r)
+}
+
+fn alpaca_intent(i: stratwright_core::PositionIntent) -> alpacars::trading::enums::PositionIntent {
+    use alpacars::trading::enums::PositionIntent as A;
+    use stratwright_core::PositionIntent as P;
+    match i {
+        P::BuyToOpen => A::BuyToOpen,
+        P::BuyToClose => A::BuyToClose,
+        P::SellToOpen => A::SellToOpen,
+        P::SellToClose => A::SellToClose,
+    }
 }
 
 /// A combo's client id at Alpaca: every leg's id, so a restarted process
@@ -179,7 +195,13 @@ pub fn combo_request(
         if ratio <= Decimal::ZERO || !ratio.fract().is_zero() {
             return bad("leg quantities must be whole multiples of the units");
         }
-        out.push((sym, *cid, intent.side, ratio.normalize()));
+        out.push((
+            sym,
+            *cid,
+            intent.side,
+            ratio.normalize(),
+            intent.position_intent,
+        ));
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
     if out.windows(2).any(|w| w[0].0 == w[1].0) {
@@ -196,14 +218,14 @@ pub fn combo_request(
     let mut r = OrderRequest::mleg(
         dec_str(units.0),
         out.into_iter()
-            .map(|(symbol, _, side, ratio)| OptionLegRequest {
+            .map(|(symbol, _, side, ratio, intent)| OptionLegRequest {
                 symbol,
                 ratio_qty: dec_str(ratio),
                 side: Some(match side {
                     Side::Buy => OrderSide::Buy,
                     Side::Sell => OrderSide::Sell,
                 }),
-                position_intent: None,
+                position_intent: intent.map(alpaca_intent),
             })
             .collect(),
     );
@@ -426,6 +448,7 @@ pub fn intent_of(o: &Order, sym: stratwright_core::SymbolId) -> Option<OrderInte
         kind,
         tif,
         extended_hours: o.extended_hours,
+        position_intent: None,
     })
 }
 
@@ -803,6 +826,7 @@ mod tests {
                 kind: OrderKind::Market,
                 tif: Tif::Day,
                 extended_hours: false,
+                position_intent: None,
             },
             InstrumentId::parse_occ(occ).unwrap(),
         )
@@ -849,7 +873,20 @@ mod tests {
         assert_eq!(v["legs"][0]["symbol"], "SPY261218P00590000");
         assert_eq!(v["legs"][0]["side"], "buy");
         assert_eq!(v["legs"][1]["ratio_qty"], "1");
+        assert!(v["legs"][0].get("position_intent").is_none(), "none given");
         assert!(v.get("symbol").is_none_or(Value::is_null));
+        // Each leg's intent goes with that leg.
+        let mut legs = legs;
+        legs[0].1 = legs[0]
+            .1
+            .with_position_intent(stratwright_core::PositionIntent::SellToClose);
+        legs[1].1 = legs[1]
+            .1
+            .with_position_intent(stratwright_core::PositionIntent::BuyToOpen);
+        let (r, _) = combo_request(&legs, Qty(dec!(2)), None, Tif::Day).unwrap();
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v["legs"][0]["position_intent"], "buy_to_open");
+        assert_eq!(v["legs"][1]["position_intent"], "sell_to_close");
         assert_eq!(
             parse_combo(v["client_order_id"].as_str().unwrap()),
             Some(cids)
@@ -986,6 +1023,7 @@ mod tests {
             },
             tif: Tif::Gtc,
             extended_hours: false,
+            position_intent: None,
         };
         let r = order_request(cid, &intent, &InstrumentId::crypto("BTC", "USD")).unwrap();
         let j = serde_json::to_value(&r).unwrap();
@@ -997,6 +1035,51 @@ mod tests {
         assert_eq!(j["time_in_force"], "gtc");
         assert_eq!(j["client_order_id"], format!("sw-{cid}"));
         assert!(j.get("extended_hours").is_none());
+        assert!(j.get("position_intent").is_none());
+    }
+
+    /// Options carry their open/close intent; equities and crypto never do,
+    /// whatever the strategy said.
+    #[test]
+    fn position_intents_go_out_on_options_only() {
+        use stratwright_core::PositionIntent;
+        let cid = ClientOrderId::from_random_bits(9);
+        let base = OrderIntent {
+            sym: SymbolId(0),
+            side: Side::Buy,
+            qty: Qty(dec!(1)),
+            kind: OrderKind::Limit {
+                limit: Price(dec!(0.05)),
+            },
+            tif: Tif::Day,
+            extended_hours: false,
+            position_intent: None,
+        };
+        let put = InstrumentId::parse_occ("SPY261218P00590000").unwrap();
+        let wire = |pi: PositionIntent, id: &InstrumentId| {
+            let r = order_request(cid, &base.with_position_intent(pi), id).unwrap();
+            serde_json::to_value(&r).unwrap()
+        };
+        for (pi, name, side) in [
+            (PositionIntent::BuyToOpen, "buy_to_open", "buy"),
+            (PositionIntent::BuyToClose, "buy_to_close", "buy"),
+            (PositionIntent::SellToOpen, "sell_to_open", "sell"),
+            (PositionIntent::SellToClose, "sell_to_close", "sell"),
+        ] {
+            let j = wire(pi, &put);
+            assert_eq!(
+                (&j["position_intent"], &j["side"]),
+                (&Value::from(name), &Value::from(side))
+            );
+            for id in [
+                InstrumentId::equity("SPY"),
+                InstrumentId::crypto("BTC", "USD"),
+            ] {
+                let j = wire(pi, &id);
+                assert!(j.get("position_intent").is_none(), "{id}: {j}");
+                assert!(j.get("order_class").is_none(), "{id}: {j}");
+            }
+        }
     }
 
     fn api(code: u16, msg: &str) -> AlpacaError {

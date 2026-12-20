@@ -136,6 +136,7 @@ fn limit_buy(sym: SymbolId, qty: Decimal, px: Decimal) -> OrderIntent {
         kind: OrderKind::Limit { limit: Price(px) },
         tif: TimeInForce::Day,
         extended_hours: false,
+        position_intent: None,
     }
 }
 
@@ -820,11 +821,13 @@ fn runtime_contracts_and_combos_go_out_together_and_are_rejected_together() {
                     sym: a,
                     side: Side::Buy,
                     ratio: 1,
+                    position_intent: None,
                 },
                 ComboLeg {
                     sym: b,
                     side: Side::Sell,
                     ratio: 1,
+                    position_intent: None,
                 },
             ];
             let ok = ctx.submit_combo(ComboIntent {
@@ -1137,4 +1140,242 @@ fn venue_expiries_apply_once_and_only_to_positions_held() {
         e.ledger().cash(),
         Money(dec!(100000) + dec!(600) - dec!(45000))
     );
+}
+
+type Act = Box<dyn FnOnce(&mut Ctx<'_>) -> ClientOrderId + Send>;
+
+/// A strategy that runs whatever the test queues for it on the next bar.
+struct Driver {
+    q: Arc<Mutex<Vec<Act>>>,
+    cids: Arc<Mutex<Vec<ClientOrderId>>>,
+    seen: Arc<Mutex<Vec<Event>>>,
+}
+
+fn driver(name: &'static str) -> (Box<Script>, Driver) {
+    let q: Arc<Mutex<Vec<Act>>> = Arc::default();
+    let cids: Arc<Mutex<Vec<ClientOrderId>>> = Arc::default();
+    let (q2, cids2) = (q.clone(), cids.clone());
+    let (s, seen) = script(
+        name,
+        |ctx| ctx.subscribe(SPY),
+        move |ev, ctx| {
+            if matches!(ev.kind, EventKind::Bar(_)) {
+                for a in q2.lock().unwrap().drain(..) {
+                    cids2.lock().unwrap().push(a(ctx));
+                }
+            }
+        },
+    );
+    (s, Driver { q, cids, seen })
+}
+
+/// Runs `f` for `d` on the next bar: the id it returns if that order went
+/// out, else the rejection.
+fn act(e: &mut Engine, now: &mut i64, d: &Driver, f: Act) -> Result<ClientOrderId, String> {
+    d.q.lock().unwrap().push(f);
+    *now += 1;
+    let cmds = e
+        .step(&Event::new(t(*now), bar(SPY, 100.0)))
+        .unwrap()
+        .to_vec();
+    let cid = d.cids.lock().unwrap().pop().expect("the act ran");
+    let out = cmds.iter().any(|c| match c {
+        Command::Submit { cid: c, .. } | Command::Replace { new_cid: c, .. } => *c == cid,
+        Command::SubmitCombo { legs, .. } => legs.iter().any(|(c, _)| *c == cid),
+        _ => false,
+    });
+    if out {
+        return Ok(cid);
+    }
+    let seen = d.seen.lock().unwrap();
+    Err(seen
+        .iter()
+        .rev()
+        .find_map(|ev| match &ev.kind {
+            EventKind::Order(OrderEvent {
+                cid: c,
+                update: OrderUpdate::Rejected(r),
+            }) if *c == cid => Some(r.to_string()),
+            _ => None,
+        })
+        .expect("neither sent nor rejected"))
+}
+
+fn step(e: &mut Engine, now: &mut i64, k: EventKind) {
+    *now += 1;
+    e.step(&Event::new(t(*now), k)).unwrap();
+}
+
+fn order(intent: OrderIntent) -> Act {
+    Box::new(move |ctx| ctx.submit(intent))
+}
+
+fn intent(qty: Decimal, pi: stratwright_core::PositionIntent) -> OrderIntent {
+    limit_buy(SPY, qty, dec!(100)).with_position_intent(pi)
+}
+
+/// A close must name its own side and may only reduce the strategy's
+/// position, counting its other open closes as filled, replaces included.
+#[test]
+fn closes_may_only_reduce_the_strategys_position() {
+    use stratwright_core::PositionIntent::*;
+    let (s, a) = driver("a");
+    let mut e = engine_with(config(), vec![s]);
+    let now = &mut 0;
+    let open = act(&mut e, now, &a, order(intent(dec!(10), BuyToOpen))).unwrap();
+    step(&mut e, now, order_ev(open, fill(dec!(10), dec!(100))));
+
+    let wrong_side = OrderIntent {
+        position_intent: Some(SellToClose),
+        ..limit_buy(SPY, dec!(1), dec!(100))
+    };
+    let err = act(&mut e, now, &a, order(wrong_side)).unwrap_err();
+    assert!(err.contains("disagrees with side Buy"), "{err}");
+    let err = act(&mut e, now, &a, order(intent(dec!(1), BuyToClose))).unwrap_err();
+    assert!(
+        err.contains("exceeds the strategy's position of 0"),
+        "{err}"
+    );
+    let err = act(&mut e, now, &a, order(intent(dec!(11), SellToClose))).unwrap_err();
+    assert!(
+        err.contains("close of 11 exceeds the strategy's position of 10"),
+        "{err}"
+    );
+
+    let six = act(&mut e, now, &a, order(intent(dec!(6), SellToClose))).unwrap();
+    step(&mut e, now, order_ev(six, OrderUpdate::Accepted));
+    let err = act(&mut e, now, &a, order(intent(dec!(5), SellToClose))).unwrap_err();
+    assert!(err.contains("close of 11"), "6 open + 5: {err}");
+    act(&mut e, now, &a, order(intent(dec!(4), SellToClose))).unwrap();
+
+    // Replacing the 6: it no longer counts, its replacement does.
+    let px = |p: Decimal| OrderKind::Limit { limit: Price(p) };
+    let err = act(
+        &mut e,
+        now,
+        &a,
+        Box::new(move |ctx| ctx.replace(six, Qty(dec!(7)), px(dec!(100)))),
+    )
+    .unwrap_err();
+    assert!(err.contains("close of 11"), "4 open + 7: {err}");
+    act(
+        &mut e,
+        now,
+        &a,
+        Box::new(move |ctx| ctx.replace(six, Qty(dec!(6)), px(dec!(100.5)))),
+    )
+    .unwrap();
+
+    // Orders without an intent are not held to it.
+    let plain = OrderIntent {
+        side: Side::Sell,
+        ..limit_buy(SPY, dec!(20), dec!(100))
+    };
+    act(&mut e, now, &a, order(plain)).unwrap();
+}
+
+/// A close must also reduce the account's position: another strategy's
+/// opposite position nets against this one's at the venue.
+#[test]
+fn closes_may_only_reduce_the_accounts_position_and_combo_legs_are_held_to_it() {
+    use stratwright_core::{ComboIntent, ComboLeg, PositionIntent::*};
+    let (sa, a) = driver("a");
+    let (sb, b) = driver("b");
+    let mut e = engine_with(config(), vec![sa, sb]);
+    let now = &mut 0;
+    step(&mut e, now, quote(QQQ, 99.0, 101.0));
+    let long = act(&mut e, now, &a, order(intent(dec!(10), BuyToOpen))).unwrap();
+    step(&mut e, now, order_ev(long, fill(dec!(10), dec!(100))));
+    let short = act(&mut e, now, &b, order(intent(dec!(8), SellToOpen))).unwrap();
+    step(&mut e, now, order_ev(short, fill(dec!(8), dec!(100))));
+    assert_eq!(e.ledger().qty(SPY), Qty(dec!(2)));
+
+    let err = act(&mut e, now, &a, order(intent(dec!(3), SellToClose))).unwrap_err();
+    assert!(
+        err.contains("close of 3 exceeds the account's position of 2"),
+        "{err}"
+    );
+    let err = act(&mut e, now, &b, order(intent(dec!(8), BuyToClose))).unwrap_err();
+    assert!(err.contains("exceeds the account's position of 0"), "{err}");
+
+    // A combo leg's intent is checked like an order's: all legs refused.
+    let combo = ComboIntent {
+        legs: vec![
+            ComboLeg {
+                sym: SPY,
+                side: Side::Sell,
+                ratio: 1,
+                position_intent: Some(SellToClose),
+            },
+            ComboLeg {
+                sym: QQQ,
+                side: Side::Buy,
+                ratio: 1,
+                position_intent: Some(BuyToOpen),
+            },
+        ],
+        qty: Qty(dec!(3)),
+        net_limit: None,
+        tif: TimeInForce::Day,
+    };
+    let c3 = combo.clone();
+    let err = act(
+        &mut e,
+        now,
+        &a,
+        Box::new(move |ctx| ctx.submit_combo(c3)[0]),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("combo: ") && err.contains("account's position of 2"),
+        "{err}"
+    );
+    let c2 = ComboIntent {
+        qty: Qty(dec!(2)),
+        ..combo
+    };
+    act(
+        &mut e,
+        now,
+        &a,
+        Box::new(move |ctx| ctx.submit_combo(c2)[0]),
+    )
+    .unwrap();
+    act(&mut e, now, &a, order(intent(dec!(1), SellToClose))).unwrap_err();
+}
+
+/// An exit stepped by replaces: every step of a 1-lot close passes, and
+/// while a replace is unconfirmed the order and its replacement count once.
+#[test]
+fn a_close_stepped_by_replaces_counts_once() {
+    use stratwright_core::PositionIntent::*;
+    let (s, a) = driver("a");
+    let mut e = engine_with(config(), vec![s]);
+    let now = &mut 0;
+    let short = act(&mut e, now, &a, order(intent(dec!(1), SellToOpen))).unwrap();
+    step(&mut e, now, order_ev(short, fill(dec!(1), dec!(100))));
+    let mut close = act(&mut e, now, &a, order(intent(dec!(1), BuyToClose))).unwrap();
+    step(&mut e, now, order_ev(close, OrderUpdate::Accepted));
+    for i in 1..=5 {
+        let px = OrderKind::Limit {
+            limit: Price(dec!(100) + Decimal::from(i) / dec!(10)),
+        };
+        let next = act(
+            &mut e,
+            now,
+            &a,
+            Box::new(move |ctx| ctx.replace(close, Qty(dec!(1)), px)),
+        )
+        .unwrap_or_else(|r| panic!("step {i}: {r}"));
+        // Unconfirmed: the pair counts as 1, so one more is 2, not 3.
+        let err = act(&mut e, now, &a, order(intent(dec!(1), BuyToClose))).unwrap_err();
+        assert!(err.contains("close of 2 exceeds"), "step {i}: {err}");
+        step(
+            &mut e,
+            now,
+            order_ev(close, OrderUpdate::Replaced { new_cid: next }),
+        );
+        step(&mut e, now, order_ev(next, OrderUpdate::Accepted));
+        close = next;
+    }
 }

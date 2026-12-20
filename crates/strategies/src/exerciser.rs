@@ -176,6 +176,7 @@ impl Exerciser {
             kind: OrderKind::Limit { limit: px },
             tif: self.tif(),
             extended_hours: false,
+            position_intent: None,
         }
     }
 

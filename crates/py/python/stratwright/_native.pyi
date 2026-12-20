@@ -114,10 +114,13 @@ class Ctx:
         stop: Optional[Decimal | float] = None,
         tif: str = "day",
         extended_hours: bool = False,
+        position_intent: Optional[str] = None,
     ) -> str:
         """Queues an order and returns its id. `side`: buy or sell; `kind`:
         market, limit, stop or stop_limit; `tif`: day, gtc, ioc, fok, opg
-        or cls. The risk gate may still reject it: watch for `order`
+        or cls; `position_intent`: buy_to_open, buy_to_close, sell_to_open
+        or sell_to_close, agreeing with `side` (a close may only reduce the
+        position). The risk gate may still reject it: watch for `order`
         events."""
     def cancel(self, cid: str) -> None:
         """Asks to cancel one of this strategy's orders. The outcome arrives

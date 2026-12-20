@@ -54,6 +54,7 @@ impl Strategy for HoldToExpiry {
                         kind: OrderKind::Market,
                         tif: TimeInForce::Day,
                         extended_hours: false,
+                        position_intent: None,
                     });
                 }
             }

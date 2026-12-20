@@ -138,6 +138,31 @@ pub struct OrderIntent {
     pub kind: OrderKind,
     pub tif: TimeInForce,
     pub extended_hours: bool,
+    /// Whether the order opens or closes, when the strategy says. It must
+    /// agree with `side`. The engine refuses a close that would not reduce
+    /// both the strategy's position and the account's; venues that take an
+    /// intent (Alpaca) get it with the order.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub position_intent: Option<PositionIntent>,
+}
+
+impl OrderIntent {
+    /// `self` marked as opening or closing; the side follows the intent.
+    pub fn with_position_intent(self, intent: PositionIntent) -> Self {
+        Self {
+            side: intent.side(),
+            position_intent: Some(intent),
+            ..self
+        }
+    }
+
+    /// A close: it may only reduce a position.
+    pub fn is_close(&self) -> bool {
+        self.position_intent.is_some_and(PositionIntent::is_close)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -548,6 +573,7 @@ mod tests {
             },
             tif: TimeInForce::Day,
             extended_hours: false,
+            position_intent: None,
         };
         Order::new(cid(1), StrategyId(0), AccountId(0), intent, T0)
     }

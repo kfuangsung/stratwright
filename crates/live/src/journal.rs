@@ -673,4 +673,51 @@ mod tests {
         drop(j);
         assert_eq!(read(&path).unwrap(), vec![rec]);
     }
+
+    /// Orders journaled before position intents existed read back without
+    /// one and are written back byte for byte; intents round-trip.
+    #[test]
+    fn orders_journaled_before_position_intents_still_read() {
+        use stratwright_core::{ClientOrderId, ComboIntent, ComboLeg, PositionIntent};
+        let cid = ClientOrderId::from_random_bits(5);
+        let old = format!(
+            r#"{{"r":"out","cmds":[{{"Submit":{{"strategy":1,"cid":"{cid}","intent":{{"sym":4,"side":"Sell","qty":"1","kind":{{"Limit":{{"limit":"0.05"}}}},"tif":"Day","extended_hours":false}}}}}}]}}"#
+        );
+        let rec: Record = serde_json::from_str(&old).unwrap();
+        let Record::Out { cmds } = &rec else {
+            panic!("{rec:?}")
+        };
+        let Command::Submit { intent, .. } = &cmds[0] else {
+            panic!("{cmds:?}")
+        };
+        assert_eq!(intent.position_intent, None);
+        assert_eq!(serde_json::to_string(&rec).unwrap(), old);
+
+        let close = intent.with_position_intent(PositionIntent::BuyToClose);
+        let leg = ComboLeg {
+            sym: SymbolId(4),
+            side: stratwright_core::Side::Sell,
+            ratio: 1,
+            position_intent: Some(PositionIntent::SellToOpen),
+        };
+        let rec = Record::Out {
+            cmds: vec![Command::Submit {
+                strategy: StrategyId(1),
+                cid,
+                intent: close,
+            }],
+        };
+        let line = serde_json::to_string(&rec).unwrap();
+        assert!(line.contains(r#""position_intent":"BuyToClose""#), "{line}");
+        let back: Record = serde_json::from_str(&line).unwrap();
+        assert_eq!(back, rec);
+        let combo = ComboIntent {
+            legs: vec![leg],
+            qty: stratwright_core::Qty(rust_decimal::Decimal::ONE),
+            net_limit: None,
+            tif: stratwright_core::TimeInForce::Day,
+        };
+        let j = serde_json::to_string(&combo).unwrap();
+        assert_eq!(serde_json::from_str::<ComboIntent>(&j).unwrap(), combo);
+    }
 }

@@ -114,6 +114,7 @@ impl Strategy for Peek {
                 kind: OrderKind::Market,
                 tif: TimeInForce::Gtc,
                 extended_hours: false,
+                position_intent: None,
             });
         }
         self.seen += 1;

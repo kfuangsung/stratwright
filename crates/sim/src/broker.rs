@@ -242,6 +242,36 @@ impl SimBroker {
         }
     }
 
+    /// Why the venue refuses an order's position intent, if it does: one
+    /// naming the other side, or a close larger than what this venue's books
+    /// hold to close, less what working orders on its side already hold.
+    fn intent_refusal(&self, o: &OrderIntent) -> Option<RejectReason> {
+        let intent = o.position_intent?;
+        if intent.side() != o.side {
+            return Some(RejectReason::Other(format!(
+                "position intent {intent:?} disagrees with side {:?}",
+                o.side
+            )));
+        }
+        if !intent.is_close() {
+            return None;
+        }
+        let pos = self.book.qty(o.sym);
+        // Held on the side this order closes: long for a sell.
+        let held = (-o.side.sign() * pos.0).max(Decimal::ZERO);
+        let avail = if held.is_zero() {
+            Decimal::ZERO
+        } else {
+            self.available(o.sym, pos).0.abs()
+        };
+        (o.qty.0 > avail).then(|| {
+            RejectReason::Other(format!(
+                "close of {} exceeds the {avail} available to close",
+                o.qty
+            ))
+        })
+    }
+
     /// `qty` less what open orders on the closing side hold, signed like
     /// `qty`.
     fn available(&self, sym: SymbolId, qty: Qty) -> Qty {
@@ -547,7 +577,14 @@ impl SimBroker {
                     self.report(at, cid, OrderUpdate::ReplaceRejected);
                     return;
                 }
-                self.working.shift_remove(&cid);
+                // A close the venue cannot cover without the old order
+                // refuses the replace; the old order stays as it was.
+                let (i, _, w) = self.working.shift_remove_full(&cid).expect("checked above");
+                if self.intent_refusal(&intent).is_some() {
+                    self.working.shift_insert(i, cid, w);
+                    self.report(at, cid, OrderUpdate::ReplaceRejected);
+                    return;
+                }
                 self.stats.replaced += 1;
                 self.report(at, cid, OrderUpdate::Replaced { new_cid });
                 self.accept(at, new_cid, intent);
@@ -565,6 +602,9 @@ impl SimBroker {
         };
         if let Err(v) = capabilities::check(&self.caps, inst, &intent) {
             return self.reject(at, cid, RejectReason::Unsupported(v.to_string()));
+        }
+        if let Some(r) = self.intent_refusal(&intent) {
+            return self.reject(at, cid, r);
         }
         self.stats.accepted += 1;
         self.report(at, cid, OrderUpdate::Accepted);
@@ -615,6 +655,8 @@ impl SimBroker {
                 Some(inst) => {
                     if let Err(v) = capabilities::check(&self.caps, inst, intent) {
                         why.get_or_insert(RejectReason::Unsupported(v.to_string()));
+                    } else if let Some(r) = self.intent_refusal(intent) {
+                        why.get_or_insert(r);
                     }
                 }
             }
@@ -1172,6 +1214,7 @@ mod tests {
                 kind,
                 tif,
                 extended_hours: false,
+                position_intent: None,
             },
         }
     }
@@ -1408,6 +1451,7 @@ mod tests {
                 kind: OrderKind::Market,
                 tif: TimeInForce::Day,
                 extended_hours: false,
+                position_intent: None,
             },
         )
     }
@@ -1783,6 +1827,130 @@ mod tests {
         );
         let cost = dec!(101);
         assert_eq!(a.equity, Some(Money(a.cash.unwrap().0 + cost)), "at cost");
+    }
+
+    /// Like Alpaca, the venue refuses an intent naming the other side, and
+    /// a close larger than what its books hold to close, less what working
+    /// orders on that side already hold; combo legs too.
+    #[test]
+    fn the_venue_refuses_closes_it_cannot_cover() {
+        use stratwright_core::PositionIntent::{self, *};
+        let (b, spy) = setup();
+        let mut b = b.with_cash(Money(dec!(10000)));
+        let t = Timestamp::from_secs;
+        let mut now = 0;
+        let mut send = |b: &mut SimBroker, cid: u128, side, qty, pi: Option<PositionIntent>| {
+            now += 10;
+            let mut c = submit(
+                cid,
+                spy,
+                side,
+                qty,
+                OrderKind::Limit {
+                    limit: Price(dec!(110)),
+                },
+                TimeInForce::Gtc,
+            );
+            if let Command::Submit { intent, .. } = &mut c {
+                intent.position_intent = pi;
+            }
+            b.send(t(now), &c);
+            b.arrive_until(t(now + 1));
+            drain_orders(b)
+        };
+        let refused = |u: &[OrderUpdate]| match u {
+            [OrderUpdate::Rejected(RejectReason::Other(m))] => m.clone(),
+            other => panic!("{other:?}"),
+        };
+        let u = send(&mut b, 1, Side::Sell, dec!(1), Some(SellToClose));
+        assert!(refused(&u).contains("exceeds the 0 available"), "{u:?}");
+
+        b.on_market(&quote(30, spy, 99.0, 101.0));
+        send(&mut b, 2, Side::Buy, dec!(5), Some(BuyToOpen));
+        assert_eq!(b.book().qty(spy), Qty(dec!(5)));
+        // A resting sell without an intent holds 3 of the 5.
+        let u = send(&mut b, 3, Side::Sell, dec!(3), None);
+        assert_eq!(u, [OrderUpdate::Accepted]);
+        let u = send(&mut b, 4, Side::Sell, dec!(3), Some(SellToClose));
+        assert!(
+            refused(&u).contains("close of 3 exceeds the 2 available"),
+            "{u:?}"
+        );
+        let u = send(&mut b, 5, Side::Sell, dec!(2), Some(SellToClose));
+        assert_eq!(u, [OrderUpdate::Accepted]);
+        let u = send(&mut b, 6, Side::Buy, dec!(1), Some(BuyToClose));
+        assert!(
+            refused(&u).contains("exceeds the 0 available"),
+            "nothing short: {u:?}"
+        );
+        let u = send(&mut b, 7, Side::Buy, dec!(1), Some(SellToClose));
+        assert!(refused(&u).contains("disagrees with side Buy"), "{u:?}");
+
+        // Replacing the close of 2: the old order no longer counts, so 2
+        // again passes; 3 is refused and the old order stays working.
+        let replace = |b: &mut SimBroker, at: i64, old: u128, new: u128, qty| {
+            b.send(
+                t(at),
+                &Command::Replace {
+                    strategy: StrategyId(0),
+                    cid: ClientOrderId::from_random_bits(old),
+                    new_cid: ClientOrderId::from_random_bits(new),
+                    qty: Qty(qty),
+                    kind: OrderKind::Limit {
+                        limit: Price(dec!(109)),
+                    },
+                },
+            );
+            b.arrive_until(t(at + 1));
+            drain_orders(b)
+        };
+        let u = replace(&mut b, 80, 5, 10, dec!(2));
+        assert_eq!(
+            u,
+            [
+                OrderUpdate::Replaced {
+                    new_cid: ClientOrderId::from_random_bits(10)
+                },
+                OrderUpdate::Accepted
+            ]
+        );
+        let u = replace(&mut b, 85, 10, 11, dec!(3));
+        assert_eq!(u, [OrderUpdate::ReplaceRejected]);
+        assert_eq!(b.open_orders(), 2, "the resting sell and the close of 2");
+        assert_eq!(
+            b.working.get_index_of(&ClientOrderId::from_random_bits(10)),
+            Some(1),
+            "in place"
+        );
+
+        // A combo with an uncovered close leg is refused whole.
+        let put = SymbolId(1);
+        b.send(
+            t(100),
+            &Command::Register {
+                sym: put,
+                instrument: opt(590, Right::Put),
+            },
+        );
+        let (l1, mut i1) = leg(8, put, Side::Buy, dec!(1));
+        let (l2, mut i2) = leg(9, spy, Side::Sell, dec!(1));
+        i1.position_intent = Some(BuyToOpen);
+        i2.position_intent = Some(SellToClose);
+        b.send(
+            t(100),
+            &Command::SubmitCombo {
+                strategy: StrategyId(0),
+                combo: l1,
+                legs: vec![(l1, i1), (l2, i2)],
+                units: Qty(dec!(1)),
+                net_limit: None,
+                tif: TimeInForce::Day,
+            },
+        );
+        b.arrive_until(t(101));
+        let u = drain_orders(&mut b);
+        assert_eq!(u.len(), 2);
+        assert!(u.iter().all(|u| matches!(u, OrderUpdate::Rejected(RejectReason::Other(m)) if m.contains("exceeds the 0 available"))), "{u:?}");
     }
 
     fn drain_orders(b: &mut SimBroker) -> Vec<OrderUpdate> {

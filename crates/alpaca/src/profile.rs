@@ -88,6 +88,7 @@ mod tests {
             kind: OrderKind::Market,
             tif: T::Day,
             extended_hours: false,
+            position_intent: None,
         };
         assert_eq!(check(&c, &btc, &o), Err(Violation::TimeInForce(T::Day)));
         o.tif = T::Gtc;
