@@ -80,6 +80,8 @@ pub enum EngineError {
     TooManyStrategies,
     /// [`Engine::adopt`] refused a position.
     Adoption(String),
+    /// [`Engine::seed_state`] refused a strategy's state.
+    SeedState(String),
 }
 
 impl fmt::Display for EngineError {
@@ -92,6 +94,7 @@ impl fmt::Display for EngineError {
             Self::AlreadyStarted => f.write_str("strategies must be added before start"),
             Self::TooManyStrategies => f.write_str("more than 65535 strategies"),
             Self::Adoption(why) => write!(f, "adoption: {why}"),
+            Self::SeedState(why) => write!(f, "seed state: {why}"),
         }
     }
 }
@@ -463,6 +466,48 @@ impl Engine {
             return refuse("cash is set before anything is adopted");
         }
         self.st.book.ledger = Ledger::new(cash);
+        Ok(())
+    }
+
+    /// Gives strategy `id` a state to start from, as its
+    /// [`Strategy::load`] takes it, before the engine first starts: what
+    /// another program or an earlier journal kept (counters, latches, an
+    /// indicator's history), for a journal's first start. Its
+    /// `on_start` then sees it.
+    ///
+    /// Refused for an engine that has run, an id that is no strategy's, a
+    /// strategy that saves no state, and a state the strategy did not take:
+    /// one its `load` panics on (as a restore's would: the panic hook still
+    /// reports it), or after which it reports a [`Strategy::load_error`] or
+    /// saves nothing. A refusal after the load leaves the strategy as the
+    /// load left it: build the engine anew.
+    pub fn seed_state(&mut self, id: StrategyId, state: &str) -> Result<(), EngineError> {
+        let refuse = |why: String| Err(EngineError::SeedState(why));
+        if self.st.started || self.st.now != Timestamp::MIN {
+            return refuse("only before the engine first starts".into());
+        }
+        let Some(s) = self.strategies.get_mut(usize::from(id.0)) else {
+            return refuse(format!("there is no strategy {id}"));
+        };
+        let who = format!("strategy {id} ({})", s.name());
+        if s.save().is_none() {
+            return refuse(format!("{who} saves no state"));
+        }
+        let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.load(state)));
+        if let Err(p) = loaded {
+            let why = p
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| p.downcast_ref::<&str>().copied())
+                .unwrap_or("a panic");
+            return refuse(format!("{who} did not take its seeded state: {why}"));
+        }
+        if let Some(why) = s.load_error() {
+            return refuse(format!("{who} did not take its seeded state: {why}"));
+        }
+        if s.save().is_none() {
+            return refuse(format!("{who} did not take its seeded state"));
+        }
         Ok(())
     }
 

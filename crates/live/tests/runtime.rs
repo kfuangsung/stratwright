@@ -1720,6 +1720,86 @@ async fn a_journals_first_start_adopts_once_and_no_restart_adopts_again() {
     assert_eq!(fresh.snapshot(), s.final_engine.snapshot());
 }
 
+/// A journal's first start gives strategies their seeded states before
+/// they start, and journals them, so a replay or a resume starts from them
+/// too. A seed the engine refuses stops the start before anything is
+/// journaled or sent; a journal that began refuses any seed.
+#[tokio::test(start_paused = true)]
+async fn a_seeded_state_is_taken_at_the_first_start_and_replayed_after() {
+    use stratwright_core::StrategyId;
+    use stratwright_live::Seeded;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    let seeds = |strategy, state: &str| {
+        let s = vec![Seeded {
+            strategy: StrategyId(strategy),
+            state: state.into(),
+        }];
+        move |c: &mut LiveConfig| {
+            c.seed_state = s;
+            c.log = Some(note);
+        }
+    };
+    let refused = |eng, cfg| {
+        let path = path.clone();
+        async move {
+            let (s, venue) =
+                run_session(&path, eng, Book::default(), cfg, |_| {}, 5, u64::MAX).await;
+            assert_eq!(venue.book.lock().unwrap().submits, 0, "nothing sent");
+            s.unwrap_err().to_string()
+        }
+    };
+    assert_eq!(
+        refused(saving(3, dec!(1)), seeds(1, "2")).await,
+        "engine: seed state: there is no strategy 1"
+    );
+    assert_eq!(
+        refused(engine(3, dec!(1)), seeds(0, "2")).await,
+        "engine: seed state: strategy 0 (pinger) saves no state"
+    );
+    assert!(journal::read(&path).unwrap_or_default().is_empty());
+
+    // 2 of its 3 orders counted already: one more goes out.
+    let s = session(&path, saving(3, dec!(1)), vec![], seeds(0, "2"), |_| {}, 5).await;
+    assert_eq!(s.venue.book.lock().unwrap().submits, 1);
+    assert!(noted(
+        "Info seeded the state of strategies 0 (pinger, 1 bytes)"
+    ));
+    let records = journal::read(&path).unwrap();
+    let journal::Record::Start { seeded, .. } = &records[0] else {
+        panic!("{:?}", records[0]);
+    };
+    assert_eq!(
+        seeded,
+        &[Seeded {
+            strategy: StrategyId(0),
+            state: "2".into()
+        }]
+    );
+    let mut fresh = saving(3, dec!(1));
+    let rep = journal::replay(&mut fresh, SEED, &records).unwrap();
+    assert_eq!(rep.first_mismatch, None);
+    assert_eq!(fresh.snapshot().strategies()[0].state.as_deref(), Some("3"));
+
+    // Begun: refused, the journal as it was.
+    let before = std::fs::read(&path).unwrap();
+    assert_eq!(
+        refused(saving(3, dec!(1)), seeds(0, "0")).await,
+        format!(
+            "engine: seed state: {} has begun: only a journal's first start takes a seeded state",
+            path.display()
+        )
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    // A restart without it replays it: nothing more to send.
+    let s = session(&path, saving(3, dec!(1)), vec![], |_| {}, |_| {}, 5).await;
+    assert_eq!(s.venue.book.lock().unwrap().submits, 0);
+    crash_before_stop(&path);
+    let s = session(&path, saving(3, dec!(1)), vec![], |_| {}, |_| {}, 5).await;
+    assert!(s.summary.resumed);
+    assert_eq!(s.venue.book.lock().unwrap().submits, 0);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_refused_adoption_writes_nothing_and_the_next_start_tries_again() {
     let dir = tempfile::tempdir().unwrap();

@@ -93,6 +93,7 @@ fn begin(dir: &Path, journal: &str) {
         target: None,
         adopted: vec![],
         cash: None,
+        seeded: vec![],
     };
     std::fs::write(
         runs.join(format!("{journal}.jsonl")),
@@ -292,4 +293,153 @@ fn blocked_symbols_and_caps_follow_the_kind_of_session() {
 
     let o = sw(dir.path(), &["check", "c.toml", "--dry-run", "--live"], &[]);
     assert_eq!(o.code, 2, "clap refuses both");
+}
+
+/// Strategy 1's state as it saves it, built as the registry builds it.
+fn sma_state(fast: i64) -> String {
+    let t: toml::Table =
+        format!("kind = \"sma_cross\"\nsymbol = \"SPY\"\nfast = {fast}\nslow = 20\nweight = 0.1\n")
+            .parse()
+            .unwrap();
+    let built = stratwright_cli::registry::registry().build(&t).unwrap();
+    built.strategy.save().unwrap()
+}
+
+/// `--seed-state`, checked as a start checks it: each state tried on its
+/// strategy, by id or name; refused, in the start's words, if a strategy
+/// does not take it, a key names none, or the journal began from other
+/// states; and nothing written.
+#[test]
+fn seeded_states_are_checked_as_a_start_checks_them() {
+    let dir = with_config(CONFIG);
+    let state = sma_state(5);
+    let seeds = |json: &str| std::fs::write(dir.path().join("s.json"), json).unwrap();
+    let by_id = serde_json::json!({ "1": state }).to_string();
+    seeds(&by_id);
+    let before = files(dir.path());
+    let o = sw(
+        dir.path(),
+        &["check", "c.toml", "--seed-state", "s.json"],
+        &[],
+    );
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        o.stdout.contains(&format!(
+            "\nstrategy 1: sma_cross on SPY\nseed state: strategy 1 starts from the {} bytes given\ncaps",
+            state.len()
+        )),
+        "{}",
+        o.stdout
+    );
+    assert_eq!(files(dir.path()), before, "nothing written");
+    seeds(&serde_json::json!({ "sma5x20": state }).to_string());
+    let by_name = sw(
+        dir.path(),
+        &["check", "c.toml", "--seed-state", "s.json"],
+        &[],
+    );
+    assert_eq!(by_name.stdout, o.stdout, "by name, the same");
+
+    let refused = |json: &str, args: &[&str], env: &[(&str, &str)]| {
+        seeds(json);
+        let mut all = vec!["c.toml", "--seed-state", "s.json"];
+        all.splice(0..0, args.iter().copied());
+        let o = sw(dir.path(), &all, env);
+        assert_eq!(o.code, 1, "{json}: {}", o.stdout);
+        o.stderr
+    };
+    let check = |json: &str| refused(json, &["check"], &[]);
+    assert_eq!(
+        check(r#"{"nope": "1"}"#),
+        "error: seed state: \"nope\" names no strategy\n"
+    );
+    assert_eq!(
+        check(r#"{"7": "1"}"#),
+        "error: seed state: \"7\" names no strategy\n"
+    );
+    assert_eq!(
+        check(&serde_json::json!({ "1": state, "sma5x20": state }).to_string()),
+        "error: seed state: \"1\" and \"sma5x20\" are both strategy 1\n"
+    );
+    assert_eq!(check("{}"), "error: s.json: no states\n");
+    assert!(
+        check(r#"{"1": 5}"#)
+            .starts_with("error: s.json: not an object of strategy ids or names to states: "),
+    );
+    // The strategy's own words, and no panic report.
+    let bad = check(r#"{"1": "{}"}"#);
+    assert!(
+        bad.starts_with(
+            "error: seed state: strategy 1 (sma5x20) did not take its seeded state: \
+             sma5x20: saved state does not read: "
+        ),
+        "{bad}"
+    );
+    assert_eq!(bad.lines().count(), 1, "{bad}");
+    // A start refuses it in the same words, before it looks for keys.
+    let start = refused(
+        r#"{"1": "{}"}"#,
+        &["paper"],
+        &[("STRATWRIGHT_MODE", "paper")],
+    );
+    assert_eq!(start, bad);
+    let dry = refused(
+        r#"{"1": "{}"}"#,
+        &["paper", "--dry-run"],
+        &[("STRATWRIGHT_MODE", "paper")],
+    );
+    assert_eq!(dry, bad);
+    assert_eq!(files(dir.path()).len(), before.len(), "nothing written");
+}
+
+/// A journal that began from these states takes them as done; one that
+/// began from others, or from none, refuses them.
+#[test]
+fn a_begun_journal_takes_only_the_states_it_began_from() {
+    let dir = with_config(CONFIG);
+    begin(dir.path(), "j");
+    let state = sma_state(5);
+    let seeds = |json: String| std::fs::write(dir.path().join("s.json"), json).unwrap();
+    seeds(serde_json::json!({ "1": state }).to_string());
+    let run = || {
+        sw(
+            dir.path(),
+            &["check", "c.toml", "--seed-state", "s.json"],
+            &[],
+        )
+    };
+    let refusal = "error: refusing: runs/j.jsonl has begun, and not from these states: \
+                   a seeded state is only for a journal's first start\n";
+    let o = run();
+    assert_eq!((o.code, o.stderr.as_str()), (1, refusal), "began from none");
+
+    // Began from these: a start seeds nothing.
+    let start = stratwright_live::Record::Start {
+        ts: stratwright_core::Timestamp::from_secs(1_800_000_000),
+        seed: 1,
+        target: None,
+        adopted: vec![],
+        cash: None,
+        seeded: vec![stratwright_live::Seeded {
+            strategy: stratwright_core::StrategyId(1),
+            state: state.clone(),
+        }],
+    };
+    std::fs::write(
+        dir.path().join("runs/j.jsonl"),
+        serde_json::to_string(&start).unwrap() + "\n",
+    )
+    .unwrap();
+    let o = run();
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        o.stdout
+            .contains("\nseed state: the journal began from these states; a start seeds nothing\n"),
+        "{}",
+        o.stdout
+    );
+    // From others: refused.
+    seeds(serde_json::json!({ "1": sma_state(6) }).to_string());
+    let o = run();
+    assert_eq!((o.code, o.stderr.as_str()), (1, refusal), "other states");
 }

@@ -26,7 +26,9 @@ pub mod sim_venue;
 pub mod venue;
 
 pub use clock::Clock;
-pub use journal::{Input, Journal, Record, ReplayReport, read, read_valid, replay, seed_of};
+pub use journal::{
+    Input, Journal, Record, ReplayReport, Seeded, read, read_valid, replay, seed_of,
+};
 pub use recon::{CID_PREFIX, parse_cid, render_cid};
 pub use runner::{
     Control, DataTimeouts, Handles, Health, Inputs, LiveConfig, LiveError, MarketTx, Summary,

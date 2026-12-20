@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use stratwright_core::{
     AccountEvent, Adoption, Bar, Command, ConfigChange, CorporateAction, DataEvent, DataPayload,
-    Event, EventKind, OrderEvent, Quote, RequestId, SessionEvent, Timestamp, Trade,
+    Event, EventKind, OrderEvent, Quote, RequestId, SessionEvent, StrategyId, Timestamp, Trade,
 };
 use stratwright_engine::{Engine, EngineError, EngineSnapshot};
 
@@ -104,6 +104,14 @@ impl Input {
     }
 }
 
+/// A strategy's state as a journal's first start gave it
+/// ([`Engine::seed_state`]): the text its `load` takes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Seeded {
+    pub strategy: StrategyId,
+    pub state: String,
+}
+
 /// A journal line.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "r", rename_all = "snake_case")]
@@ -128,6 +136,12 @@ pub enum Record {
         /// `Start`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cash: Option<stratwright_core::Money>,
+        /// Strategies' states when the journal began, given them before the
+        /// first start, before anything was adopted
+        /// ([`Engine::seed_state`]): what another program or an earlier
+        /// journal kept. Only ever in a journal's first `Start`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        seeded: Vec<Seeded>,
     },
     In {
         ts: Timestamp,
@@ -854,8 +868,17 @@ fn replay_records<R: Borrow<Record>>(
         }
         match r {
             Record::Start {
-                ts, adopted, cash, ..
+                ts,
+                adopted,
+                cash,
+                seeded,
+                ..
             } => {
+                for s in seeded {
+                    engine
+                        .seed_state(s.strategy, &s.state)
+                        .map_err(ReplayError::Engine)?;
+                }
                 if let Some(c) = cash {
                     engine.set_cash(*c).map_err(ReplayError::Engine)?;
                 }
@@ -947,6 +970,7 @@ mod tests {
             target: target.map(str::to_owned),
             adopted: vec![],
             cash: None,
+            seeded: vec![],
         }
     }
 
@@ -968,6 +992,7 @@ mod tests {
             target: None,
             adopted: adopted.clone(),
             cash: None,
+            seeded: vec![],
         };
         let line = serde_json::to_string(&rec).unwrap();
         assert!(line.contains(r#""adopted":[{"strategy":"s","#), "{line}");
@@ -986,12 +1011,35 @@ mod tests {
             target,
             adopted: adopted.clone(),
             cash: Some(stratwright_core::Money(rust_decimal_macros::dec!(25000.5))),
+            seeded: vec![],
         };
         let cash_line = serde_json::to_string(&with_cash).unwrap();
         assert!(cash_line.contains(r#""cash":"#), "{cash_line}");
+        assert!(!cash_line.contains("seeded"), "{cash_line}");
         assert_eq!(
             serde_json::from_str::<Record>(&cash_line).unwrap(),
             with_cash
+        );
+        // With seeded states: written as the strategy's id and its text.
+        let with_seeds = Record::Start {
+            ts,
+            seed,
+            target: None,
+            adopted: vec![],
+            cash: None,
+            seeded: vec![Seeded {
+                strategy: StrategyId(1),
+                state: r#"{"mark":"5"}"#.into(),
+            }],
+        };
+        let seeds_line = serde_json::to_string(&with_seeds).unwrap();
+        assert_eq!(
+            seeds_line,
+            r#"{"r":"start","ts":1000000000000,"seed":9,"seeded":[{"strategy":1,"state":"{\"mark\":\"5\"}"}]}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<Record>(&seeds_line).unwrap(),
+            with_seeds
         );
 
         struct Idle;

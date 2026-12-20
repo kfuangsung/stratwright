@@ -101,6 +101,7 @@ stratwright check examples/paper/soak.toml                              # would 
 scripts/paper-env.sh stratwright paper examples/paper/soak.toml          # trade on paper
 scripts/paper-env.sh stratwright paper examples/paper/sma-dry-run.toml --dry-run
 scripts/paper-env.sh stratwright paper examples/paper/sma-adopt.toml --dry-run --seed-account book.json  # from a recorded book
+scripts/paper-env.sh stratwright paper examples/paper/soak.toml --seed-state states.json  # strategies' states, first start
 stratwright replay examples/paper/soak.toml                             # replay check
 stratwright shadow examples/paper/soak.toml --day 2026-12-11            # fill-gap report
 stratwright journal archive examples/paper/soak.toml                    # archive history
