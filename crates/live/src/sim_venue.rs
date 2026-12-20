@@ -119,6 +119,19 @@ impl SimVenue {
         self
     }
 
+    /// Starts the books from an engine's (see [`SimBroker::seed`]).
+    pub fn seed(
+        &self,
+        ledger: &stratwright_core::Ledger,
+        instruments: &Instruments,
+    ) -> Result<(), String> {
+        self.inner
+            .lock()
+            .expect("sim lock")
+            .broker
+            .seed(ledger, instruments)
+    }
+
     pub fn with_fees(self, fees: Box<dyn stratwright_sim::models::FeeModel>) -> Self {
         let mut g = self.inner.into_inner().expect("sim lock");
         g.broker = g.broker.with_fees(fees);
@@ -268,7 +281,8 @@ impl<D: Venue> Venue for DryRun<D> {
     }
 
     /// Market data from the real venue; the account from the in-process
-    /// one, which holds this run's orders and fills.
+    /// one, which holds this run's orders and fills (and what it took
+    /// over, see [`Venue::seed`]).
     async fn answer(&self, req: &DataRequest) -> DataPayload {
         match req {
             DataRequest::Account => self.sim.answer(req).await,
@@ -282,6 +296,22 @@ impl<D: Venue> Venue for DryRun<D> {
 
     async fn order_state(&self, cid: ClientOrderId) -> Result<Option<OrderState>, VenueError> {
         self.sim.order_state(cid).await
+    }
+
+    /// The real account, read-only: what a dry run adopts is what the
+    /// account holds.
+    async fn adoption_account(&self) -> DataPayload {
+        self.data.answer(&DataRequest::Account).await
+    }
+
+    /// The in-process venue starts from the engine's books: a restarted
+    /// dry run's simulated positions, or what it adopted.
+    fn seed(
+        &self,
+        ledger: &stratwright_core::Ledger,
+        instruments: &Instruments,
+    ) -> Result<(), String> {
+        self.sim.seed(ledger, instruments)
     }
 }
 

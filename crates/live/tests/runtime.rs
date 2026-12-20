@@ -20,8 +20,8 @@ use stratwright_core::{
 };
 use stratwright_engine::{Ctx, Engine, EngineConfig, Strategy};
 use stratwright_live::{
-    Clock, Control, LiveConfig, OrderState, Snapshot, Venue, VenueError, VenueOrder, channels,
-    journal, render_cid, run,
+    Clock, Control, DryRun, LiveConfig, OrderState, SimVenue, Snapshot, Venue, VenueError,
+    VenueOrder, channels, journal, render_cid, run,
 };
 
 const SPY: SymbolId = SymbolId(0);
@@ -361,7 +361,19 @@ async fn run_session(
         px: 500.0,
         book: Mutex::new(book),
     });
-    // Real time moves on between sessions: start after the journal's end.
+    let clock = after_journal(path);
+    let task = tokio::spawn(run(eng, venue.clone(), h.clone(), inputs, clock, lc));
+    let feeder = feed(&h, quotes_for);
+    during(&h);
+    tokio::time::sleep(Duration::from_secs(secs)).await;
+    feeder.abort();
+    h.stop().await;
+    (task.await.unwrap(), venue)
+}
+
+/// A clock starting a minute after the journal's last stamp (at [`t0`]
+/// with none): real time moves on between sessions.
+fn after_journal(path: &Path) -> Clock {
     let last = journal::read(path).ok().and_then(|r| {
         r.iter()
             .filter_map(|r| match r {
@@ -373,28 +385,24 @@ async fn run_session(
             })
             .max()
     });
-    let clock =
-        Clock::starting_at(last.map_or(t0(), |t| t.saturating_add(Duration::from_secs(60))));
-    let task = tokio::spawn(run(eng, venue.clone(), h.clone(), inputs, clock, lc));
-    let feeder = {
-        let h = h.clone();
-        tokio::spawn(async move {
-            let mut px = 500.0;
-            let quiet_at = tokio::time::Instant::now()
-                .checked_add(Duration::from_secs(quotes_for))
-                .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(86400 * 365));
-            while tokio::time::Instant::now() < quiet_at {
-                h.market.quote(quote(px));
-                px += 0.05;
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-        })
-    };
-    during(&h);
-    tokio::time::sleep(Duration::from_secs(secs)).await;
-    feeder.abort();
-    h.stop().await;
-    (task.await.unwrap(), venue)
+    Clock::starting_at(last.map_or(t0(), |t| t.saturating_add(Duration::from_secs(60))))
+}
+
+/// A SPY quote every 250 ms, rising 5 cents each, for `quotes_for`
+/// seconds.
+fn feed(h: &stratwright_live::Handles, quotes_for: u64) -> tokio::task::JoinHandle<()> {
+    let h = h.clone();
+    tokio::spawn(async move {
+        let mut px = 500.0;
+        let quiet_at = tokio::time::Instant::now()
+            .checked_add(Duration::from_secs(quotes_for))
+            .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(86400 * 365));
+        while tokio::time::Instant::now() < quiet_at {
+            h.market.quote(quote(px));
+            px += 0.05;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
 }
 
 fn statuses(e: &Engine) -> Vec<OrderStatus> {
@@ -1620,4 +1628,192 @@ async fn only_a_crashed_sessions_unanswered_requests_are_asked_again() {
     let s = session(&path, engine(4, dec!(1)), vec![], |_| {}, |_| {}, 3).await;
     assert!(s.summary.resumed);
     assert_eq!(replies_to(&path, req), 0, "an earlier session's");
+}
+
+/// A dry run, built as the paper command builds one: orders fill in an
+/// in-process venue (numbering instruments as `inst`, the engine's by
+/// default, and starting with the budget), while `book`'s venue, the real
+/// one, answers data requests and the account an adoption reads.
+async fn run_dry(
+    path: &Path,
+    eng: Engine,
+    mut book: Book,
+    inst: Option<Instruments>,
+    cfg: impl FnOnce(&mut LiveConfig),
+    secs: u64,
+) -> (
+    Result<stratwright_live::Summary, stratwright_live::LiveError>,
+    Arc<MockVenue>,
+    Arc<DryRun<MockVenue>>,
+) {
+    let mut lc = LiveConfig::new(SEED, path.to_path_buf());
+    lc.reconcile_every = None;
+    cfg(&mut lc);
+    let (h, inputs) = channels(&lc);
+    book.instruments = eng.instruments().clone();
+    // The real venue's order reports go nowhere: it never trades.
+    let (nowhere, _keep) = tokio::sync::mpsc::unbounded_channel();
+    let data = Arc::new(MockVenue {
+        reports: nowhere,
+        px: 500.0,
+        book: Mutex::new(book),
+    });
+    let clock = after_journal(path);
+    let sim = SimVenue::new(
+        VenueCapabilities::permissive(),
+        inst.unwrap_or_else(|| eng.instruments().clone()),
+        h.reports.clone(),
+        clock,
+    )
+    .with_cash(Money(dec!(10000)));
+    let dry = Arc::new(DryRun::new(data.clone(), sim));
+    let task = tokio::spawn(run(eng, dry.clone(), h.clone(), inputs, clock, lc));
+    let feeder = feed(&h, u64::MAX);
+    tokio::time::sleep(Duration::from_secs(secs)).await;
+    feeder.abort();
+    h.stop().await;
+    (task.await.unwrap(), data, dry)
+}
+
+/// The dry run's venue answers an account request with the engine's books:
+/// its cash, and its two positions at their costs.
+async fn same_books(e: &Engine, dry: &DryRun<MockVenue>) {
+    let DataPayload::Account(a) = dry.answer(&DataRequest::Account).await else {
+        panic!("no account");
+    };
+    assert_eq!(a.cash, Some(e.ledger().cash()));
+    let venue: Vec<(InstrumentId, Qty, Option<Price>)> = a
+        .positions
+        .iter()
+        .map(|p| (p.id.clone(), p.qty, p.avg_entry_price))
+        .collect();
+    let mut engine: Vec<(InstrumentId, Qty, Option<Price>)> = e
+        .ledger()
+        .positions()
+        .filter(|(_, p)| !p.qty.is_zero())
+        .map(|(sym, p)| {
+            let id = e.instruments().get(sym).unwrap().id.clone();
+            (id, p.qty, Some(p.avg_cost))
+        })
+        .collect();
+    engine.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(venue, engine);
+    assert_eq!(venue.len(), 2);
+}
+
+/// Reconciliation ran and found the dry run's venue holding what the
+/// engine holds.
+fn reconciled(s: &stratwright_live::Summary) {
+    assert!(s.reconcile.runs > 0);
+    assert_eq!(
+        (s.reconcile.mismatches, s.reconcile.foreign_positions),
+        (0, 0)
+    );
+    assert_eq!(s.halted, None);
+}
+
+/// A dry run adopts what the real account holds, reading only that there
+/// and never trading; its own venue starts from the engine's books. Every
+/// restart (clean, or resumed from a checkpoint) starts that venue again
+/// from the replayed engine, so its account and reconciliation agree.
+#[tokio::test(start_paused = true)]
+async fn a_dry_run_adopts_the_real_account_into_its_own_venue_and_restarts_keep_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.dry.jsonl");
+    let cfg = |c: &mut LiveConfig| {
+        adopt_rules(c);
+        c.checkpoint_every = Some(Duration::from_secs(2));
+        c.reconcile_every = Some(Duration::from_secs(1));
+    };
+    let (s, data, dry) = run_dry(&path, saving(3, dec!(1)), holding(), None, cfg, 6).await;
+    let s = s.unwrap();
+    assert_eq!(s.adopted, 2);
+    {
+        let b = data.book.lock().unwrap();
+        assert_eq!((b.account_asks, b.submits), (1, 0), "read once, never sent");
+    }
+    // Adopted, then the pinger's three buys, filled in-process.
+    assert_eq!(pinger_book(&s.final_engine), (Qty(dec!(13)), Qty(dec!(-1))));
+    assert!(s.final_engine.ledger().cash() < Money(dec!(10000) - dec!(1500)));
+    same_books(&s.final_engine, &dry).await;
+    reconciled(&s);
+
+    let (s, data, dry) = run_dry(&path, saving(3, dec!(1)), holding(), None, cfg, 3).await;
+    let s = s.unwrap();
+    assert!(!s.resumed);
+    assert_eq!(s.adopted, 0);
+    assert_eq!(
+        data.book.lock().unwrap().account_asks,
+        0,
+        "never read again"
+    );
+    assert_eq!(pinger_book(&s.final_engine), (Qty(dec!(13)), Qty(dec!(-1))));
+    same_books(&s.final_engine, &dry).await;
+    reconciled(&s);
+
+    crash_before_stop(&path);
+    let (s, data, dry) = run_dry(&path, saving(3, dec!(1)), holding(), None, cfg, 3).await;
+    let s = s.unwrap();
+    assert!(s.resumed);
+    assert!(s.restored_from.is_some());
+    assert_eq!(data.book.lock().unwrap().account_asks, 0);
+    same_books(&s.final_engine, &dry).await;
+    reconciled(&s);
+}
+
+/// A venue that cannot take the engine's books (numbering instruments
+/// otherwise) refuses the start: nothing is sent, and the journal is left
+/// as it was, on a first start as on a restart.
+#[tokio::test(start_paused = true)]
+async fn a_venue_that_cannot_take_the_books_refuses_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.dry.jsonl");
+    let other = || {
+        let mut i = Instruments::new();
+        i.intern(Instrument::with_defaults(InstrumentId::equity("QQQ")));
+        i.intern(Instrument::with_defaults(InstrumentId::equity("SPY")));
+        i
+    };
+    let (s, data, _) = run_dry(
+        &path,
+        saving(3, dec!(1)),
+        holding(),
+        Some(other()),
+        adopt_rules,
+        1,
+    )
+    .await;
+    assert_eq!(
+        s.unwrap_err().to_string(),
+        "the venue could not take the engine's books: SPY is 1 here, 0 in the engine"
+    );
+    assert_eq!(data.book.lock().unwrap().submits, 0);
+    assert!(
+        journal::read(&path).unwrap_or_default().is_empty(),
+        "nothing journaled"
+    );
+
+    // A session, then a restart on such a venue.
+    let (s, _, _) = run_dry(&path, saving(3, dec!(1)), holding(), None, |_| {}, 3).await;
+    s.unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let (s, data, _) = run_dry(
+        &path,
+        saving(3, dec!(1)),
+        holding(),
+        Some(other()),
+        |_| {},
+        1,
+    )
+    .await;
+    assert_eq!(
+        s.unwrap_err().to_string(),
+        "the venue could not take the engine's books: SPY is 1 here, 0 in the engine"
+    );
+    assert_eq!(data.book.lock().unwrap().submits, 0);
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "the journal as it was"
+    );
 }

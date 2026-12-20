@@ -84,4 +84,23 @@ pub trait Venue: Send + Sync + 'static {
         &self,
         cid: ClientOrderId,
     ) -> impl Future<Output = Result<Option<OrderState>, VenueError>> + Send;
+
+    /// The account an adoption is planned from ([`crate::adopt`]): this
+    /// venue's own, except a dry run's, which reads the real one.
+    fn adoption_account(&self) -> impl Future<Output = DataPayload> + Send {
+        self.answer(&DataRequest::Account)
+    }
+
+    /// The engine as rebuilt at startup (replayed, or with its adoptions
+    /// booked), before anything is sent: a venue that keeps its books
+    /// in-process (a dry run's) starts them from the engine's cash and
+    /// positions. A real venue has its own, and ignores it. An error
+    /// refuses the start.
+    fn seed(
+        &self,
+        _ledger: &stratwright_core::Ledger,
+        _instruments: &stratwright_core::Instruments,
+    ) -> Result<(), String> {
+        Ok(())
+    }
 }
