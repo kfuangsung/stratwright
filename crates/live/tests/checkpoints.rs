@@ -552,6 +552,13 @@ fn resume_path_without_a_journal_or_records_replays_nothing() {
         assert_eq!(got.report, journal::ReplayReport::default());
     }
     assert_eq!(e.snapshot(), engine(true).snapshot(), "nothing replayed");
+    // Only a missing journal is no journal: one that cannot be read (here,
+    // a path under a file) is an error, not a fresh start.
+    let under = dir.path().join("empty").join("j");
+    let err = journal::resume_path(&mut e, SEED, &under, journal::KEEP, |_, _| {}).unwrap_err();
+    assert!(matches!(err, journal::ReplayError::Io(_)), "{err}");
+    assert!(journal::seed_of(&under).is_err());
+    assert_eq!(journal::seed_of(&missing).unwrap(), None);
     // A bad line before the end is an error, as `read` has it.
     let (full, _) = recorded(true);
     let path = write(dir.path(), "bad", &full[..3], "nonsense\n");
@@ -753,4 +760,39 @@ fn resume_path_reads_again_what_it_had_no_room_to_keep() {
     let reread = run(0);
     assert_eq!(reread.restored_from, None, "read again: the damaged hash");
     assert!(reread.checkpoint_skipped.is_some());
+    // The room is in bytes, the latest checkpoint's line and every line
+    // after it: exactly that much fits; a byte less does not.
+    let tail: u64 = full[last..]
+        .iter()
+        .map(|r| serde_json::to_string(r).unwrap().len() as u64 + 1)
+        .sum();
+    assert_eq!(run(tail).restored_from, Some(last), "exactly fits");
+    assert_eq!(run(tail - 1).restored_from, None, "a byte short");
+}
+
+/// A journal counts the records it writes; `flush` hands them to the OS
+/// (a reader sees them), and opening with a valid length cuts a torn tail.
+#[test]
+fn a_journal_counts_its_records_and_flush_makes_them_readable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (full, _) = recorded(true);
+    let path = dir.path().join("j");
+    let mut j = journal::Journal::open(&path, None).unwrap();
+    for r in &full[..3] {
+        j.write(r).unwrap();
+    }
+    assert_eq!(j.records(), 3);
+    j.flush().unwrap();
+    assert_eq!(journal::read(&path).unwrap(), full[..3], "flushed");
+    drop(j);
+    // A torn tail, then reopened at the valid length and appended to.
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push_str("{\"Stop\":");
+    std::fs::write(&path, &text).unwrap();
+    let (_, valid) = journal::read_valid(&path).unwrap();
+    let mut j = journal::Journal::open(&path, Some(valid)).unwrap();
+    assert_eq!(j.records(), 0, "counted from the open");
+    j.write(&full[3]).unwrap();
+    j.sync().unwrap();
+    assert_eq!(journal::read(&path).unwrap(), full[..4]);
 }

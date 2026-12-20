@@ -111,3 +111,21 @@ pub trait Venue: Send + Sync + 'static {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What an error says, as logs and halt reasons show it.
+    #[test]
+    fn venue_errors_say_what_happened() {
+        let said = |e: VenueError| e.to_string();
+        assert_eq!(
+            said(VenueError::Rejected(RejectReason::MarketClosed)),
+            format!("rejected: {}", RejectReason::MarketClosed)
+        );
+        assert_eq!(said(VenueError::RateLimited), "rate limited");
+        assert_eq!(said(VenueError::Transient("502".into())), "transient: 502");
+        assert_eq!(said(VenueError::Timeout), "timed out");
+    }
+}

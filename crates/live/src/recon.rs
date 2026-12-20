@@ -307,6 +307,121 @@ mod tests {
         assert!(r.check(&e, &gone, at(500)).halt.is_some());
     }
 
+    /// Bids three times on its first quote.
+    struct Bidder;
+
+    impl Strategy for Bidder {
+        fn name(&self) -> &str {
+            "bidder"
+        }
+        fn on_start(&mut self, ctx: &mut Ctx<'_>) {
+            ctx.subscribe(SymbolId(0));
+        }
+        fn on_event(&mut self, ev: &Event, ctx: &mut Ctx<'_>) {
+            if let stratwright_core::EventKind::Quote(q) = &ev.kind
+                && ctx.open_orders().next().is_none()
+            {
+                for _ in 0..3 {
+                    ctx.submit(stratwright_core::OrderIntent {
+                        sym: q.sym,
+                        side: stratwright_core::Side::Buy,
+                        qty: Qty(dec!(1)),
+                        kind: stratwright_core::OrderKind::Limit {
+                            limit: Price(dec!(400)),
+                        },
+                        tif: stratwright_core::TimeInForce::Day,
+                        extended_hours: false,
+                        position_intent: None,
+                    });
+                }
+            }
+        }
+    }
+
+    /// An engine with three orders placed, the last of them canceled.
+    fn bidding() -> (Engine, [ClientOrderId; 3]) {
+        let mut inst = Instruments::new();
+        inst.intern(Instrument::with_defaults(eq("SPY")));
+        let cfg = EngineConfig::new(VenueCapabilities::permissive(), Money(dec!(100000)));
+        let mut e = Engine::new(cfg, inst);
+        e.add_strategy(Box::new(Bidder)).unwrap();
+        e.start(at(0)).unwrap();
+        let quote = crate::journal::Input::Quote(stratwright_core::Quote {
+            sym: SymbolId(0),
+            bid: 400.0,
+            ask: 400.02,
+            bid_size: 10.0,
+            ask_size: 10.0,
+        });
+        let cids: Vec<ClientOrderId> = crate::journal::apply(&mut e, at(1), &quote)
+            .unwrap()
+            .into_iter()
+            .filter_map(|c| match c {
+                stratwright_core::Command::Submit { cid, .. } => Some(cid),
+                _ => None,
+            })
+            .collect();
+        let cids: [ClientOrderId; 3] = cids.try_into().unwrap();
+        let canceled = crate::journal::Input::Order(stratwright_core::OrderEvent {
+            cid: cids[2],
+            update: stratwright_core::OrderUpdate::Canceled,
+        });
+        crate::journal::apply(&mut e, at(2), &canceled).unwrap();
+        (e, cids)
+    }
+
+    fn listing(cids: &[&str]) -> Snapshot {
+        Snapshot {
+            open_orders: cids
+                .iter()
+                .map(|c| crate::venue::VenueOrder {
+                    client_id: (*c).into(),
+                    instrument: eq("SPY"),
+                    filled: Decimal::ZERO,
+                })
+                .collect(),
+            ..Snapshot::default()
+        }
+    }
+
+    /// An order of ours the venue lists that we hold closed is asked about
+    /// at once; one the venue does not list that we hold open, only when it
+    /// is still not listed at the next run (an order not yet acked may not
+    /// be). Orders this engine never placed, ours by prefix or not, are
+    /// another process's.
+    #[test]
+    fn orphans_are_asked_about_at_once_and_missing_orders_at_the_second_run() {
+        let (e, [a, b, c]) = bidding();
+        assert!(e.order(c).is_some_and(|o| !o.status().is_open()));
+        let other = render_cid(ClientOrderId::from_random_bits(999));
+        let (ra, rc) = (render_cid(a), render_cid(c));
+        let snap = listing(&[&ra, &rc, &other, "manual-1"]);
+        let mut r = Reconciler::default();
+
+        let out = r.check(&e, &snap, at(3));
+        assert_eq!(out.resync, vec![c], "the orphan; b may be pending");
+        assert_eq!((r.counts().orphans, r.counts().missing), (1, 0));
+        let out = r.check(&e, &snap, at(4));
+        assert_eq!(out.resync, vec![c, b], "b unlisted twice");
+        assert_eq!((r.counts().orphans, r.counts().missing), (2, 1));
+        // Asked about, b's count starts over: the answer gets a run to
+        // land before b is asked about again.
+        let out = r.check(&e, &snap, at(5));
+        assert_eq!(out.resync, vec![c]);
+        assert_eq!((r.counts().orphans, r.counts().missing), (3, 1));
+        let out = r.check(&e, &snap, at(6));
+        assert_eq!(out.resync, vec![c, b]);
+        assert_eq!((r.counts().orphans, r.counts().missing), (4, 2));
+        assert_eq!(out.halt, None, "orders alone never halt");
+
+        // Listed again: b's count starts over too.
+        let rb = render_cid(b);
+        assert_eq!(r.check(&e, &listing(&[&ra, &rb]), at(7)).resync, vec![]);
+        assert_eq!(r.check(&e, &snap, at(8)).resync, vec![c]);
+        assert_eq!(r.check(&e, &snap, at(9)).resync, vec![c, b]);
+        assert_eq!(r.counts().runs, 7);
+    }
+
     /// No grace (the default): an option mismatch halts on the second run,
     /// like any other; the venue is still asked.
     #[test]

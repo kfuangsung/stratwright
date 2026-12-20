@@ -867,6 +867,153 @@ async fn a_silent_feed_halts_while_data_is_expected() {
     assert_eq!(s.summary.halted, None);
 }
 
+/// Trades and bars are data as much as quotes. A feed halts at the first
+/// check after it has been silent longer than the limit, not when it has
+/// been silent for exactly the limit. A limit is checked every tenth of it,
+/// but at most every 5 s and at least every 100 ms: 550 ms every 100 ms.
+#[tokio::test(start_paused = true)]
+async fn a_feed_halts_at_the_first_check_past_its_limit_whatever_its_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let trade = || {
+        EventKind::Trade(stratwright_core::Trade {
+            sym: SPY,
+            price: 500.0,
+            size: 1.0,
+        })
+    };
+    let bar = || {
+        EventKind::Bar(stratwright_core::Bar {
+            sym: SPY,
+            span_secs: 60,
+            open: 500.0,
+            high: 500.0,
+            low: 500.0,
+            close: 500.0,
+            volume: 1.0,
+        })
+    };
+    for (name, data) in [("trade", trade as fn() -> EventKind), ("bar", bar)] {
+        let path = dir.path().join(format!("{name}.jsonl"));
+        // The market opens at the start; one print at 250 ms, then
+        // silence: exactly the limit at 800 ms, past it at 900 ms.
+        let s = session_with(
+            &path,
+            engine(0, dec!(1)),
+            vec![],
+            |c| c.stale_after = Some(Duration::from_millis(550)),
+            move |h| {
+                open_session(h);
+                let h = h.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    h.market.event(data());
+                });
+            },
+            3,
+            0,
+        )
+        .await;
+        let records = journal::read(&path).unwrap();
+        assert_eq!(
+            s.summary.halted.as_deref(),
+            Some("market data stale: SPY silent for 0s"),
+            "{name}"
+        );
+        let start = records
+            .iter()
+            .find_map(|r| match r {
+                journal::Record::Start { ts, .. } => Some(*ts),
+                _ => None,
+            })
+            .unwrap();
+        let halted: Vec<Timestamp> = records
+            .iter()
+            .filter_map(|r| match r {
+                journal::Record::In {
+                    ts,
+                    input: journal::Input::AutoHalt(_),
+                } => Some(*ts),
+                _ => None,
+            })
+            .collect();
+        let after: Vec<u128> = halted
+            .iter()
+            .map(|t| t.since(start).unwrap().as_millis())
+            .collect();
+        assert_eq!(after, [900], "{name}: at 900 ms, once");
+    }
+}
+
+/// The kill flag alone (its message lost to a full control queue) halts
+/// at the next turn of the loop, once, and over an automatic halt.
+#[tokio::test(start_paused = true)]
+async fn the_kill_flag_halts_even_when_its_message_is_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let flag_at = |auto: bool| {
+        move |h: &stratwright_live::Handles| {
+            let h = h.clone();
+            tokio::spawn(async move {
+                if auto {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    h.halt_automatic("test");
+                    tokio::time::sleep(Duration::from_millis(2000)).await;
+                } else {
+                    tokio::time::sleep(Duration::from_millis(3500)).await;
+                }
+                h.kill_flag
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+        }
+    };
+    for auto in [false, true] {
+        let path = dir.path().join(format!("{auto}.jsonl"));
+        let s = session(
+            &path,
+            engine(10, dec!(1)),
+            vec![],
+            |_| {},
+            flag_at(auto),
+            10,
+        )
+        .await;
+        assert_eq!(s.summary.halted.as_deref(), Some("kill switch"), "{auto}");
+        assert_eq!(
+            s.summary.final_engine.halt_kind(),
+            Some(stratwright_engine::HaltKind::Operator)
+        );
+        let halts = journal::read(&path)
+            .unwrap()
+            .into_iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    journal::Record::In {
+                        input: journal::Input::Halt(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(halts, 1, "{auto}");
+        let submits = s.venue.book.lock().unwrap().submits;
+        assert_eq!(submits, if auto { 1 } else { 3 }, "{auto}");
+    }
+}
+
+/// A journal with no whole record, only a torn line, starts as a new one:
+/// the torn bytes are cut, so the journal reads back whole.
+#[tokio::test(start_paused = true)]
+async fn a_journal_of_only_a_torn_line_is_cut_before_the_first_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    std::fs::write(&path, "{\"Start\":{\"ts\":").unwrap();
+    let s = session(&path, engine(2, dec!(1)), vec![], |_| {}, |_| {}, 3).await;
+    assert!(!s.summary.resumed);
+    let records = journal::read(&path).unwrap();
+    assert!(matches!(records[0], journal::Record::Start { .. }));
+    assert!(matches!(records.last(), Some(journal::Record::Stop { .. })));
+}
+
 /// A resumed session remembers, from its journal, whether the market was
 /// open: a feed silent from the resume then halts only if it was.
 #[tokio::test(start_paused = true)]

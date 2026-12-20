@@ -170,6 +170,13 @@ fn replayed(records: &[Record]) -> (journal::ReplayReport, Engine) {
     (rep, e)
 }
 
+fn checkpoints_in(records: &[Record]) -> u64 {
+    records
+        .iter()
+        .filter(|r| matches!(r, Record::Checkpoint { .. }))
+        .count() as u64
+}
+
 fn sha256(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(bytes)
@@ -404,6 +411,62 @@ fn plan_end(plan: &archive::Plan, bytes: &[u8]) -> usize {
     unreachable!()
 }
 
+/// A journal never archived can be cut at its second record, a checkpoint
+/// right after its first start: the archive then holds that start and the
+/// checkpoint the journal goes on from.
+/// One that begins with a link cannot be cut at the checkpoint after it.
+#[test]
+fn a_checkpoint_right_after_the_first_start_is_a_cut_but_not_after_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    // No strategy, so a start sends nothing and is one record.
+    let bare = || {
+        let mut inst = Instruments::new();
+        inst.intern(Instrument::with_defaults(InstrumentId::equity("SPY")));
+        let mut cfg = EngineConfig::new(VenueCapabilities::permissive(), Money(dec!(100000)));
+        cfg.seed = SEED;
+        Engine::new(cfg, inst)
+    };
+    let mut e = bare();
+    let mut records = vec![Record::Start {
+        ts: t(0),
+        seed: SEED,
+        target: Some(journal::build_target()),
+        adopted: vec![],
+        cash: None,
+    }];
+    assert!(e.start(t(0)).unwrap().is_empty());
+    records.push(journal::checkpoint(&e, t(0)).unwrap());
+    for i in 1..=3 {
+        let input = Input::Quote(Quote {
+            sym: SPY,
+            bid: 500.0 + i as f64,
+            ask: 500.02 + i as f64,
+            bid_size: 10.0,
+            ask_size: 10.0,
+        });
+        assert!(journal::apply(&mut e, t(i), &input).unwrap().is_empty());
+        records.push(Record::In { ts: t(i), input });
+    }
+    records.push(Record::Stop { ts: t(4) });
+    assert!(e.stop(t(4)).unwrap().is_empty());
+    write(&path, &records);
+    let plan = archive::plan(&path).unwrap();
+    assert_eq!((plan.at, plan.part), (1, 1));
+    archive::verify(&path, &plan, bare()).unwrap();
+    archive::archive(&path, &plan).unwrap();
+    assert_eq!(journal::read(&plan.archive).unwrap(), records[..2]);
+    let now = journal::read(&path).unwrap();
+    assert!(matches!(now[0], Record::Link { part: 1, .. }));
+    assert_eq!(now[1..], records[1..]);
+    let err = archive::plan(&path).unwrap_err();
+    assert!(
+        err.ends_with("nothing to archive: no checkpoint since the one it begins with"),
+        "{err}"
+    );
+    assert_eq!(archive::read_chain(&path).unwrap().records, records);
+}
+
 /// Archives a two-session journal; returns its path and the archive's.
 fn archived(dir: &Path) -> (PathBuf, PathBuf, Vec<Record>) {
     let path = dir.join("j.jsonl");
@@ -444,8 +507,15 @@ fn an_altered_missing_or_misnamed_archive_breaks_the_chain_but_not_the_resume() 
         "{err}"
     );
 
-    // A link naming a path elsewhere, or itself.
-    for (name, why) in [("../j.1.jsonl", "not a file name"), ("j.jsonl", "loop")] {
+    // A link naming a path elsewhere, or no file, or itself.
+    for (name, why) in [
+        ("../j.1.jsonl", "not a file name"),
+        ("sub\\j.1.jsonl", "not a file name"),
+        ("", "not a file name"),
+        (".", "not a file name"),
+        ("..", "not a file name"),
+        ("j.jsonl", "loop"),
+    ] {
         let mut now = journal::read(&path).unwrap();
         if let Record::Link { archive, .. } = &mut now[0] {
             *archive = name.into();
@@ -509,6 +579,15 @@ fn a_replay_of_an_archived_journal_needs_its_link_first_and_a_checkpoint_it_can_
     let rep = journal::replay(&mut e4, SEED, &[now[0].clone(), mid]).unwrap();
     assert!(!rep.stopped);
     assert!(replayed(&now).0.stopped);
+    // The checkpoint it begins from is one compared, and so is each after.
+    assert_eq!(rep.checkpoints, 1);
+    // The session after the two archived, from the same engine.
+    let (three, ends) = sessions(3, true);
+    let mut longer = now.clone();
+    longer.extend_from_slice(&three[ends[1]..]);
+    let rep = replayed(&longer).0;
+    assert_eq!(rep.checkpoints, checkpoints_in(&longer), "every one");
+    assert_eq!(rep.checkpoint_mismatch, None);
     // A link anywhere but first.
     let (whole, _) = sessions(1, true);
     let mut late = whole.clone();
