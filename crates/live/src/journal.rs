@@ -494,9 +494,10 @@ mod tests {
         InstrumentId::parse_occ("SPY270115P00600000").unwrap()
     }
 
-    /// Quote and chain replies journaled before quote times, IV, Greeks and
-    /// open interest existed still read, with those `None`; and a reply
-    /// with none of them is written in exactly the old shape.
+    /// Quote and chain replies journaled before quote times, IV, Greeks,
+    /// open interest and tradability existed still read, with those
+    /// `None`; and a reply with none of them is written in exactly the old
+    /// shape.
     #[test]
     fn data_replies_journaled_before_the_new_fields_still_read() {
         let old_quotes = r#"{"r":"in","ts":1800000000000000000,"input":{"k":"data","v":{"req":7,"payload":{"Quotes":[{"sym":3,"bid":1.5,"ask":1.75,"bid_size":2.0,"ask_size":4.0}]}}}}"#;
@@ -669,10 +670,12 @@ mod tests {
                         rho: -0.98,
                     }),
                     open_interest: Some(62_378),
+                    tradable: Some(true),
                     ..ChainQuote::new(put(), 0.45, 0.46, 256.0, 164.0)
                 },
                 ChainQuote {
                     open_interest: Some(0),
+                    tradable: Some(false),
                     ..ChainQuote::new(put(), 0.0, 0.0, 0.0, 0.0)
                 },
             ])),

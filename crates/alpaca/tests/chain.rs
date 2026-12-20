@@ -153,14 +153,16 @@ async fn handler(State(m): State<Shared>, uri: Uri) -> Response {
             })),
             (_, None) => ok(json!({
                 "option_contracts": [
-                    {"id": "aaaaaaaa-0000-4000-8000-000000000001", "symbol": P600, "open_interest": "62378"},
+                    {"id": "aaaaaaaa-0000-4000-8000-000000000001", "symbol": P600, "open_interest": "62378",
+                     "tradable": true},
                     {"id": "aaaaaaaa-0000-4000-8000-000000000002", "symbol": P605, "open_interest": null}
                 ],
                 "next_page_token": "c2"
             })),
             (_, Some("c2")) => ok(json!({
                 "option_contracts": [
-                    {"id": "aaaaaaaa-0000-4000-8000-000000000003", "symbol": P610, "open_interest": "7"}
+                    {"id": "aaaaaaaa-0000-4000-8000-000000000003", "symbol": P610, "open_interest": "7",
+                     "tradable": false}
                 ],
                 "next_page_token": null
             })),
@@ -242,6 +244,12 @@ async fn chain_joins_every_page_of_snapshots_and_open_interest() {
     assert!((g.vega - 8.6).abs() < 1e-12 && (g.theta + 0.0542 * 365.0).abs() < 1e-12);
     let oi: Vec<Option<u64>> = chain.iter().map(|q| q.open_interest).collect();
     assert_eq!(oi, [Some(62_378), None, Some(7)], "joined across pages");
+    let tradable: Vec<Option<bool>> = chain.iter().map(|q| q.tradable).collect();
+    assert_eq!(
+        tradable,
+        [Some(true), None, Some(false)],
+        "None when left out"
+    );
     assert_eq!((chain[2].ts, chain[2].iv), (None, Some(0.31)));
 
     let log = mock.lock().unwrap().log.clone();
@@ -278,7 +286,7 @@ async fn chain_joins_every_page_of_snapshots_and_open_interest() {
 async fn a_failed_open_interest_lookup_refuses_the_whole_chain() {
     let (v, ..) = venue(Mode::ContractsFail).await;
     match v.answer(&puts()).await {
-        DataPayload::Error(e) => assert!(e.starts_with("open interest: "), "{e}"),
+        DataPayload::Error(e) => assert!(e.starts_with("contract list: "), "{e}"),
         p => panic!("answered without open interest: {p:?}"),
     }
 }

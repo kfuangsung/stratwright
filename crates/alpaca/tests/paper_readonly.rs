@@ -63,12 +63,18 @@ async fn spy_put_chain_from_alpaca() {
         count(&|q| q.greeks.is_some()),
         count(&|q| q.open_interest.is_some()),
     );
+    let (tradable, untradable) = (
+        count(&|q| q.tradable == Some(true)),
+        count(&|q| q.tradable == Some(false)),
+    );
     println!(
         "{} contracts in {took:?}: {} two-sided, {with_ts} timed, {with_iv} with IV, \
-         {with_greeks} with Greeks, {with_oi} with open interest",
+         {with_greeks} with Greeks, {with_oi} with open interest, \
+         {tradable} tradable, {untradable} not",
         chain.len(),
         quoted.len(),
     );
+    assert!(tradable > 0, "the contract list says which are tradable");
     if let Some(q) = quoted.get(quoted.len() / 2) {
         println!("e.g. {q:?}");
     }

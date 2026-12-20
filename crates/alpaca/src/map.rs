@@ -485,12 +485,13 @@ pub fn trade_update(
 /// quote side. Symbols that do not parse as OCC are left out.
 ///
 /// Each contract also carries the snapshot's quote time, implied volatility
-/// and Greeks (see [`chain_greeks`]), and its count in `open_interest`
-/// (keyed by OCC symbol; see [`open_interest`]).
+/// and Greeks (see [`chain_greeks`]), and its open interest and
+/// tradability from `contracts` (keyed by OCC symbol; see
+/// [`contract_info`]).
 pub fn chain_quotes<'a>(
     req: &ChainRequest,
     snapshots: impl IntoIterator<Item = &'a OptionsSnapshot>,
-    open_interest: &BTreeMap<String, u64>,
+    contracts: &BTreeMap<String, ContractInfo>,
 ) -> Vec<ChainQuote> {
     let mut out: Vec<ChainQuote> = snapshots
         .into_iter()
@@ -498,11 +499,13 @@ pub fn chain_quotes<'a>(
             let id = InstrumentId::parse_occ(&s.symbol).ok()?;
             req.matches(&id).then(|| {
                 let q = s.latest_quote.as_ref();
+                let info = contracts.get(&s.symbol).copied().unwrap_or_default();
                 ChainQuote {
                     ts: q.and_then(|q| Timestamp::from_jiff(q.timestamp)),
                     iv: s.implied_volatility.filter(|v| v.is_finite() && *v > 0.0),
                     greeks: s.greeks.as_ref().and_then(chain_greeks),
-                    open_interest: open_interest.get(&s.symbol).copied(),
+                    open_interest: info.open_interest,
+                    tradable: info.tradable,
                     ..ChainQuote::new(
                         id,
                         q.map_or(0.0, |q| q.bid_price),
@@ -532,12 +535,21 @@ pub fn chain_greeks(g: &OptionsGreeks) -> Option<ChainGreeks> {
     })
 }
 
-/// Adds each contract's open interest (Alpaca sends it as a string) to
-/// `out`, keyed by OCC symbol. A contract with no count, or one that does
-/// not parse as a whole number, is left out.
-pub fn open_interest(out: &mut BTreeMap<String, u64>, contracts: &[OptionContract]) {
+/// What Alpaca's contract list says of one contract.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContractInfo {
+    /// `None` when there is no count, or one that is not a whole number
+    /// (Alpaca sends it as a string).
+    pub open_interest: Option<u64>,
+    /// `None` when Alpaca leaves the flag out.
+    pub tradable: Option<bool>,
+}
+
+/// Adds what the contract list says of each contract to `out`, keyed by
+/// OCC symbol. A contract it says nothing of is left out.
+pub fn contract_info(out: &mut BTreeMap<String, ContractInfo>, contracts: &[OptionContract]) {
     for c in contracts {
-        let n = c.open_interest.as_deref().and_then(|s| {
+        let open_interest = c.open_interest.as_deref().and_then(|s| {
             let s = s.trim();
             s.parse::<u64>().ok().or_else(|| {
                 Decimal::from_str(s)
@@ -546,8 +558,12 @@ pub fn open_interest(out: &mut BTreeMap<String, u64>, contracts: &[OptionContrac
                     .to_u64()
             })
         });
-        if let Some(n) = n {
-            out.insert(c.symbol.clone(), n);
+        let info = ContractInfo {
+            open_interest,
+            tradable: c.tradable,
+        };
+        if info != ContractInfo::default() {
+            out.insert(c.symbol.clone(), info);
         }
     }
 }
@@ -1311,8 +1327,10 @@ mod tests {
         };
         assert_eq!(chain_quotes(&calls, &snaps, &BTreeMap::new()).len(), 2);
         assert!(
-            got.iter()
-                .all(|q| q.iv.is_none() && q.greeks.is_none() && q.open_interest.is_none()),
+            got.iter().all(|q| q.iv.is_none()
+                && q.greeks.is_none()
+                && q.open_interest.is_none()
+                && q.tradable.is_none()),
             "nothing reported, nothing invented"
         );
     }
@@ -1347,10 +1365,17 @@ mod tests {
             strike_min: None,
             strike_max: None,
         };
+        let info = |open_interest, tradable| ContractInfo {
+            open_interest,
+            tradable,
+        };
         let oi = BTreeMap::from([
-            ("SPY270115P00600000".to_string(), 62_378),
-            ("SPY270115P00610000".to_string(), 0),
-            ("SPY270115C00600000".to_string(), 5),
+            (
+                "SPY270115P00600000".to_string(),
+                info(Some(62_378), Some(true)),
+            ),
+            ("SPY270115P00610000".to_string(), info(Some(0), Some(false))),
+            ("SPY270115C00600000".to_string(), info(Some(5), None)),
         ]);
         let got = chain_quotes(&req, &snaps, &oi);
         assert_eq!(got.len(), 3);
@@ -1359,7 +1384,7 @@ mod tests {
         let t: jiff::Timestamp = "2026-12-18T21:14:59.13195474Z".parse().unwrap();
         assert_eq!(q.ts, Timestamp::from_jiff(t));
         assert_eq!(q.iv, Some(0.3495));
-        assert_eq!(q.open_interest, Some(62_378));
+        assert_eq!((q.open_interest, q.tradable), (Some(62_378), Some(true)));
         let g = q.greeks.expect("all five Greeks");
         let close = |a: f64, b: f64| (a - b).abs() < 1e-12;
         assert!(close(g.delta, -0.0176) && close(g.gamma, 0.0006), "{g:?}");
@@ -1370,8 +1395,13 @@ mod tests {
         // No rho: no Greeks rather than a made-up one. An IV of 0 is no IV.
         // Not on the contract list: no open interest.
         assert_eq!(
-            (got[1].greeks, got[1].iv, got[1].open_interest),
-            (None, None, None)
+            (
+                got[1].greeks,
+                got[1].iv,
+                got[1].open_interest,
+                got[1].tradable
+            ),
+            (None, None, None, None)
         );
         assert!(got[1].ts.is_some());
 
@@ -1379,6 +1409,7 @@ mod tests {
         let q = &got[2];
         assert_eq!((q.ts, q.bid, q.ask), (None, 0.0, 0.0));
         assert_eq!((q.iv, q.open_interest), (Some(0.31), Some(0)));
+        assert_eq!(q.tradable, Some(false), "listed, but not taking orders");
     }
 
     fn alpaca_position(symbol: &str, class: &str, side: &str, qty: &str) -> serde_json::Value {
@@ -1715,27 +1746,35 @@ mod tests {
     }
 
     #[test]
-    fn open_interest_parses_whole_counts_only() {
+    fn contract_info_parses_whole_counts_only_and_keeps_the_tradable_flag() {
         let contracts: Vec<OptionContract> = serde_json::from_value(serde_json::json!([
-            {"id": "acaec088-fd96-4d16-9111-1bd96006378b", "symbol": "A", "open_interest": "62378"},
+            {"id": "acaec088-fd96-4d16-9111-1bd96006378b", "symbol": "A", "open_interest": "62378",
+             "tradable": true},
             {"id": "acaec088-fd96-4d16-9111-1bd96006378c", "symbol": "B", "open_interest": " 7 "},
             {"id": "acaec088-fd96-4d16-9111-1bd96006378d", "symbol": "C", "open_interest": "12.0"},
             {"id": "acaec088-fd96-4d16-9111-1bd96006378e", "symbol": "D", "open_interest": "12.5"},
             {"id": "acaec088-fd96-4d16-9111-1bd96006378f", "symbol": "E", "open_interest": "-3"},
             {"id": "acaec088-fd96-4d16-9111-1bd963063790", "symbol": "F", "open_interest": "n/a"},
-            {"id": "acaec088-fd96-4d16-9111-1bd963063791", "symbol": "G"}
+            {"id": "acaec088-fd96-4d16-9111-1bd963063791", "symbol": "G"},
+            {"id": "acaec088-fd96-4d16-9111-1bd963063792", "symbol": "H", "tradable": false}
         ]))
         .unwrap();
-        let mut out = BTreeMap::from([("Z".to_string(), 1)]);
-        open_interest(&mut out, &contracts);
+        let info = |open_interest, tradable| ContractInfo {
+            open_interest,
+            tradable,
+        };
+        let mut out = BTreeMap::from([("Z".to_string(), info(Some(1), None))]);
+        contract_info(&mut out, &contracts);
         assert_eq!(
             out,
             BTreeMap::from([
-                ("A".to_string(), 62_378),
-                ("B".to_string(), 7),
-                ("C".to_string(), 12),
-                ("Z".to_string(), 1),
-            ])
+                ("A".to_string(), info(Some(62_378), Some(true))),
+                ("B".to_string(), info(Some(7), None)),
+                ("C".to_string(), info(Some(12), None)),
+                ("H".to_string(), info(None, Some(false))),
+                ("Z".to_string(), info(Some(1), None)),
+            ]),
+            "a contract the list says nothing of is left out"
         );
     }
 
