@@ -131,6 +131,20 @@ enum Cmd {
         #[arg(long)]
         live: bool,
     },
+    /// Check a paper (or dry-run, or live) config as a start would, without
+    /// starting: the registry's check, the config, every strategy's
+    /// factory, the caps, and what a start on an existing journal changes.
+    /// Reads no keys, opens no socket, writes nothing. Exits 1, with the
+    /// start's own message, if a start would refuse it.
+    Check {
+        config: PathBuf,
+        /// As `paper --dry-run` starts: the dry run's journal.
+        #[arg(long, conflicts_with = "live")]
+        dry_run: bool,
+        /// As `live` starts: live caps.
+        #[arg(long)]
+        live: bool,
+    },
     /// Replay a paper config's journal through a fresh engine and check that
     /// it reproduces every command, and every checkpoint's state.
     Replay {
@@ -466,6 +480,14 @@ fn real_main() -> Result<(), String> {
             } else {
                 print!("{}", paper::paper(cfg, config)?);
             }
+        }
+        Cmd::Check {
+            config,
+            dry_run,
+            live,
+        } => {
+            let cfg = paper::read_checked(registry::registry(), &config)?;
+            print!("{}", paper::check(cfg, &config, dry_run, live)?);
         }
         Cmd::Live { config, live } => {
             // The flag is checked before the config is even read.
