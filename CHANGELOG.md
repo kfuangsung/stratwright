@@ -306,6 +306,11 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Fixed
 
+- **Quotes requests for more than 100 option contracts.** Alpaca takes
+  at most 100 symbols per latest-option-quotes request and refuses a
+  larger one outright, so the whole reply was an error. The adapter now
+  asks in chunks of 100, concurrently. One failing chunk still fails the
+  reply, and contracts Alpaca has no quote for are still just left out.
 - **Backtest equity for positions only the venue marks.** The report
   valued positions at the engine's marks. A request-driven strategy's
   contracts, quoted to the venue alone (`DataProvider::venue_quotes`),

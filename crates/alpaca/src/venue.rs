@@ -208,6 +208,9 @@ impl std::fmt::Debug for AlpacaVenue {
     }
 }
 
+/// The most symbols Alpaca takes in one latest-option-quotes request.
+const OPTION_QUOTES_PER_REQUEST: usize = 100;
+
 fn now_ts() -> Timestamp {
     #[allow(clippy::disallowed_methods)] // the adapter is the live edge
     let t = jiff::Timestamp::now();
@@ -1598,14 +1601,26 @@ impl Venue for AlpacaVenue {
             }
         }
         if let (Some(c), false) = (&self.options, op.is_empty()) {
-            let r = OptionLatestRequest {
-                symbols: op,
-                feed: Some(OptionsFeed::Indicative),
-                currency: None,
-            };
-            match c.get_option_latest_quote(&r).await {
-                Ok(m) => got.extend(m),
-                Err(e) => return DataPayload::Error(e.to_string()),
+            // Alpaca refuses more symbols than that in one request (a 400
+            // for the whole reply): ask in chunks, all at once.
+            let mut asks = tokio::task::JoinSet::new();
+            for chunk in op.chunks(OPTION_QUOTES_PER_REQUEST) {
+                let (c, r) = (
+                    c.clone(),
+                    OptionLatestRequest {
+                        symbols: chunk.to_vec(),
+                        feed: Some(OptionsFeed::Indicative),
+                        currency: None,
+                    },
+                );
+                asks.spawn(async move { c.get_option_latest_quote(&r).await });
+            }
+            while let Some(done) = asks.join_next().await {
+                match done {
+                    Ok(Ok(m)) => got.extend(m),
+                    Ok(Err(e)) => return DataPayload::Error(e.to_string()),
+                    Err(e) => return DataPayload::Error(e.to_string()),
+                }
             }
         }
         DataPayload::Quotes(
