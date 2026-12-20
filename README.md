@@ -130,7 +130,9 @@ See the [Python guide](crates/py/README.md) and the
   open orders, $100 daily loss. A config may tighten them, never loosen
   them. For one paper journal, the operator can raise them with
   `SW_PAPER_CAPS` (e.g. `order=2000,position=60000`). The journal keeps
-  those caps, and `live` never reads the variable. A close that the
+  those caps, and `live` never reads the variable. A live journal's caps
+  are raised only by `SW_LIVE_CAPS` at its first start, and the typed
+  confirmation then names them (ADR-0013). A close that the
   account's live position covers is never held to the per-order cap.
 - **Shared accounts.** Orders are cancelled one by one and only if they
   carry stratwright's id prefix. Bulk cancel and close-all are banned by a

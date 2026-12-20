@@ -86,7 +86,9 @@ impl PaperConfig {
 /// the `MAX_*` constants. An operator can raise them for one paper (or dry
 /// run) journal with `SW_PAPER_CAPS`, e.g.
 /// `order=2000,position=60000,open_orders=20,daily_loss=1000`; keys left
-/// out keep the default. `live` never reads it.
+/// out keep the default. `live` never reads it: a live journal's are
+/// raised only by `SW_LIVE_CAPS`, at its first start, where the person
+/// confirming types them (ADR-0013).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HardCaps {
     /// Notional per order, USD.
@@ -114,6 +116,11 @@ impl HardCaps {
     /// `key=value` pairs separated by commas or blanks; every value
     /// positive; an unknown key or bad value refuses the whole thing.
     pub fn parse(s: &str) -> Result<Self, String> {
+        Self::parse_as(s, "SW_PAPER_CAPS")
+    }
+
+    /// [`HardCaps::parse`], its errors naming `what`.
+    pub fn parse_as(s: &str, what: &str) -> Result<Self, String> {
         let mut c = Self::default();
         for pair in s.split(|ch: char| ch == ',' || ch.is_whitespace()) {
             if pair.is_empty() {
@@ -121,8 +128,8 @@ impl HardCaps {
             }
             let (k, v) = pair
                 .split_once('=')
-                .ok_or_else(|| format!("SW_PAPER_CAPS: {pair:?} is not key=value"))?;
-            let bad = || format!("SW_PAPER_CAPS: {k}={v} is not a positive number");
+                .ok_or_else(|| format!("{what}: {pair:?} is not key=value"))?;
+            let bad = || format!("{what}: {k}={v} is not a positive number");
             let usd = || {
                 v.parse::<Decimal>()
                     .ok()
@@ -138,7 +145,7 @@ impl HardCaps {
                 }
                 _ => {
                     return Err(format!(
-                        "SW_PAPER_CAPS: unknown key {k:?} (order, position, open_orders, daily_loss)"
+                        "{what}: unknown key {k:?} (order, position, open_orders, daily_loss)"
                     ));
                 }
             }
@@ -155,39 +162,85 @@ impl HardCaps {
     }
 }
 
-/// The hard caps a session runs under.
+/// What a journal's `.caps` file holds: the caps it began with, marked
+/// `live:` when a live session began it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SavedCaps {
+    pub caps: HardCaps,
+    pub live: bool,
+}
+
+impl SavedCaps {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        match s.trim().strip_prefix("live:") {
+            Some(rest) => Ok(Self {
+                caps: HardCaps::parse_as(rest, "the journal's live caps")?,
+                live: true,
+            }),
+            None => Ok(Self {
+                caps: HardCaps::parse(s)?,
+                live: false,
+            }),
+        }
+    }
+
+    /// The form [`SavedCaps::parse`] reads back.
+    pub fn render(&self) -> String {
+        let caps = self.caps.render();
+        if self.live {
+            format!("live:{caps}")
+        } else {
+            caps
+        }
+    }
+}
+
+/// The hard caps a session runs under. A journal keeps the caps it began
+/// with (`saved`, its `.caps` file); `env` sets them for a new journal and
+/// must agree with an existing one's. A journal from before caps were
+/// saved ran under the defaults.
 ///
-/// - `live`: always the defaults; `SW_PAPER_CAPS` is not read, and a
-///   journal that ran under other caps is refused.
-/// - paper and dry runs: a journal keeps the caps it began with (`saved`,
-///   its `.caps` file). `env` sets them for a new journal and must agree
-///   with an existing one's. A journal from before caps were saved ran
-///   under the defaults.
+/// - `live`: `env` is `SW_LIVE_CAPS`. A journal that ran under raised
+///   paper caps is refused.
+/// - paper and dry runs: `env` is `SW_PAPER_CAPS`. A journal a live session
+///   began is refused.
 pub fn session_caps(
     live: bool,
     env: Option<&str>,
     saved: Option<&str>,
     existed: bool,
 ) -> Result<HardCaps, String> {
-    let saved = saved.map(HardCaps::parse).transpose()?;
-    if live {
-        return match saved {
-            Some(c) if c != HardCaps::default() => Err(format!(
-                "refusing: this journal ran under raised paper caps ({}); live takes only the defaults",
-                c.render()
-            )),
-            _ => Ok(HardCaps::default()),
-        };
+    let var = if live {
+        "SW_LIVE_CAPS"
+    } else {
+        "SW_PAPER_CAPS"
+    };
+    let saved = saved.map(SavedCaps::parse).transpose()?;
+    match saved {
+        Some(s) if live && !s.live && s.caps != HardCaps::default() => {
+            return Err(format!(
+                "refusing: this journal ran under raised paper caps ({}); a live journal begins \
+                 under the defaults or SW_LIVE_CAPS",
+                s.caps.render()
+            ));
+        }
+        Some(s) if !live && s.live => {
+            return Err(
+                "refusing: a live session began this journal; paper and dry runs need their own"
+                    .into(),
+            );
+        }
+        _ => {}
     }
-    let want = env.map(HardCaps::parse).transpose()?;
+    let want = env.map(|e| HardCaps::parse_as(e, var)).transpose()?;
     let have = match (saved, existed) {
-        (Some(c), _) => c,
+        (Some(s), _) => s.caps,
         (None, true) => HardCaps::default(),
         (None, false) => return Ok(want.unwrap_or_default()),
     };
     match want {
         Some(w) if w != have => Err(format!(
-            "refusing: SW_PAPER_CAPS ({}) differs from the caps this journal began with ({}); start a new journal",
+            "refusing: {var} ({}) differs from the caps this journal began with ({}); start a new journal",
             w.render(),
             have.render()
         )),
@@ -201,12 +254,13 @@ fn caps_path(journal: &Path) -> PathBuf {
 
 /// The hard caps a session in `mode` on `journal` runs under (see
 /// [`session_caps`]), and whether the journal's `.caps` file is still to
-/// be written. `env` reads `SW_PAPER_CAPS`; `live` never calls it.
+/// be written. `env` reads a variable: `SW_LIVE_CAPS` for `live`,
+/// `SW_PAPER_CAPS` for the others.
 fn caps_for(
     mode: Mode,
     journal: &Path,
     existed: bool,
-    env: impl FnOnce() -> Option<String>,
+    env: impl FnOnce(&str) -> Option<String>,
 ) -> Result<(HardCaps, bool), String> {
     let saved = match std::fs::read_to_string(caps_path(journal)) {
         Ok(t) => Some(t),
@@ -214,16 +268,39 @@ fn caps_for(
         Err(e) => return Err(format!("{}: {e}", caps_path(journal).display())),
     };
     let live = mode == Mode::Live;
-    let env = if live { None } else { env() };
+    let env = env(if live {
+        "SW_LIVE_CAPS"
+    } else {
+        "SW_PAPER_CAPS"
+    });
     let caps = session_caps(live, env.as_deref(), saved.as_deref(), existed)?;
     Ok((caps, saved.is_none()))
+}
+
+/// How a session in `mode` saves `caps` in a journal's `.caps` file.
+fn caps_text(mode: Mode, caps: HardCaps) -> String {
+    SavedCaps {
+        caps,
+        live: mode == Mode::Live,
+    }
+    .render()
+}
+
+/// What raised `caps` above the defaults, for a session in `mode`; empty
+/// when nothing did.
+fn raised_by(mode: Mode, caps: &HardCaps) -> &'static str {
+    match (*caps == HardCaps::default(), mode) {
+        (true, _) => "",
+        (false, Mode::Live) => " (raised by SW_LIVE_CAPS)",
+        (false, Mode::Paper | Mode::DryRun) => " (raised by SW_PAPER_CAPS)",
+    }
 }
 
 /// The caps a journal began with, from its `.caps` file; the defaults for
 /// one from before they were saved.
 pub fn journal_caps(journal: &Path) -> Result<HardCaps, String> {
     match std::fs::read_to_string(caps_path(journal)) {
-        Ok(t) => HardCaps::parse(&t),
+        Ok(t) => SavedCaps::parse(&t).map(|s| s.caps),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HardCaps::default()),
         Err(e) => Err(format!("{}: {e}", caps_path(journal).display())),
     }
@@ -398,6 +475,7 @@ pub struct Effective {
 
 impl Limits {
     /// Under the default hard caps.
+    #[cfg(test)]
     pub fn effective(&self) -> Effective {
         self.effective_under(&HardCaps::default())
     }
@@ -1274,9 +1352,55 @@ pub fn live_preflight(flag: bool, mode_env: Option<&str>, terminal: bool) -> Res
     Ok(())
 }
 
-/// What the person must type to confirm live trading on `account`.
-pub fn live_phrase(account: &str) -> String {
-    format!("TRADE LIVE {account}")
+/// What the person must type to confirm live trading on `account` under
+/// `caps`: raised caps are typed too.
+pub fn live_phrase(account: &str, caps: &HardCaps) -> String {
+    if *caps == HardCaps::default() {
+        format!("TRADE LIVE {account}")
+    } else {
+        format!("TRADE LIVE {account} WITH {}", caps.render())
+    }
+}
+
+/// The banner a live start shows once its checks pass: the caps it runs
+/// under, and what it does about unattended starts.
+fn live_banner(cfg: &PaperConfig, path: &Path, caps: &HardCaps, attend: Attend) {
+    let lim = cfg.effective();
+    eprintln!(
+        "\n==================== LIVE TRADING: REAL MONEY ====================\n\
+         config {}, {} strategies, journal {}\n\
+         caps{}: ${} per order, ${} per position, {} open orders, ${} daily loss\n\
+         =================================================================\n",
+        path.display(),
+        cfg.exerciser.len() + cfg.strategy.len(),
+        cfg.journal.display(),
+        raised_by(Mode::Live, caps),
+        lim.order,
+        lim.position,
+        lim.open_orders,
+        lim.daily_loss,
+    );
+    let consent = crate::consent::consent_path(&cfg.journal);
+    match attend {
+        Attend::Consenting => eprintln!(
+            "unattended starts: this start writes {} once confirmed, allowing them for this \
+             journal on this account; delete it to withdraw\n",
+            consent.display()
+        ),
+        Attend::Attended => {
+            if let Ok(c) = crate::consent::read(&consent) {
+                eprintln!(
+                    "unattended starts: allowed by {} (account {}, since {}, by {}); delete it to \
+                     withdraw\n",
+                    consent.display(),
+                    c.account,
+                    c.created_at,
+                    c.by
+                );
+            }
+        }
+        Attend::Unattended => {}
+    }
 }
 
 /// Who starts a session.
@@ -1311,40 +1435,6 @@ pub fn live(
         std::env::var("STRATWRIGHT_MODE").ok().as_deref(),
         terminal || attend == Attend::Unattended,
     )?;
-    eprintln!(
-        "\n==================== LIVE TRADING: REAL MONEY ====================\n\
-         config {}, {} strategies, journal {}\n\
-         caps: ${} per order, ${} per position, {} open orders, ${} daily loss\n\
-         =================================================================\n",
-        path.display(),
-        cfg.exerciser.len(),
-        cfg.journal.display(),
-        cfg.limits.effective().order,
-        cfg.limits.effective().position,
-        cfg.limits.effective().open_orders,
-        cfg.limits.effective().daily_loss,
-    );
-    let consent = crate::consent::consent_path(&cfg.journal);
-    match attend {
-        Attend::Consenting => eprintln!(
-            "unattended starts: this start writes {} once confirmed, allowing them for this \
-             journal on this account; delete it to withdraw\n",
-            consent.display()
-        ),
-        Attend::Attended => {
-            if let Ok(c) = crate::consent::read(&consent) {
-                eprintln!(
-                    "unattended starts: allowed by {} (account {}, since {}, by {}); delete it to \
-                     withdraw\n",
-                    consent.display(),
-                    c.account,
-                    c.created_at,
-                    c.by
-                );
-            }
-        }
-        Attend::Unattended => {}
-    }
     let seed_state = seed_state.map(read_seed_state).transpose()?;
     session(cfg, Mode::Live, path, None, seed_state, attend)
 }
@@ -1471,9 +1561,7 @@ fn plan(
         .map_err(|e| format!("{}: {e}", cfg.journal.display()))?
         .is_some();
     let (seed_account, note) = seed_for(seed_account, existed, &cfg);
-    let (caps, unsaved) = caps_for(mode, &cfg.journal, existed, || {
-        std::env::var("SW_PAPER_CAPS").ok()
-    })?;
+    let (caps, unsaved) = caps_for(mode, &cfg.journal, existed, |var| std::env::var(var).ok())?;
     cfg.hard_caps = caps;
     let seed = session_seed(&cfg)?;
     let mut origin = origin_of(&cfg)?;
@@ -1594,7 +1682,7 @@ fn plan(
 /// runs before it reads keys, touches the network or writes a file, in the
 /// same order and with the same messages. `dry_run` and `live` check the
 /// start of that kind of session (the dry run's journal, no blocked-symbol
-/// refusal; live caps, which `SW_PAPER_CAPS` does not raise). It does not
+/// refusal; live caps, which only `SW_LIVE_CAPS` raises). It does not
 /// check what is outside the config: keys, `STRATWRIGHT_MODE`, `--live`
 /// and its confirmation.
 ///
@@ -1662,11 +1750,7 @@ pub fn check(
     let _ = writeln!(
         out,
         "caps{}: ${} per order, ${} per position, {} open orders, ${} daily loss; hard caps {}",
-        if p.caps == HardCaps::default() {
-            ""
-        } else {
-            " (raised by SW_PAPER_CAPS)"
-        },
+        raised_by(mode, &p.caps),
         lim.order,
         lim.position,
         lim.open_orders,
@@ -1748,6 +1832,9 @@ fn session(
         seed_state,
         attend == Attend::Unattended,
     )?;
+    if mode == Mode::Live {
+        live_banner(&cfg, &path, &caps, attend);
+    }
     let creds = Credentials::from_env()?;
     if let Some(n) = note {
         eprintln!("{n}");
@@ -1776,15 +1863,11 @@ fn session(
     }
     if unsaved {
         let cp = caps_path(&cfg.journal);
-        std::fs::write(&cp, caps.render()).map_err(|e| format!("{}: {e}", cp.display()))?;
+        std::fs::write(&cp, caps_text(mode, caps)).map_err(|e| format!("{}: {e}", cp.display()))?;
     }
     eprintln!(
         "caps{}: ${} per order, ${} per position, {} open orders, ${} daily loss; hard caps {}",
-        if caps == HardCaps::default() {
-            ""
-        } else {
-            " (raised by SW_PAPER_CAPS)"
-        },
+        raised_by(mode, &caps),
         lim.order,
         lim.position,
         lim.open_orders,
@@ -1885,6 +1968,7 @@ fn session(
                             attend,
                             unattended.as_ref(),
                             draft.as_ref(),
+                            &caps,
                             number,
                             equity,
                             typed,
@@ -1954,15 +2038,17 @@ fn session(
     })
 }
 
-/// Confirms a live start on `account` (holding `equity`) as `attend` says,
-/// before the adapter is built. Attended, the person types the phrase
-/// (`typed` reads it); consenting, the consent `draft` (all but the
-/// account and the time) is then written. Unattended, the consent must
-/// name the account.
+/// Confirms a live start on `account` (holding `equity`) under `caps` as
+/// `attend` says, before the adapter is built. Attended, the person types
+/// the phrase, which names raised caps (`typed` reads it); consenting, the
+/// consent `draft` (all but the account and the time) is then written.
+/// Unattended, the consent must name the account.
+#[allow(clippy::too_many_arguments)]
 fn confirm_live(
     attend: Attend,
     unattended: Option<&crate::consent::Unattended>,
     draft: Option<&crate::consent::Consent>,
+    caps: &HardCaps,
     account: &str,
     equity: &str,
     typed: impl FnOnce() -> Option<String>,
@@ -1980,7 +2066,7 @@ fn confirm_live(
         crate::notify::notify(&what);
         return Ok(());
     }
-    let want = live_phrase(account);
+    let want = live_phrase(account, caps);
     eprintln!(
         "Live account {account}, equity {equity}.\nType exactly `{want}` to start, anything else to stop:"
     );
@@ -2151,7 +2237,7 @@ every_minutes = 30
         c.journal = journal.clone();
         // Missing: the defaults, and the caps still to be written.
         assert_eq!(journal_caps(&journal), Ok(HardCaps::default()));
-        assert!(caps_for(Mode::Paper, &journal, false, || None).unwrap().1);
+        assert!(caps_for(Mode::Paper, &journal, false, |_| None).unwrap().1);
         assert_eq!(origin_of(&c).unwrap().journal, journal);
         // There, but not readable (a directory in its place): refused.
         std::fs::create_dir(origin_path(&journal)).unwrap();
@@ -2160,7 +2246,7 @@ every_minutes = 30
         std::fs::create_dir(caps_path(&journal)).unwrap();
         let e = journal_caps(&journal).unwrap_err();
         assert!(e.contains("j.caps"), "{e}");
-        let e = caps_for(Mode::Paper, &journal, true, || None).unwrap_err();
+        let e = caps_for(Mode::Paper, &journal, true, |_| None).unwrap_err();
         assert!(e.contains("j.caps"), "{e}");
     }
 
@@ -2261,34 +2347,78 @@ every_minutes = 30
     }
 
     #[test]
-    fn a_journal_keeps_the_caps_it_began_with_and_live_takes_only_the_defaults() {
+    fn a_journal_keeps_the_caps_it_began_with_and_live_raises_only_its_own() {
         let d = HardCaps::default();
         let raised = "order=2000,position=60000,open_orders=20,daily_loss=1000";
         let r = HardCaps::parse(raised).unwrap();
-        // A new journal takes the override, or the defaults.
-        assert_eq!(session_caps(false, Some(raised), None, false).unwrap(), r);
-        assert_eq!(session_caps(false, None, None, false).unwrap(), d);
-        // A journal keeps its own; the override must agree or be absent.
-        assert_eq!(session_caps(false, None, Some(raised), true).unwrap(), r);
-        assert_eq!(
-            session_caps(false, Some(raised), Some(raised), true).unwrap(),
-            r
+        let live_r = format!("live:{raised}");
+        for live in [false, true] {
+            let var = if live {
+                "SW_LIVE_CAPS"
+            } else {
+                "SW_PAPER_CAPS"
+            };
+            let saved = if live { live_r.as_str() } else { raised };
+            // A new journal takes the override, or the defaults.
+            assert_eq!(session_caps(live, Some(raised), None, false).unwrap(), r);
+            assert_eq!(session_caps(live, None, None, false).unwrap(), d);
+            // A journal keeps its own; the override must agree or be absent.
+            assert_eq!(session_caps(live, None, Some(saved), true).unwrap(), r);
+            assert_eq!(
+                session_caps(live, Some(raised), Some(saved), true).unwrap(),
+                r
+            );
+            let e = session_caps(live, Some("order=3000"), Some(saved), true).unwrap_err();
+            assert_eq!(
+                e,
+                format!(
+                    "refusing: {var} (order=3000,position=250,open_orders=5,daily_loss=100) differs \
+                     from the caps this journal began with ({raised}); start a new journal"
+                )
+            );
+            // One from before caps were saved ran under the defaults.
+            assert_eq!(session_caps(live, None, None, true).unwrap(), d);
+            assert!(session_caps(live, Some(raised), None, true).is_err());
+            assert_eq!(
+                session_caps(live, Some("order=nope"), None, false).unwrap_err(),
+                format!("{var}: order=nope is not a positive number")
+            );
+        }
+        // Live never takes a journal that ran under raised paper caps, and
+        // paper never one a live session began.
+        let e = session_caps(true, None, Some(raised), true).unwrap_err();
+        assert!(
+            e.starts_with("refusing: this journal ran under raised paper caps (order=2000,"),
+            "{e}"
         );
-        let e = session_caps(false, Some("order=3000"), Some(raised), true).unwrap_err();
-        assert!(e.contains("start a new journal"), "{e}");
-        // One from before caps were saved ran under the defaults.
-        assert_eq!(session_caps(false, None, None, true).unwrap(), d);
-        assert!(session_caps(false, Some(raised), None, true).is_err());
-        assert!(session_caps(false, Some("order=nope"), None, false).is_err());
-        // Live: the defaults, whatever the override, and never a journal
-        // that ran raised.
-        assert_eq!(session_caps(true, Some(raised), None, false).unwrap(), d);
         assert_eq!(
             session_caps(true, None, Some(&d.render()), true).unwrap(),
             d
         );
-        let e = session_caps(true, None, Some(raised), true).unwrap_err();
-        assert!(e.contains("live takes only the defaults"), "{e}");
+        for saved in [live_r.clone(), format!("live:{}", d.render())] {
+            assert_eq!(
+                session_caps(false, None, Some(&saved), true).unwrap_err(),
+                "refusing: a live session began this journal; paper and dry runs need their own"
+            );
+        }
+        let s = SavedCaps {
+            caps: r,
+            live: true,
+        };
+        assert_eq!(s.render(), live_r);
+        assert_eq!(SavedCaps::parse(&format!(" {live_r}\n")).unwrap(), s);
+        assert_eq!(
+            SavedCaps::parse(raised).unwrap(),
+            SavedCaps {
+                caps: r,
+                live: false
+            }
+        );
+        assert!(
+            SavedCaps::parse("live:order=x")
+                .unwrap_err()
+                .starts_with("the journal's live caps: ")
+        );
     }
 
     #[test]
@@ -2363,31 +2493,50 @@ every_minutes = 30
     }
 
     #[test]
-    fn live_never_reads_the_paper_caps_override() {
+    fn each_kind_of_session_reads_its_own_caps_variable_and_saves_its_kind() {
         let dir = tempfile::tempdir().unwrap();
         let j = dir.path().join("j.jsonl");
-        let raised = || Some("order=2000".to_owned());
-        let (c, unsaved) =
-            caps_for(Mode::Live, &j, false, || panic!("live read SW_PAPER_CAPS")).unwrap();
-        assert_eq!((c, unsaved), (HardCaps::default(), true));
+        let env = |want: &'static str| {
+            move |var: &str| {
+                assert_eq!(var, want);
+                Some("order=2000".to_owned())
+            }
+        };
+        let (c, unsaved) = caps_for(Mode::Live, &j, false, env("SW_LIVE_CAPS")).unwrap();
+        assert_eq!((c.order, unsaved), (dec!(2000), true));
         for mode in [Mode::Paper, Mode::DryRun] {
-            let (c, unsaved) = caps_for(mode, &j, false, raised).unwrap();
+            let (c, unsaved) = caps_for(mode, &j, false, env("SW_PAPER_CAPS")).unwrap();
             assert_eq!((c.order, unsaved), (dec!(2000), true));
         }
-        // Saved with the journal: kept, and live refuses it.
-        std::fs::write(
-            caps_path(&j),
-            HardCaps::parse("order=2000").unwrap().render(),
-        )
-        .unwrap();
-        let (c, unsaved) = caps_for(Mode::Paper, &j, true, || None).unwrap();
-        assert_eq!((c.order, unsaved), (dec!(2000), false));
-        assert_eq!(journal_caps(&j).unwrap().order, dec!(2000));
-        assert!(caps_for(Mode::Live, &j, true, || panic!("read")).is_err());
+        assert_eq!(caps_text(Mode::Live, c), format!("live:{}", c.render()));
+        assert_eq!(caps_text(Mode::Paper, c), c.render());
+        assert_eq!(caps_text(Mode::DryRun, c), c.render());
+        // Saved by a live session: kept, read back for replays, refused to
+        // paper.
+        std::fs::write(caps_path(&j), caps_text(Mode::Live, c)).unwrap();
+        assert_eq!(
+            caps_for(Mode::Live, &j, true, |_| None).unwrap(),
+            (c, false)
+        );
+        assert_eq!(journal_caps(&j).unwrap(), c);
+        assert!(caps_for(Mode::Paper, &j, true, |_| None).is_err());
+        // Saved raised by paper: live refuses it.
+        std::fs::write(caps_path(&j), caps_text(Mode::Paper, c)).unwrap();
+        assert_eq!(
+            caps_for(Mode::Paper, &j, true, |_| None).unwrap(),
+            (c, false)
+        );
+        assert_eq!(journal_caps(&j).unwrap(), c);
+        assert!(caps_for(Mode::Live, &j, true, |_| None).is_err());
         assert_eq!(
             journal_caps(&dir.path().join("none.jsonl")).unwrap(),
             HardCaps::default()
         );
+        assert_eq!(raised_by(Mode::Live, &c), " (raised by SW_LIVE_CAPS)");
+        assert_eq!(raised_by(Mode::Paper, &c), " (raised by SW_PAPER_CAPS)");
+        assert_eq!(raised_by(Mode::DryRun, &c), " (raised by SW_PAPER_CAPS)");
+        assert_eq!(raised_by(Mode::Live, &HardCaps::default()), "");
+        assert_eq!(raised_by(Mode::Paper, &HardCaps::default()), "");
     }
 
     #[test]
@@ -2762,7 +2911,14 @@ every_minutes = 30
         assert!(e(live_preflight(true, Some("paper"), true)).contains("STRATWRIGHT_MODE=live"));
         assert!(e(live_preflight(true, Some("live"), false)).contains("terminal"));
         live_preflight(true, Some("live"), true).unwrap();
-        assert_eq!(live_phrase("123ABC"), "TRADE LIVE 123ABC");
+        assert_eq!(
+            live_phrase("123ABC", &HardCaps::default()),
+            "TRADE LIVE 123ABC"
+        );
+        assert_eq!(
+            live_phrase("123ABC", &HardCaps::parse("order=300").unwrap()),
+            "TRADE LIVE 123ABC WITH order=300,position=250,open_orders=5,daily_loss=100"
+        );
     }
 
     #[test]
@@ -3161,13 +3317,44 @@ weight = 0.1
             by: "ops".into(),
         };
         let typed = |s: &'static str| move || Some(s.to_owned());
-        let ok = |a, d: Option<&Consent>, line| confirm_live(a, None, d, "A1", "100", typed(line));
+        let ok = |a, d: Option<&Consent>, line| {
+            confirm_live(a, None, d, &HardCaps::default(), "A1", "100", typed(line))
+        };
         assert_eq!(ok(Attend::Attended, None, "TRADE LIVE A1\n"), Ok(()));
         assert_eq!(
             ok(Attend::Attended, None, "TRADE LIVE A2\n"),
             Err("refusing: `TRADE LIVE A1` was not typed".into())
         );
-        assert!(confirm_live(Attend::Attended, None, None, "A1", "1", || None).is_err());
+        assert!(
+            confirm_live(
+                Attend::Attended,
+                None,
+                None,
+                &HardCaps::default(),
+                "A1",
+                "1",
+                || None
+            )
+            .is_err()
+        );
+        // Raised caps are typed too.
+        let raised = HardCaps::parse("order=300,daily_loss=900").unwrap();
+        let with = |line: &'static str| {
+            confirm_live(
+                Attend::Attended,
+                None,
+                None,
+                &raised,
+                "A1",
+                "1",
+                typed(line),
+            )
+        };
+        assert!(with("TRADE LIVE A1").is_err());
+        assert_eq!(
+            with("TRADE LIVE A1 WITH order=300,position=250,open_orders=5,daily_loss=900\n"),
+            Ok(())
+        );
         assert!(ok(Attend::Consenting, Some(&draft), "trade live A1").is_err());
         assert!(!at.exists(), "no consent without the phrase");
         ok(Attend::Consenting, Some(&draft), "TRADE LIVE A1\r\n").unwrap();
@@ -3196,6 +3383,7 @@ weight = 0.1
                 Attend::Unattended,
                 u,
                 None,
+                &HardCaps::default(),
                 account,
                 "1",
                 || -> Option<String> { panic!("no phrase is read") },

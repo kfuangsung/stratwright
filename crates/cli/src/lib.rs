@@ -133,7 +133,8 @@ enum Cmd {
     },
     /// Trade on a LIVE, real-money Alpaca account. Needs --live,
     /// STRATWRIGHT_MODE=live, a terminal, and a typed confirmation naming
-    /// the account; or, with --unattended, the consent an attended start
+    /// the account (and the caps, if SW_LIVE_CAPS raised them for the
+    /// journal); or, with --unattended, the consent an attended start
     /// wrote. stratwright's own automation never runs this.
     Live {
         config: PathBuf,
