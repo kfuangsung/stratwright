@@ -104,6 +104,15 @@ pub struct SessionEvent {
     /// (16:00 ET, or 13:00 on half-days). Set on `Open`; `None` for venues
     /// that never close.
     pub closes_at: Option<Timestamp>,
+    /// When this session was scheduled to open, from the exchange
+    /// calendar: also on an `Open` announced late, by a process started
+    /// mid-session, whose event time is then the start. Set on `Open`
+    /// when known.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub opens_at: Option<Timestamp>,
 }
 
 impl SessionEvent {
@@ -111,6 +120,7 @@ impl SessionEvent {
         Self {
             phase,
             closes_at: None,
+            opens_at: None,
         }
     }
 }

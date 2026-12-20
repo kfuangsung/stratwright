@@ -27,6 +27,10 @@ pub struct PyEvent {
     /// Sessions: when an open session closes, in ns.
     #[pyo3(get)]
     pub closes_at: Option<i64>,
+    /// Sessions: when an open session was scheduled to open, in ns (also
+    /// when the `open` event itself came late).
+    #[pyo3(get)]
+    pub opens_at: Option<i64>,
     /// Bars: the span in seconds (`ts` is the bar's completion time).
     #[pyo3(get)]
     pub span_secs: Option<u32>,
@@ -120,6 +124,7 @@ impl From<&Event> for PyEvent {
                     SessionPhase::Close => "close",
                 });
                 e.closes_at = s.closes_at.map(|t| t.as_nanos());
+                e.opens_at = s.opens_at.map(|t| t.as_nanos());
                 "session"
             }
             EventKind::Bar(b) => {

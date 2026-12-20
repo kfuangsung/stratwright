@@ -9,6 +9,16 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **`SessionEvent.opens_at`**: an `Open` carries the session's scheduled
+  open as well as its close, also when it is announced late by a process
+  started mid-session, whose event time is then the start. Alpaca takes
+  it from the clock's next open, or from that day's calendar when started
+  mid-session or after sleeping through a session; if the calendar cannot
+  be read, the `Open` still comes, without it. Backtests set it from the
+  stored calendar. Python events have `opens_at` too. Journals are
+  unchanged: the field is written only when set. **Breaking:**
+  `SessionEvent` literals need `opens_at` (`SessionEvent::new` sets
+  `None`). `AlpacaVenue::spawn_sessions` starts the session events alone.
 - **Per-request bar adjustment.** `DataRequest::Bars` takes
   `adjustment: Option<Adjustment>`. With `Some(Raw | Split | All)` a
   strategy chooses per request, for example split-adjusted history for a

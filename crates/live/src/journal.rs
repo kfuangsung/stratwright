@@ -1079,6 +1079,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sessions_journaled_before_opens_at_still_read() {
+        let line = |s: stratwright_core::SessionEvent| Record::In {
+            ts: Timestamp::from_secs(1_800_000_000),
+            input: Input::Session(s),
+        };
+        let open = stratwright_core::SessionEvent {
+            phase: stratwright_core::SessionPhase::Open,
+            closes_at: Some(Timestamp::from_secs(1_800_020_000)),
+            opens_at: None,
+        };
+        let old = r#"{"r":"in","ts":1800000000000000000,"input":{"k":"session","v":{"phase":"Open","closes_at":1800020000000000000}}}"#;
+        assert_eq!(serde_json::from_str::<Record>(old).unwrap(), line(open));
+        assert_eq!(serde_json::to_string(&line(open)).unwrap(), old);
+        let known = stratwright_core::SessionEvent {
+            opens_at: Some(Timestamp::from_secs(1_799_996_400)),
+            ..open
+        };
+        let text = serde_json::to_string(&line(known)).unwrap();
+        assert!(text.contains(r#""opens_at":1799996400000000000"#), "{text}");
+        assert_eq!(serde_json::from_str::<Record>(&text).unwrap(), line(known));
+    }
+
     proptest::proptest! {
         /// Any finite market data reads back bit for bit: a replay must see
         /// the numbers the live run saw.

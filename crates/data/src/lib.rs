@@ -703,7 +703,7 @@ pub fn write_table(path: &Path, cols: Vec<(&str, Column)>) -> Result<(), DataErr
 }
 
 /// Session events for a calendar: `PreOpen` 30 minutes before the open,
-/// `Open` (carrying the scheduled close), `Close`.
+/// `Open` (carrying the scheduled open and close), `Close`.
 pub fn session_feed(days: &[SessionDay], start: Date, end: Date) -> VecFeed {
     let half_hour = std::time::Duration::from_secs(1800);
     VecFeed::new(
@@ -720,6 +720,7 @@ pub fn session_feed(days: &[SessionDay], start: Date, end: Date) -> VecFeed {
                         EventKind::Session(SessionEvent {
                             phase: SessionPhase::Open,
                             closes_at: Some(d.close),
+                            opens_at: Some(d.open),
                         }),
                     ),
                     Event::new(
@@ -931,12 +932,24 @@ mod tests {
         );
         let phases: Vec<_> = std::iter::from_fn(|| f.next())
             .map(|e| match e.kind {
-                EventKind::Session(x) => (x.phase, x.closes_at),
+                EventKind::Session(x) => (e.ts, x.phase, x.closes_at, x.opens_at),
                 _ => unreachable!(),
             })
             .collect();
-        assert_eq!(phases[1], (SessionPhase::Open, Some(cal[0].close)));
-        assert_eq!(phases.len(), 3);
+        let (open, close) = (cal[0].open, cal[0].close);
+        assert_eq!(
+            phases,
+            [
+                (
+                    open.saturating_sub(std::time::Duration::from_secs(1800)),
+                    SessionPhase::PreOpen,
+                    None,
+                    None
+                ),
+                (open, SessionPhase::Open, Some(close), Some(open)),
+                (close, SessionPhase::Close, None, None),
+            ]
+        );
         assert_eq!(utc_date(ts("2024-11-29", 23, 59)), cal[0].date);
     }
 }

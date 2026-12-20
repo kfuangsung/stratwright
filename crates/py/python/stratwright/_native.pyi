@@ -26,6 +26,9 @@ class Event:
     """Sessions: `pre_open`, `open` or `close`."""
     closes_at: Optional[int]
     """Sessions: when an open session closes, in ns."""
+    opens_at: Optional[int]
+    """Sessions: when an open session was scheduled to open, in ns (also
+    when the `open` event itself came late)."""
     span_secs: Optional[int]
     """Bars: the span in seconds (`ts` is the bar's completion time)."""
     open: Optional[float]
