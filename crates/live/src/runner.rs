@@ -80,6 +80,12 @@ pub struct LiveConfig {
     /// venue holds that they cover are taken into the books (see
     /// [`crate::adopt`]), or the start is refused. Empty: nothing is.
     pub adopt: Vec<crate::adopt::AdoptRule>,
+    /// On a journal's first start, take the engine's cash from the account
+    /// adopted from ([`Venue::adoption_account`]), in place of its
+    /// configured cash, and journal it in that first `Start`. For a dry run
+    /// seeded from a recorded account: a real account's cash is not one
+    /// engine's alone. The account must report its cash.
+    pub adopt_cash: bool,
     /// Called with each `Log` command (they are journaled regardless), and
     /// with the runtime's own notes (strategy `None`): how a restart
     /// resumed.
@@ -100,6 +106,7 @@ impl LiveConfig {
             reconcile_grace: Duration::from_secs(300),
             checkpoint_every: Some(Duration::from_secs(15 * 60)),
             adopt: Vec::new(),
+            adopt_cash: false,
             log: None,
         }
     }
@@ -803,15 +810,25 @@ pub async fn run<V: Venue>(
     } = open_journal(&mut engine, &cfg)?;
     // A journal's first start takes in what the venue holds, before
     // anything is written: a refusal leaves the journal as it was.
-    let adopted = if replayed || cfg.adopt.is_empty() {
-        vec![]
+    let (adopted, cash) = if replayed || (cfg.adopt.is_empty() && !cfg.adopt_cash) {
+        (vec![], None)
     } else {
         let account = venue_account(venue.as_ref(), cfg.data_timeouts.account).await?;
         let names: Vec<String> = (0..)
             .map_while(|i| engine.strategy_name(StrategyId(i)).map(str::to_owned))
             .collect();
-        crate::adopt::plan(&cfg.adopt, &account, engine.instruments(), &names)
-            .map_err(LiveError::Adopt)?
+        let adopted = crate::adopt::plan(&cfg.adopt, &account, engine.instruments(), &names)
+            .map_err(LiveError::Adopt)?;
+        let cash = match (cfg.adopt_cash, account.cash) {
+            (false, _) => None,
+            (true, Some(c)) => Some(c),
+            (true, None) => {
+                return Err(LiveError::Adopt(vec![
+                    "the venue's account: no cash to take".into(),
+                ]));
+            }
+        };
+        (adopted, cash)
     };
     // A rebuilt engine's books, to a venue that keeps its own in-process.
     if replayed {
@@ -916,6 +933,10 @@ pub async fn run<V: Venue>(
         core.last_checkpoint = ts;
         // Booked, and taken by the venue, before anything is journaled:
         // a refusal leaves the journal as it was.
+        let configured = core.engine.ledger().cash();
+        if let Some(c) = cash {
+            core.engine.set_cash(c)?;
+        }
         let mut cmds = vec![];
         for a in &adopted {
             cmds.extend(core.engine.adopt(a)?);
@@ -928,8 +949,22 @@ pub async fn run<V: Venue>(
             seed: core.cfg.seed,
             target: Some(crate::journal::build_target()),
             adopted: adopted.clone(),
+            cash,
         })?;
         cmds.extend_from_slice(core.engine.start(ts)?);
+        if let (Some(log), Some(c)) = (core.cfg.log, cash) {
+            let note = if c == configured {
+                String::new()
+            } else {
+                format!(", not the configured {}", configured.0)
+            };
+            log(
+                ts,
+                None,
+                LogLevel::Info,
+                &format!("cash {} from the account adopted from{note}", c.0),
+            );
+        }
         if let Some(log) = core.cfg.log
             && !adopted.is_empty()
         {

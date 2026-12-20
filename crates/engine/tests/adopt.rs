@@ -199,3 +199,44 @@ fn adopt_refuses_and_changes_nothing() {
     e.start(Timestamp::MIN).unwrap();
     assert_eq!(refused(&mut e, &ok), "only before the engine first starts");
 }
+
+/// The account's cash is set in place of the configured cash only before
+/// anything is adopted or the engine starts; refused, it changes nothing.
+#[test]
+fn cash_is_set_only_on_a_fresh_engine() {
+    let (mut e, _) = engine(&["seller"]);
+    e.set_cash(Money(dec!(25000))).unwrap();
+    assert_eq!(e.ledger().cash(), Money(dec!(25000)));
+    assert_eq!(e.ledger().initial_cash(), Money(dec!(25000)));
+    // Again, still fresh: the last one stands.
+    e.set_cash(Money(dec!(-50))).unwrap();
+    assert_eq!(e.ledger().cash(), Money(dec!(-50)));
+    let refused = |e: &mut Engine| -> String {
+        let before = e.snapshot();
+        let err = e.set_cash(Money(dec!(1))).unwrap_err();
+        assert_eq!(e.snapshot(), before, "{err}");
+        match err {
+            EngineError::Adoption(why) => why,
+            other => panic!("{other:?}"),
+        }
+    };
+    e.adopt(&adoption("seller", put(), Qty(dec!(-1)), Price(dec!(4))))
+        .unwrap();
+    assert_eq!(refused(&mut e), "cash is set before anything is adopted");
+    assert_eq!(e.ledger().cash(), Money(dec!(-50)), "adopting moved none");
+
+    let (mut e, _) = engine(&["seller"]);
+    e.start(Timestamp::from_secs(1)).unwrap();
+    assert_eq!(
+        refused(&mut e),
+        "cash is set only before the engine first starts"
+    );
+    // Stopped since: not started, but not fresh either.
+    let (mut e, _) = engine(&["seller"]);
+    e.start(Timestamp::from_secs(1)).unwrap();
+    e.stop(Timestamp::from_secs(2)).unwrap();
+    assert_eq!(
+        refused(&mut e),
+        "cash is set only before the engine first starts"
+    );
+}

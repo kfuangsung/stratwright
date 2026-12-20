@@ -448,6 +448,24 @@ impl Engine {
         Ok(StrategyId(id))
     }
 
+    /// Sets the account's cash, in place of [`EngineConfig::initial_cash`],
+    /// before the engine first starts and before anything is adopted: a
+    /// journal's first start may take it from the account it adopts from.
+    /// Refused, changing nothing, for an engine that has run or already
+    /// holds a position.
+    pub fn set_cash(&mut self, cash: Money) -> Result<(), EngineError> {
+        let refuse = |why: &str| Err(EngineError::Adoption(why.into()));
+        let st = &self.st;
+        if st.started || st.now != Timestamp::MIN {
+            return refuse("cash is set only before the engine first starts");
+        }
+        if st.book.ledger.positions().next().is_some() {
+            return refuse("cash is set before anything is adopted");
+        }
+        self.st.book.ledger = Ledger::new(cash);
+        Ok(())
+    }
+
     /// Takes a position the venue already holds into the books, for the
     /// strategy `a.strategy` names: into the account's ledger and that
     /// strategy's, at `a.avg_cost`, without moving cash (a transfer, not a

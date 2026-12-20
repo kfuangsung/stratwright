@@ -115,6 +115,13 @@ enum Cmd {
         /// never reach the account. Journal: `<journal>.dry.jsonl`.
         #[arg(long)]
         dry_run: bool,
+        /// With --dry-run, on the dry journal's first start: adopt (by the
+        /// config's [[adopt]] rules) from this recorded account instead of
+        /// the real one, and take its cash in place of budget_usd. JSON, as
+        /// an account reply: `cash`, and `positions` with `id`, `qty` and
+        /// `avg_entry_price`. A journal that already began ignores it.
+        #[arg(long, value_name = "FILE", requires = "dry_run")]
+        seed_account: Option<PathBuf>,
     },
     /// Trade on a LIVE, real-money Alpaca account. Needs --live,
     /// STRATWRIGHT_MODE=live, a terminal, and a typed confirmation naming
@@ -448,10 +455,14 @@ fn real_main() -> Result<(), String> {
         Cmd::Sweep { spec, out, threads } => {
             print!("{}", sweep_cmd(&spec, out, threads, cli.data_dir)?);
         }
-        Cmd::Paper { config, dry_run } => {
+        Cmd::Paper {
+            config,
+            dry_run,
+            seed_account,
+        } => {
             let cfg = read_paper(&config)?;
             if dry_run {
-                print!("{}", paper::dry_run(cfg, config)?);
+                print!("{}", paper::dry_run(cfg, config, seed_account.as_deref())?);
             } else {
                 print!("{}", paper::paper(cfg, config)?);
             }

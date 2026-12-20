@@ -9,6 +9,21 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **Seeded dry runs** (`paper --dry-run --seed-account FILE`). On the dry
+  journal's first start, a dry run adopts from a recorded account instead
+  of the real one, by the same `[[adopt]]` rules and refusals, and takes
+  that account's cash in place of `budget_usd`. The startup note shows
+  both when they differ. The file is an account reply as JSON (decimals
+  as text): `cash`, plus `positions` with `id`, `qty` and
+  `avg_entry_price`. The first `Start` records the adoptions and the cash
+  (`Record::Start.cash`), so a restart or a replay never reads the file
+  again, and a journal that already began ignores it. `paper` and `live`
+  refuse it. Underneath: `DryRun::with_seed_account`,
+  `LiveConfig::adopt_cash` and `Engine::set_cash` (only on a fresh engine,
+  before any adoption). An `AccountSnapshot` may now leave out empty
+  `positions` and `orders`. **Breaking:** `Record::Start` literals need
+  `cash`, and `paper::live_config` and `paper::dry_run` take one more
+  argument.
 - **The built-in strategies save their state.** `SmaCross` saves its
   averages, running sums included, and whether it is long. The exerciser
   saves where it is in its cycle, what it knows of the session, and the

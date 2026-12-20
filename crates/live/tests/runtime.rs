@@ -1649,8 +1649,25 @@ async fn only_a_crashed_sessions_unanswered_requests_are_asked_again() {
 async fn run_dry(
     path: &Path,
     eng: Engine,
+    book: Book,
+    inst: Option<Instruments>,
+    cfg: impl FnOnce(&mut LiveConfig),
+    secs: u64,
+) -> (
+    Result<stratwright_live::Summary, stratwright_live::LiveError>,
+    Arc<MockVenue>,
+    Arc<DryRun<MockVenue>>,
+) {
+    run_dry_with(path, eng, book, inst, None, cfg, secs).await
+}
+
+/// [`run_dry`], the dry run adopting from `seed` if given.
+async fn run_dry_with(
+    path: &Path,
+    eng: Engine,
     mut book: Book,
     inst: Option<Instruments>,
+    seed: Option<stratwright_core::AccountSnapshot>,
     cfg: impl FnOnce(&mut LiveConfig),
     secs: u64,
 ) -> (
@@ -1678,7 +1695,11 @@ async fn run_dry(
         clock,
     )
     .with_cash(Money(dec!(10000)));
-    let dry = Arc::new(DryRun::new(data.clone(), sim));
+    let dry = DryRun::new(data.clone(), sim);
+    let dry = Arc::new(match seed {
+        Some(a) => dry.with_seed_account(a),
+        None => dry,
+    });
     // As the paper command does, but every second.
     let poller = dry.spawn_venue_quotes(Duration::from_secs(1));
     let task = tokio::spawn(run(eng, dry.clone(), h.clone(), inputs, clock, lc));
@@ -2066,4 +2087,146 @@ async fn adoption_waits_as_long_as_the_account_limit() {
     )
     .await;
     assert_eq!(s.unwrap().adopted, 2);
+}
+
+/// The first `Start` of the journal at `path`: its adoptions and cash.
+fn first_start(path: &Path) -> (usize, Option<Money>) {
+    match journal::read(path).unwrap().first() {
+        Some(journal::Record::Start { adopted, cash, .. }) => (adopted.len(), *cash),
+        r => panic!("{r:?}"),
+    }
+}
+
+/// A dry run seeded from a recorded account adopts from it, never reading
+/// the real one, takes its cash in place of the configured cash, and
+/// journals both in its first `Start`: a replay, a restart or a crash
+/// needs the file no more.
+#[tokio::test(start_paused = true)]
+async fn a_dry_run_seeded_from_a_recorded_account_starts_from_its_book_and_cash() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.dry.jsonl");
+    let recorded = stratwright_core::AccountSnapshot {
+        cash: Some(Money(dec!(25000))),
+        ..held()
+    };
+    let cfg = |c: &mut LiveConfig| {
+        adopt_rules(c);
+        c.adopt_cash = true;
+        c.checkpoint_every = Some(Duration::from_secs(2));
+        c.reconcile_every = Some(Duration::from_secs(1));
+        c.log = Some(note);
+    };
+    // The real account holds nothing.
+    let (s, data, dry) = run_dry_with(
+        &path,
+        saving(3, dec!(1)),
+        Book::default(),
+        None,
+        Some(recorded.clone()),
+        cfg,
+        6,
+    )
+    .await;
+    let s = s.unwrap();
+    assert_eq!(s.adopted, 2);
+    assert_eq!(data.book.lock().unwrap().account_asks, 0, "never read");
+    assert_eq!(first_start(&path), (2, Some(Money(dec!(25000)))));
+    assert!(noted(
+        "Info cash 25000 from the account adopted from, not the configured 10000"
+    ));
+    assert_eq!(pinger_book(&s.final_engine), (Qty(dec!(13)), Qty(dec!(-1))));
+    // The recorded cash less three buys of a share near 500.
+    let cash = s.final_engine.ledger().cash().0;
+    assert!(cash > dec!(23400) && cash < dec!(23600), "{cash}");
+    assert_eq!(s.final_engine.ledger().initial_cash(), Money(dec!(25000)));
+    same_books(&s.final_engine, &dry).await;
+    reconciled(&s);
+
+    // A replay, with no venue and no file: the same books.
+    let mut e = saving(3, dec!(1));
+    let rep = journal::replay(&mut e, SEED, &journal::read(&path).unwrap()).unwrap();
+    assert_eq!(rep.first_mismatch, None);
+    assert_eq!(e.ledger(), s.final_engine.ledger());
+
+    // A restart reads no account, the seed included: what the journal
+    // began with stands.
+    let other = stratwright_core::AccountSnapshot {
+        cash: Some(Money(dec!(1))),
+        ..held()
+    };
+    let (s2, data, dry) = run_dry_with(
+        &path,
+        saving(3, dec!(1)),
+        Book::default(),
+        None,
+        Some(other),
+        cfg,
+        3,
+    )
+    .await;
+    let s2 = s2.unwrap();
+    assert_eq!(s2.adopted, 0);
+    assert_eq!(data.book.lock().unwrap().account_asks, 0);
+    assert_eq!(s2.final_engine.ledger(), s.final_engine.ledger());
+    same_books(&s2.final_engine, &dry).await;
+
+    // Told to take its cash, an account that reports none refuses the
+    // start, writing nothing.
+    let bare = dir.path().join("k.dry.jsonl");
+    let (s, _, _) = run_dry_with(
+        &bare,
+        saving(3, dec!(1)),
+        Book::default(),
+        None,
+        Some(held()),
+        cfg,
+        1,
+    )
+    .await;
+    assert_eq!(
+        s.unwrap_err().to_string(),
+        "adoption refused:\n  - the venue's account: no cash to take"
+    );
+    assert!(journal::read(&bare).unwrap_or_default().is_empty());
+
+    // No rules: its cash alone.
+    let cash_only = dir.path().join("c.dry.jsonl");
+    let (s, data, dry) = run_dry_with(
+        &cash_only,
+        saving(3, dec!(1)),
+        Book::default(),
+        None,
+        Some(recorded.clone()),
+        |c: &mut LiveConfig| c.adopt_cash = true,
+        3,
+    )
+    .await;
+    let s = s.unwrap();
+    assert_eq!(
+        (s.adopted, first_start(&cash_only)),
+        (0, (0, Some(Money(dec!(25000)))))
+    );
+    assert_eq!(data.book.lock().unwrap().account_asks, 0);
+    assert_eq!(s.final_engine.ledger().initial_cash(), Money(dec!(25000)));
+    let DataPayload::Account(a) = dry.answer(&DataRequest::Account).await else {
+        panic!("no account");
+    };
+    assert_eq!(a.cash, Some(s.final_engine.ledger().cash()));
+
+    // Not told to: the seed's positions, the configured cash.
+    let plain = dir.path().join("m.dry.jsonl");
+    let (s, _, dry) = run_dry_with(
+        &plain,
+        saving(3, dec!(1)),
+        Book::default(),
+        None,
+        Some(recorded),
+        |c: &mut LiveConfig| adopt_rules(c),
+        3,
+    )
+    .await;
+    let s = s.unwrap();
+    assert_eq!(first_start(&plain), (2, None));
+    assert_eq!(s.final_engine.ledger().initial_cash(), Money(dec!(10000)));
+    same_books(&s.final_engine, &dry).await;
 }

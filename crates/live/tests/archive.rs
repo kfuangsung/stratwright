@@ -103,6 +103,7 @@ fn sessions(n: usize, at_stop: bool) -> (Vec<Record>, Vec<usize>) {
             seed: SEED,
             target: Some(journal::build_target()),
             adopted: vec![],
+            cash: None,
         });
         let cmds = e.start(t(t0)).unwrap().to_vec();
         emit(&mut out, cmds);
