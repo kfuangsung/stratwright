@@ -113,6 +113,17 @@ pub(crate) struct VenuePositions {
     pub fills_since: BTreeMap<InstrumentId, Decimal>,
 }
 
+/// Who halted trading, and so what still goes out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum HaltKind {
+    /// The engine or its runtime (a loss limit, a dead feed, a reconcile
+    /// mismatch, a stuck step, a broken invariant): closes that pass the
+    /// reduce-only check, and their replaces, still go out.
+    Automatic,
+    /// The operator's kill switch: nothing new goes out.
+    Operator,
+}
+
 /// What strategies read through `Ctx`.
 #[derive(Debug)]
 pub(crate) struct Book {
@@ -275,7 +286,7 @@ struct State {
     requests: BTreeMap<RequestId, StrategyId>,
     internal: VecDeque<Event>,
     out: Vec<Command>,
-    halted: Option<String>,
+    halted: Option<(HaltKind, String)>,
     stats: Stats,
     /// Venue ids of the option expiries applied.
     applied_expiries: BTreeSet<String>,
@@ -424,14 +435,33 @@ impl Engine {
         Ok(&self.st.out)
     }
 
-    /// The kill switch: refuse every new order and replace from now on.
-    /// Cancels still go through.
+    /// The operator's kill switch: refuse every new order and replace from
+    /// now on, closes included. Cancels still go through.
     pub fn halt(&mut self, reason: impl Into<String>) {
-        self.st.halt(reason.into());
+        self.st.halt_as(HaltKind::Operator, reason.into());
     }
 
+    /// An automatic halt (a loss limit, a dead feed, a reconcile mismatch,
+    /// a stuck step): refuse every new order and replace from now on except
+    /// closes that pass the reduce-only check, and their replaces. Cancels
+    /// still go through. It never softens an operator halt.
+    pub fn halt_automatic(&mut self, reason: impl Into<String>) {
+        self.st.halt_as(HaltKind::Automatic, reason.into());
+    }
+
+    /// Why trading is halted, if it is.
     pub fn halted(&self) -> Option<&str> {
-        self.st.halted.as_deref()
+        self.st.halted.as_ref().map(|(_, r)| r.as_str())
+    }
+
+    /// The risk limits in force (config changes included).
+    pub fn risk(&self) -> &RiskLimits {
+        &self.st.risk
+    }
+
+    /// Which kind of halt is on, if any.
+    pub fn halt_kind(&self) -> Option<HaltKind> {
+        self.st.halted.as_ref().map(|(k, _)| *k)
     }
 
     pub fn now(&self) -> Timestamp {
@@ -714,10 +744,26 @@ impl State {
         None
     }
 
+    /// The engine's own halts (a broken invariant, a runaway): automatic,
+    /// so closes the venue's view supports still go out.
     fn halt(&mut self, reason: String) {
-        if self.halted.is_none() {
-            self.log(None, LogLevel::Error, format!("trading halted: {reason}"));
-            self.halted = Some(reason);
+        self.halt_as(HaltKind::Automatic, reason);
+    }
+
+    /// Sets a halt; an operator halt replaces an automatic one, never the
+    /// reverse.
+    fn halt_as(&mut self, kind: HaltKind, reason: String) {
+        let stronger = match &self.halted {
+            None => true,
+            Some((had, _)) => kind > *had,
+        };
+        if stronger {
+            let what = match kind {
+                HaltKind::Automatic => "trading halted",
+                HaltKind::Operator => "trading halted by the operator",
+            };
+            self.log(None, LogLevel::Error, format!("{what}: {reason}"));
+            self.halted = Some((kind, reason));
         }
     }
 
@@ -725,7 +771,7 @@ impl State {
         RiskInput {
             limits: &self.risk,
             caps: &self.caps,
-            halted: self.halted.as_deref(),
+            halted: self.halted.as_ref().map(|(k, r)| (*k, r.as_str())),
             instruments: &self.book.instruments,
             ledger: &self.book.ledger,
             book: &self.book,
