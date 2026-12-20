@@ -912,6 +912,131 @@ mod tests {
         }];
         s.write_trades("a", "X", d, &t).unwrap();
         assert_eq!(s.read_trades("a", "X", d).unwrap(), t);
+        // Midnight opens the day, a repeated time is in order, and the
+        // last minute before midnight belongs to the day before.
+        let edge = [
+            q(ts("2024-03-04", 0, 0)),
+            q(ts("2024-03-04", 5, 0)),
+            q(ts("2024-03-04", 5, 0)),
+        ];
+        s.write_quotes("a", "Y", d, &edge).unwrap();
+        let err = s
+            .write_quotes("a", "Y", d, &[q(ts("2024-03-03", 23, 59))])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("schema: ") && err.contains("is not on 2024-03-04"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn quote_and_trade_feeds_span_the_stored_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::new(dir.path());
+        let day = |d: &str| d.parse::<Date>().unwrap();
+        for (d, px) in [
+            ("2024-03-04", 1.0),
+            ("2024-03-06", 2.0),
+            ("2024-03-07", 3.0),
+        ] {
+            let quote = QuoteRow {
+                ts: ts(d, 15, 0),
+                bid: px,
+                ask: px + 0.1,
+                bid_size: 3.0,
+                ask_size: 4.0,
+            };
+            s.write_quotes("a", "X", day(d), &[quote]).unwrap();
+            let trade = TradeRow {
+                ts: ts(d, 15, 1),
+                price: px,
+                size: 5.0,
+            };
+            s.write_trades("a", "X", day(d), &[trade]).unwrap();
+        }
+        // [03-04, 03-07): the missing 03-05 is skipped, 03-07 is past the end.
+        let (start, end) = (day("2024-03-04"), day("2024-03-07"));
+        let mut f = s.quote_feed("a", "X", SymbolId(7), start, end).unwrap();
+        let quotes: Vec<(Timestamp, Quote)> = std::iter::from_fn(|| f.next())
+            .map(|e| match e.kind {
+                EventKind::Quote(q) => (e.ts, q),
+                _ => unreachable!(),
+            })
+            .collect();
+        let quote = |bid: f64| Quote {
+            sym: SymbolId(7),
+            bid,
+            ask: bid + 0.1,
+            bid_size: 3.0,
+            ask_size: 4.0,
+        };
+        assert_eq!(
+            quotes,
+            [
+                (ts("2024-03-04", 15, 0), quote(1.0)),
+                (ts("2024-03-06", 15, 0), quote(2.0))
+            ]
+        );
+        let mut f = s.trade_feed("a", "X", SymbolId(7), start, end).unwrap();
+        let trades: Vec<(Timestamp, Trade)> = std::iter::from_fn(|| f.next())
+            .map(|e| match e.kind {
+                EventKind::Trade(t) => (e.ts, t),
+                _ => unreachable!(),
+            })
+            .collect();
+        let trade = |price: f64| Trade {
+            sym: SymbolId(7),
+            price,
+            size: 5.0,
+        };
+        assert_eq!(
+            trades,
+            [
+                (ts("2024-03-04", 15, 1), trade(1.0)),
+                (ts("2024-03-06", 15, 1), trade(2.0))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_table_is_written_whole_and_errors_name_their_kind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run").join("fills.parquet");
+        write_table(
+            &path,
+            vec![
+                ("ts", Column::I64(vec![1, 2])),
+                ("px", Column::F64(vec![1.5, 2.5])),
+                ("side", Column::Str(vec!["buy".into(), "sell".into()])),
+                ("maker", Column::Bool(vec![true, false])),
+            ],
+        )
+        .unwrap();
+        let batches = Store::new(dir.path()).read(&path).unwrap();
+        let b = &batches[0];
+        assert_eq!((batches.len(), b.num_rows(), b.num_columns()), (1, 2, 4));
+        assert_eq!(col::<Int64Array>(b, "ts").unwrap().values(), &[1, 2]);
+        assert_eq!(col::<Float64Array>(b, "px").unwrap().values(), &[1.5, 2.5]);
+        let side = col::<StringArray>(b, "side").unwrap();
+        assert_eq!((side.value(0), side.value(1)), ("buy", "sell"));
+        let maker = col::<arrow_array::BooleanArray>(b, "maker").unwrap();
+        assert_eq!((maker.value(0), maker.value(1)), (true, false));
+        // Columns of different lengths are refused.
+        let bad = write_table(
+            &dir.path().join("bad.parquet"),
+            vec![("a", Column::I64(vec![1])), ("b", Column::I64(vec![1, 2]))],
+        );
+        assert!(bad.is_err());
+
+        let io = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
+        let texts = [
+            DataError::Io(io).to_string(),
+            DataError::Parquet("p".into()).to_string(),
+            DataError::Schema("s".into()).to_string(),
+            DataError::Source("x".into()).to_string(),
+        ];
+        assert_eq!(texts, ["i/o: gone", "parquet: p", "schema: s", "source: x"]);
     }
 
     #[test]
@@ -951,5 +1076,30 @@ mod tests {
             ]
         );
         assert_eq!(utc_date(ts("2024-11-29", 23, 59)), cal[0].date);
+        // Only days in [start, end).
+        let day = |d: &str, h| SessionDay {
+            date: d.parse().unwrap(),
+            open: ts(d, h, 30),
+            close: ts(d, 21, 0),
+        };
+        let cal = [
+            day("2024-12-02", 14),
+            day("2024-12-03", 15),
+            day("2024-12-04", 16),
+        ];
+        let mut f = session_feed(
+            &cal,
+            "2024-12-03".parse().unwrap(),
+            "2024-12-04".parse().unwrap(),
+        );
+        let ts_: Vec<Timestamp> = std::iter::from_fn(|| f.next()).map(|e| e.ts).collect();
+        assert_eq!(
+            ts_,
+            [
+                ts("2024-12-03", 15, 0),
+                ts("2024-12-03", 15, 30),
+                ts("2024-12-03", 21, 0)
+            ]
+        );
     }
 }

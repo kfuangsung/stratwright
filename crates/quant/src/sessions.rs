@@ -244,6 +244,14 @@ mod tests {
             b.sym = SymbolId(1);
         }
         d.on_event(&other);
+        let mut daily = bar(D0 + 3 * 86_400 + 7200, 1.0);
+        if let EventKind::Bar(b) = &mut daily.kind {
+            b.span_secs = 86_400;
+        }
+        d.on_event(&daily);
+        // Session events mean nothing to UTC days.
+        d.on_event(&session(D0 + 3 * 86_400 + 7200, SessionPhase::Open));
         assert_eq!(d.today().unwrap().bars, 2);
+        assert_eq!(d.history().len(), 2);
     }
 }

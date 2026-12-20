@@ -82,6 +82,25 @@ mod tests {
     }
 
     #[test]
+    fn a_cycle_month_counts_from_the_current_one_and_years_are_act_365() {
+        let d = |y, m, dd| Date::new(y, m, dd).unwrap();
+        // December's own expiry is still ahead on the first; June is the
+        // sixth month out.
+        assert_eq!(
+            monthly_expiries(d(2026, 12, 1), 6, &LONG_DATED_MONTHS),
+            [
+                d(2026, 12, 18),
+                d(2027, 1, 15),
+                d(2027, 3, 19),
+                d(2027, 6, 18)
+            ]
+        );
+        assert_eq!(years(d(2026, 1, 1), d(2027, 1, 1)), 1.0);
+        assert_eq!(years(d(2024, 1, 1), d(2025, 1, 1)), 366.0 / 365.0);
+        assert_eq!(years(d(2027, 1, 1), d(2026, 12, 31)), -1.0 / 365.0);
+    }
+
+    #[test]
     fn strike_grids() {
         assert_eq!(strike_step(700.0, 0.015), 10.0);
         assert_eq!(strike_step(200.0, 0.015), 2.0);

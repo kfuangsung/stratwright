@@ -114,5 +114,12 @@ mod tests {
         assert_eq!(d.at(130.0), Some(0.0));
         let r = Drawdown::with_hwm(200.0);
         assert_eq!(r.at(150.0), Some(0.25));
+        // Only a positive, finite equity counts, or starts a mark.
+        for bad in [0.0, -5.0, f64::INFINITY] {
+            assert_eq!(d.update(bad), 0.0, "{bad}");
+            assert_eq!(d.at(bad), None, "{bad}");
+            assert_eq!(Drawdown::with_hwm(bad).hwm(), None, "{bad}");
+        }
+        assert_eq!((d.hwm(), d.max()), (Some(120.0), 0.25));
     }
 }

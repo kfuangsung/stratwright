@@ -3,7 +3,9 @@
 
 use stratwright_core::Right;
 
-/// Standard normal CDF: Hart (1968), West (2005), |err| ~ 1e-14.
+/// Standard normal CDF: Hart (1968), West (2005), |err| < 1e-16. In the
+/// lower tail the relative error is under 1e-10 to x = -7.07, and under
+/// 1e-8 beyond, where a five-term continued fraction takes over.
 pub fn ncdf(x: f64) -> f64 {
     let xa = x.abs();
     let c = if xa > 37.0 {
@@ -148,8 +150,13 @@ fn price_vega(right: Right, s: f64, k: f64, t: f64, r: f64, q: f64, v: f64) -> (
 /// evaluations, where bisection alone takes about 33; only prices far
 /// below a cent, where vega vanishes, fall back to bisecting all the way.
 pub fn implied_vol(right: Right, px: f64, s: f64, k: f64, t: f64, r: f64, q: f64) -> Option<f64> {
+    solve_iv(right, px, s, k, t, r, q).0
+}
+
+/// [`implied_vol`], with the number of price evaluations it took.
+fn solve_iv(right: Right, px: f64, s: f64, k: f64, t: f64, r: f64, q: f64) -> (Option<f64>, u32) {
     if !(t > 0.0 && px.is_finite()) {
-        return None;
+        return (None, 0);
     }
     let (fs, fk) = (s * (-q * t).exp(), k * (-r * t).exp());
     let (lo_b, hi_b) = match right {
@@ -157,13 +164,13 @@ pub fn implied_vol(right: Right, px: f64, s: f64, k: f64, t: f64, r: f64, q: f64
         Right::Put => ((fk - fs).max(0.0), fk),
     };
     if !(px > lo_b + 1e-10 && px < hi_b) {
-        return None;
+        return (None, 0);
     }
     let (mut lo, mut hi) = (1e-4_f64, 5.0_f64);
     // Brenner-Subrahmanyam: exact at the money forward, a fair start
     // elsewhere.
     let mut v = (px / fs * (2.0 * std::f64::consts::PI / t).sqrt()).clamp(0.05, 1.0);
-    for _ in 0..100 {
+    for n in 1..=100 {
         let (p, vega) = price_vega(right, s, k, t, r, q, v);
         let diff = p - px;
         if diff > 0.0 {
@@ -176,7 +183,7 @@ pub fn implied_vol(right: Right, px: f64, s: f64, k: f64, t: f64, r: f64, q: f64
             // Converged: tested before the bracket, because a converged
             // step can land on the bound just set to `v`.
             if step.abs() < 1e-12 {
-                return Some(v - step);
+                return (Some(v - step), n);
             }
             if v - step > lo && v - step < hi {
                 v -= step;
@@ -185,10 +192,10 @@ pub fn implied_vol(right: Right, px: f64, s: f64, k: f64, t: f64, r: f64, q: f64
         }
         v = 0.5 * (lo + hi);
         if hi - lo < 1e-12 {
-            return Some(v);
+            return (Some(v), n);
         }
     }
-    Some(v)
+    (Some(v), 100)
 }
 
 #[cfg(test)]
@@ -285,6 +292,104 @@ mod tests {
     }
 
     #[test]
+    fn ncdf_keeps_its_relative_accuracy_in_the_tails() {
+        // The Mills-ratio continued fraction to 4,000 terms, in 60-digit
+        // decimal arithmetic.
+        for (x, want) in [
+            (-37.0, 5.725_571_222_524_577e-300),
+            (-30.0, 4.906_713_927_148_187e-198),
+            (-20.0, 2.753_624_118_606_233_7e-89),
+            (-10.0, 7.619_853_024_160_525e-24),
+            (-8.0, 6.220_960_574_271_784e-16),
+            (-7.5, 3.190_891_672_910_896_3e-14),
+            (-5.0, 2.866_515_718_791_939e-7),
+            (-3.0, 0.001_349_898_031_630_094_6),
+            (-1.5, 0.066_807_201_268_858_07),
+        ] {
+            let got = ncdf(x);
+            let tol = if x < -7.07 { 1e-8 } else { 1e-10 };
+            assert!((got - want).abs() < 1e-16, "ncdf({x}) = {got:e}");
+            assert!(
+                ((got - want) / want).abs() < tol,
+                "ncdf({x}) = {got:e}, want {want:e}"
+            );
+            assert_eq!(ncdf(-x), 1.0 - got, "symmetric");
+        }
+        // Past 37 the answer is below the smallest normal f64.
+        assert_eq!((ncdf(-38.0), ncdf(38.0)), (0.0, 1.0));
+    }
+
+    #[test]
+    fn at_expiry_or_without_vol_only_intrinsic_and_its_delta_remain() {
+        let z = |price, delta| Greeks {
+            price,
+            delta,
+            gamma: 0.0,
+            vega: 0.0,
+            theta: 0.0,
+            rho: 0.0,
+        };
+        let g = |right, s, t, v| greeks(right, s, 100.0, t, 0.04, 0.01, v);
+        assert_eq!(g(Right::Call, 103.0, 0.0, 0.2), z(3.0, 1.0));
+        assert_eq!(g(Right::Call, 100.0, 0.0, 0.2), z(0.0, 0.0), "at the money");
+        assert_eq!(g(Right::Call, 97.0, -1.0, 0.2), z(0.0, 0.0));
+        assert_eq!(g(Right::Put, 97.0, 0.0, 0.2), z(3.0, -1.0));
+        assert_eq!(g(Right::Put, 100.0, 0.5, 0.0), z(0.0, 0.0), "at the money");
+        assert_eq!(g(Right::Put, 103.0, 0.5, -0.1), z(0.0, 0.0));
+    }
+
+    /// Newton from the Brenner-Subrahmanyam start: three evaluations at
+    /// the money forward, about six on average, and never the 100-step cap.
+    #[test]
+    fn implied_vol_takes_few_evaluations() {
+        let (k, r) = (100.0, 0.04);
+        let (mut solves, mut evals, mut worst) = (0, 0, 0);
+        for q in [0.0, 0.012, 0.3] {
+            for right in [Right::Call, Right::Put] {
+                for s in [60.0, 85.0, 99.0, 100.0, 101.0, 115.0, 160.0] {
+                    for t in [2.0 / 365.0, 30.0 / 365.0, 0.5, 3.0] {
+                        for v in [0.02, 0.1, 0.25, 0.6, 1.2, 3.0] {
+                            let px = price(right, s, k, t, r, q, v);
+                            let (Some(_), n) = solve_iv(right, px, s, k, t, r, q) else {
+                                continue;
+                            };
+                            worst = worst.max(n);
+                            if greeks(right, s, k, t, r, q, v).vega > 1e-3 {
+                                solves += 1;
+                                evals += n;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(solves > 700, "{solves}");
+        assert!(worst <= 32, "worst {worst}");
+        assert!(
+            f64::from(evals) / f64::from(solves) < 6.2,
+            "{evals} evaluations for {solves} solves"
+        );
+        for t in [30.0 / 365.0, 0.5, 2.0] {
+            for q in [0.0, 0.3] {
+                let fwd = 100.0 * ((r - q) * t).exp();
+                let px = price(Right::Call, 100.0, fwd, t, r, q, 0.2);
+                let (iv, n) = solve_iv(Right::Call, px, 100.0, fwd, t, r, q);
+                assert!(
+                    n <= 3 && (iv.unwrap() - 0.2).abs() < 1e-12,
+                    "t={t} q={q}: {iv:?} in {n}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_price_beyond_the_bracket_settles_on_its_edge_by_bisection() {
+        // 99 for a half-year at-the-money call is more than 500 % vol makes.
+        let (iv, n) = solve_iv(Right::Call, 99.0, 100.0, 100.0, 0.5, 0.04, 0.0);
+        assert!((iv.unwrap() - 5.0).abs() < 1e-9 && n < 50, "{iv:?} in {n}");
+    }
+
+    #[test]
     fn implied_vol_refuses_prices_outside_the_bounds() {
         let (s, k, t, r, q): (f64, f64, f64, f64, f64) = (100.0, 90.0, 0.5, 0.04, 0.0);
         let intrinsic_fwd = s - k * (-r * t).exp();
@@ -292,5 +397,13 @@ mod tests {
         assert_eq!(implied_vol(Right::Call, s, s, k, t, r, q), None);
         assert_eq!(implied_vol(Right::Call, f64::NAN, s, k, t, r, q), None);
         assert_eq!(implied_vol(Right::Put, 1.0, s, k, 0.0, r, q), None);
+        // Within 1e-10 of the lower bound is refused; 2e-10 is not.
+        assert_eq!(implied_vol(Right::Put, 1e-10, s, k, t, r, q), None);
+        assert!(implied_vol(Right::Put, 2e-10, s, k, t, r, q).is_some());
+        // The upper bound is spot discounted at the dividend yield.
+        let q = 0.3;
+        let fs = s * (-q * t).exp();
+        assert_eq!(implied_vol(Right::Call, fs + 1e-6, s, k, t, r, q), None);
+        assert!(implied_vol(Right::Call, fs - 1e-3, s, k, t, r, q).is_some());
     }
 }
