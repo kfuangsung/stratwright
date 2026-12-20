@@ -673,7 +673,7 @@ pub fn replay(cfg: &PaperConfig, verify: bool) -> Result<String, String> {
     let rep = journal::replay(&mut engine, seed, &records).map_err(|e| e.to_string())?;
     let st = engine.stats();
     let mut out = format!(
-        "{} records, {} inputs, {} commands; {}; last session {}{}\nengine: {} orders, cash {}, {} risk rejects\n",
+        "{} records, {} inputs, {} commands; {}; last session {}{}\nengine: {} orders held ({} closed ones forgotten), cash {}, {} risk rejects\n",
         records.len(),
         rep.inputs,
         rep.commands,
@@ -693,6 +693,7 @@ pub fn replay(cfg: &PaperConfig, verify: bool) -> Result<String, String> {
             format!("; {} unsent commands at the tail", rep.torn.len())
         },
         engine.orders().count(),
+        st.forgotten_orders,
         engine.ledger().cash().0,
         st.risk_rejects,
     );

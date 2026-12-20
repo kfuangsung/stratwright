@@ -298,6 +298,7 @@ impl Engine {
                     reported: map(reported),
                     fills_since: map(fills_since),
                 }),
+            closed: Book::closed_index(&orders),
             orders,
             open,
             cache: snap.cache,
