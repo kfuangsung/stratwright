@@ -198,6 +198,8 @@ pub struct AlpacaVenue {
     fee_lock: tokio::sync::Mutex<()>,
     /// Times the trade-update stream was (re)connected.
     pub stream_starts: std::sync::atomic::AtomicU64,
+    /// Wakes the option-activity poll early ([`Venue::poll_activity`]).
+    activity_poke: tokio::sync::Notify,
 }
 
 impl std::fmt::Debug for AlpacaVenue {
@@ -434,6 +436,7 @@ impl AlpacaVenue {
             fatal: Mutex::new(None),
             fee_lock: tokio::sync::Mutex::new(()),
             stream_starts: std::sync::atomic::AtomicU64::new(0),
+            activity_poke: tokio::sync::Notify::new(),
         }))
     }
 
@@ -650,9 +653,17 @@ impl AlpacaVenue {
         if self.cfg.market_data {
             tasks.push(tokio::spawn(self.clone().market_streams()));
             tasks.push(tokio::spawn(self.clone().sessions()));
-            tasks.push(tokio::spawn(self.clone().option_activities()));
+            tasks.push(self.spawn_option_activities());
         }
         tasks
+    }
+
+    /// The option-activity poll alone (see [`Venue::poll_activity`]): every
+    /// 10 minutes and when asked, the option expiries, assignments and
+    /// exercises on our contracts, as account events. [`spawn`](Self::spawn)
+    /// starts it with market data.
+    pub fn spawn_option_activities(self: &Arc<Self>) -> JoinHandle<()> {
+        tokio::spawn(self.clone().option_activities())
     }
 
     /// Order reports only: no market data streams (which another session
@@ -750,8 +761,9 @@ impl AlpacaVenue {
         }
     }
 
-    /// Every 10 minutes, reports the option expiries, assignments and
-    /// exercises of the last 7 days on our contracts (see
+    /// Every 10 minutes, and when asked ([`Venue::poll_activity`]: the
+    /// reconciler holds a mismatch), reports the option expiries,
+    /// assignments and exercises of the last 7 days on our contracts (see
     /// [`map::option_events`]). Alpaca books them overnight as account
     /// activities; nothing streams them. Each is sent once per process;
     /// after a restart the engine skips the ones it already applied, by
@@ -794,7 +806,10 @@ impl AlpacaVenue {
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_secs(600)).await;
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(600)) => {}
+                () = self.activity_poke.notified() => {}
+            }
         }
     }
 
@@ -1377,6 +1392,10 @@ impl AlpacaVenue {
 }
 
 impl Venue for AlpacaVenue {
+    fn poll_activity(&self) {
+        self.activity_poke.notify_one();
+    }
+
     async fn execute(&self, cmd: &Command) -> Result<(), VenueError> {
         match cmd {
             Command::Register { sym, instrument } => {
