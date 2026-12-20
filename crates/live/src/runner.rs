@@ -62,7 +62,16 @@ pub struct LiveConfig {
     pub stale_after: Option<Duration>,
     /// How often to compare the engine with the venue's account.
     pub reconcile_every: Option<Duration>,
-    /// Called with each `Log` command (they are journaled regardless).
+    /// Journal a checkpoint (the engine's whole state) once this much
+    /// engine time has passed since the last, at the next input, and at a
+    /// clean stop; a restart then replays only what follows the latest.
+    /// Written only when every strategy saves its state: one that declines
+    /// (say, mid-task) is asked again at each input until it does. `None`:
+    /// never.
+    pub checkpoint_every: Option<Duration>,
+    /// Called with each `Log` command (they are journaled regardless), and
+    /// with the runtime's own notes (strategy `None`): how a restart
+    /// resumed.
     pub log: Option<LogSink>,
 }
 
@@ -77,6 +86,7 @@ impl LiveConfig {
             data_timeout: Duration::from_secs(15),
             stale_after: Some(Duration::from_secs(300)),
             reconcile_every: Some(Duration::from_secs(60)),
+            checkpoint_every: Some(Duration::from_secs(15 * 60)),
             log: None,
         }
     }
@@ -273,7 +283,17 @@ impl From<EngineError> for LiveError {
 pub struct Summary {
     /// The session continued a journal that ended mid-session.
     pub resumed: bool,
+    /// The inputs replayed on startup: after the checkpoint restored, if
+    /// one was.
     pub replayed_inputs: u64,
+    /// The checkpoint (journal record index) the engine was restored from
+    /// on startup.
+    pub restored_from: Option<usize>,
+    /// The journal's latest checkpoint was not used, and why: the whole
+    /// journal was replayed instead.
+    pub checkpoint_skipped: Option<String>,
+    /// Checkpoints this session journaled.
+    pub checkpoints: u64,
     pub inputs: u64,
     pub commands: u64,
     pub halted: Option<String>,
@@ -303,6 +323,10 @@ struct Core<V: Venue> {
     feeds: BTreeMap<SymbolId, Timestamp>,
     /// When the session opened, if it is open.
     open_since: Option<Timestamp>,
+    /// Engine time of the last checkpoint written (or of the session's
+    /// start).
+    last_checkpoint: Timestamp,
+    checkpoints: u64,
 }
 
 impl<V: Venue> Core<V> {
@@ -349,9 +373,27 @@ impl<V: Venue> Core<V> {
         if check_loss {
             self.check_loss(clock, ts)?;
         }
+        if let Some(every) = self.cfg.checkpoint_every
+            && ts.since(self.last_checkpoint).unwrap_or_default() >= every
+        {
+            self.checkpoint(ts)?;
+        }
         self.health.last_step_ns.store(ts.as_nanos(), Relaxed);
         self.health.inputs.fetch_add(1, Relaxed);
         self.health.busy_since_ns.store(0, Relaxed);
+        Ok(())
+    }
+
+    /// Journals a checkpoint of the engine, if it can be restored from one
+    /// now; if not, the next input asks again. Not synced: losing it to a
+    /// crash only lengthens the next replay.
+    fn checkpoint(&mut self, ts: Timestamp) -> Result<(), LiveError> {
+        if let Some(r) = journal::checkpoint(&self.engine, ts) {
+            self.journal.write(&r)?;
+            self.journal.flush()?;
+            self.checkpoints += 1;
+            self.last_checkpoint = ts;
+        }
         Ok(())
     }
 
@@ -538,10 +580,47 @@ fn open_journal(engine: &mut Engine, cfg: &LiveConfig) -> Result<Resume, LiveErr
             ..Resume::default()
         });
     }
-    let rep = journal::replay(engine, cfg.seed, &records).map_err(|e| match e {
+    let rep = journal::resume(engine, cfg.seed, &records).map_err(|e| match e {
         ReplayError::Engine(e) => LiveError::Replay(e.to_string()),
-        ReplayError::Header(s) => LiveError::Replay(s),
+        ReplayError::Header(s) | ReplayError::Checkpoint(s) => LiveError::Replay(s),
     })?;
+    if let Some(log) = cfg.log {
+        let ts = engine.now();
+        if let Some(at) = rep.restored_from {
+            log(
+                ts,
+                None,
+                LogLevel::Info,
+                &format!(
+                    "restored the checkpoint at journal record {at}, then replayed {} inputs",
+                    rep.inputs
+                ),
+            );
+        }
+        if let Some((at, why)) = &rep.checkpoint_skipped {
+            log(
+                ts,
+                None,
+                LogLevel::Warn,
+                &format!(
+                    "checkpoint at journal record {at} not used ({why}): replayed the whole journal"
+                ),
+            );
+        }
+        if let Some(at) = rep.checkpoint_mismatch {
+            let why = if rep.restored_from == Some(at) {
+                "a strategy's state does not survive save, load, save"
+            } else {
+                "the replay does not rebuild the state it recorded"
+            };
+            log(
+                ts,
+                None,
+                LogLevel::Warn,
+                &format!("checkpoint at journal record {at}: {why}"),
+            );
+        }
+    }
     if let Some((at, want, got)) = &rep.first_mismatch {
         return Err(LiveError::Replay(format!(
             "record {at}: journal has {} commands, this engine makes {}; start a new journal",
@@ -662,6 +741,8 @@ pub async fn run<V: Venue>(
         recon: Reconciler::default(),
         feeds: BTreeMap::new(),
         open_since: None,
+        last_checkpoint: Timestamp::MIN,
+        checkpoints: 0,
     };
     let kill_flag = handles.kill_flag.clone();
     drop(handles);
@@ -691,8 +772,10 @@ pub async fn run<V: Venue>(
         for c in unanswered {
             core.dispatch(ts, c);
         }
+        core.last_checkpoint = ts;
     } else {
         let ts = core.stamp(&clock);
+        core.last_checkpoint = ts;
         core.journal.write(&Record::Start {
             ts,
             seed: core.cfg.seed,
@@ -772,6 +855,9 @@ pub async fn run<V: Venue>(
     core.journal.write(&Record::Stop { ts })?;
     let cmds = core.engine.stop(ts)?.to_vec();
     core.emit(ts, cmds)?;
+    if core.cfg.checkpoint_every.is_some() {
+        core.checkpoint(ts)?;
+    }
     core.journal.sync()?;
     if let Some(t) = recon_task {
         t.abort();
@@ -783,6 +869,7 @@ pub async fn run<V: Venue>(
         inputs: n_inputs,
         commands,
         recon,
+        checkpoints,
         ..
     } = core;
     drop(exec);
@@ -790,6 +877,9 @@ pub async fn run<V: Venue>(
     Ok(Summary {
         resumed,
         replayed_inputs: rep.inputs,
+        restored_from: rep.restored_from,
+        checkpoint_skipped: rep.checkpoint_skipped.map(|(_, why)| why),
+        checkpoints,
         inputs: n_inputs,
         commands,
         halted: engine.halted().map(str::to_owned),

@@ -125,12 +125,17 @@ enum Cmd {
         live: bool,
     },
     /// Replay a paper config's journal through a fresh engine and check that
-    /// it reproduces every command.
+    /// it reproduces every command, and every checkpoint's state.
     Replay {
         config: PathBuf,
         /// The dry run's journal.
         #[arg(long)]
         dry_run: bool,
+        /// Also restore a fresh engine from each checkpoint and replay the
+        /// rest of the journal from there: it must make the same commands
+        /// and end in the same state as the replay from the start.
+        #[arg(long)]
+        verify_checkpoints: bool,
     },
     /// Shadow mode: send a paper journal's orders, at their live times, to
     /// SimBroker over the journaled market data, and report the gap
@@ -518,12 +523,16 @@ fn real_main() -> Result<(), String> {
                 None => print!("{md}"),
             }
         }
-        Cmd::Replay { config, dry_run } => {
+        Cmd::Replay {
+            config,
+            dry_run,
+            verify_checkpoints,
+        } => {
             let mut cfg = read_paper(&config)?;
             if dry_run {
                 cfg.journal = paper::dry_journal(&cfg.journal);
             }
-            print!("{}", paper::replay(&cfg)?);
+            print!("{}", paper::replay(&cfg, verify_checkpoints)?);
         }
         Cmd::Shadow {
             config,

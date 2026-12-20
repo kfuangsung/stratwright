@@ -58,8 +58,8 @@ flowchart LR
 | 🧪 **Backtests** | Parquet store, a k-way merge of feeds, SimBroker with fill models (next bar open, quote touch, mid plus slippage, limit trade-through) and fee and latency models. 6–8 M events/s on one core, checked by a no-lookahead harness in CI. |
 | 📜 **Options** | OCC instruments, Black-Scholes pricing and Greeks, implied volatility, chains, multi-leg combos with atomic net-price fills, expiry, auto-exercise and assignment. |
 | 📈 **Quant toolkit** | Volatility estimators (close-to-close, Parkinson, Garman-Klass, Rogers-Satchell, Yang-Zhang, EWMA), IV rank, drawdowns, decision logs and day-by-day diffs. |
-| 📝 **Paper trading** | Alpaca paper adapter: a write-ahead journal, crash recovery, a reconciler that leaves other bots' orders alone, and a kill switch. Hard caps that a config can only tighten. |
-| 🔁 **Parity tools** | `replay` (journal → identical commands), `shadow` (live fills against the simulator's), `--dry-run` (live data, simulated fills). |
+| 📝 **Paper trading** | Alpaca paper adapter: a write-ahead journal with state checkpoints, crash recovery, a reconciler that leaves other bots' orders alone, and a kill switch. Hard caps that a config can only tighten. |
+| 🔁 **Parity tools** | `replay` (journal → identical commands and checkpoint states; `--verify-checkpoints` restores from each), `shadow` (live fills against the simulator's), `--dry-run` (live data, simulated fills). |
 | 🐍 **Python** | Backtests, sweeps and walk-forward as polars frames; strategies written in Python run inside the same engine. |
 | 🔌 **Venues** | Alpaca (equities, crypto, options, multi-leg). Kraken spot (built and mock-tested only). New venues must pass a shared venue test kit. |
 | 🔒 **Live (gated)** | `live` needs `--live`, `STRATWRIGHT_MODE=live`, a terminal, and the account number typed back. Never run by the project's own automation. |

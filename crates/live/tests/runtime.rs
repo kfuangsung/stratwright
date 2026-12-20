@@ -27,11 +27,15 @@ use stratwright_live::{
 const SPY: SymbolId = SymbolId(0);
 const SEED: u64 = 7;
 
-/// Buys `qty` SPY at market every second, up to `max` orders.
+/// Buys `qty` SPY at market every second, up to `max` orders. Its count is
+/// its state, saved only when `saves`.
 struct Pinger {
     sent: usize,
     max: usize,
     qty: Decimal,
+    saves: bool,
+    /// Asked to save this many more times, it declines (busy).
+    declines: std::sync::atomic::AtomicU32,
 }
 
 impl Strategy for Pinger {
@@ -59,6 +63,19 @@ impl Strategy for Pinger {
             }
             ctx.schedule(ctx.now().saturating_add(Duration::from_secs(1)), 0);
         }
+    }
+    fn save(&self) -> Option<String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Only the engine task calls it: no race between the two.
+        let n = self.declines.load(Relaxed);
+        if n > 0 {
+            self.declines.store(n - 1, Relaxed);
+            return None;
+        }
+        self.saves.then(|| self.sent.to_string())
+    }
+    fn load(&mut self, state: &str) {
+        self.sent = state.parse().unwrap();
     }
 }
 
@@ -190,13 +207,37 @@ impl Venue for MockVenue {
 }
 
 fn engine(max: usize, qty: Decimal) -> Engine {
+    pinger(max, qty, false)
+}
+
+/// [`engine`], its strategy saving its state: checkpoints are written.
+fn saving(max: usize, qty: Decimal) -> Engine {
+    pinger(max, qty, true)
+}
+
+/// [`saving`], declining the first `declines` times it is asked to save.
+fn declining(max: usize, qty: Decimal, declines: u32) -> Engine {
+    pinger_with(max, qty, true, declines)
+}
+
+fn pinger(max: usize, qty: Decimal, saves: bool) -> Engine {
+    pinger_with(max, qty, saves, 0)
+}
+
+fn pinger_with(max: usize, qty: Decimal, saves: bool, declines: u32) -> Engine {
     let mut inst = Instruments::new();
     inst.intern(Instrument::with_defaults(InstrumentId::equity("SPY")));
     let mut cfg = EngineConfig::new(VenueCapabilities::permissive(), Money(dec!(10000)));
     cfg.seed = SEED;
     let mut e = Engine::new(cfg, inst);
-    e.add_strategy(Box::new(Pinger { sent: 0, max, qty }))
-        .unwrap();
+    e.add_strategy(Box::new(Pinger {
+        sent: 0,
+        max,
+        qty,
+        saves,
+        declines: declines.into(),
+    }))
+    .unwrap();
     e
 }
 
@@ -259,7 +300,8 @@ async fn session_with(
             .filter_map(|r| match r {
                 journal::Record::Start { ts, .. }
                 | journal::Record::In { ts, .. }
-                | journal::Record::Stop { ts } => Some(*ts),
+                | journal::Record::Stop { ts }
+                | journal::Record::Checkpoint { ts, .. } => Some(*ts),
                 journal::Record::Out { .. } => None,
             })
             .max()
@@ -802,4 +844,285 @@ async fn automatic_halts_let_closes_out_and_the_kill_switch_does_not() {
             assert!(records.iter().any(|r| matches!(r, journal::Record::In { input: journal::Input::AutoHalt(w), .. } if w.starts_with("watchdog"))));
         }
     }
+}
+
+fn checkpoint_at(records: &[journal::Record]) -> Vec<usize> {
+    records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| matches!(r, journal::Record::Checkpoint { .. }))
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn inputs_in(records: &[journal::Record]) -> u64 {
+    records
+        .iter()
+        .filter(|r| matches!(r, journal::Record::In { .. }))
+        .count() as u64
+}
+
+/// The runtime's own notes (strategy `None`), from the tests that ask.
+static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+fn note(
+    _: Timestamp,
+    s: Option<stratwright_core::StrategyId>,
+    l: stratwright_core::LogLevel,
+    m: &str,
+) {
+    if s.is_none() {
+        NOTES.lock().unwrap().push(format!("{l:?} {m}"));
+    }
+}
+
+fn noted(what: &str) -> bool {
+    NOTES.lock().unwrap().iter().any(|n| n == what)
+}
+
+/// Cuts the journal before its last `Stop`: the session never ended.
+fn crash_before_stop(path: &Path) {
+    let records = journal::read(path).unwrap();
+    let stop = records
+        .iter()
+        .rposition(|r| matches!(r, journal::Record::Stop { .. }))
+        .unwrap();
+    let text = std::fs::read_to_string(path).unwrap();
+    let mut kept = text.lines().take(stop).collect::<Vec<_>>().join("\n");
+    kept.push('\n');
+    std::fs::write(path, kept).unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn checkpoints_are_journaled_on_schedule_and_at_a_clean_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    let every = Duration::from_secs(2);
+    let s = session(
+        &path,
+        saving(100, dec!(1)),
+        vec![],
+        |c| c.checkpoint_every = Some(every),
+        |_| {},
+        9,
+    )
+    .await;
+    let records = journal::read(&path).unwrap();
+    let at = checkpoint_at(&records);
+    assert_eq!(at.len() as u64, s.summary.checkpoints);
+    assert!(
+        (4..=6).contains(&at.len()),
+        "{} checkpoints in 9 s",
+        at.len()
+    );
+    assert_eq!(*at.last().unwrap(), records.len() - 1, "the last record");
+    assert!(matches!(
+        records[..records.len() - 1]
+            .iter()
+            .rev()
+            .find(|r| !matches!(r, journal::Record::Out { .. })),
+        Some(journal::Record::Stop { .. })
+    ));
+    let stamps: Vec<Timestamp> = at
+        .iter()
+        .map(|&i| match &records[i] {
+            journal::Record::Checkpoint { ts, .. } => *ts,
+            _ => unreachable!(),
+        })
+        .collect();
+    for w in stamps[..stamps.len() - 1].windows(2) {
+        assert!(w[1].since(w[0]).unwrap() >= every, "{w:?}");
+    }
+
+    let mut fresh = saving(100, dec!(1));
+    let rep = journal::replay(&mut fresh, SEED, &records).unwrap();
+    assert_eq!(rep.first_mismatch, None);
+    assert_eq!(rep.checkpoints, at.len() as u64);
+    assert_eq!(rep.checkpoint_mismatch, None, "each the replayed state");
+    let end = fresh.snapshot();
+    assert_eq!(end, s.summary.final_engine.snapshot());
+    for &i in &at {
+        let mut e = saving(100, dec!(1));
+        let r = journal::replay_from(&mut e, SEED, &records, i).unwrap();
+        assert_eq!(
+            (r.first_mismatch, r.checkpoint_mismatch),
+            (None, None),
+            "from {i}"
+        );
+        assert_eq!(e.snapshot(), end, "from {i}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_checkpoints_without_saved_state_or_when_turned_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.jsonl");
+    let s = session(
+        &a,
+        engine(100, dec!(1)),
+        vec![],
+        |c| c.checkpoint_every = Some(Duration::from_secs(1)),
+        |_| {},
+        4,
+    )
+    .await;
+    assert_eq!(s.summary.checkpoints, 0);
+    assert!(checkpoint_at(&journal::read(&a).unwrap()).is_empty());
+    let b = dir.path().join("b.jsonl");
+    let s = session(
+        &b,
+        saving(100, dec!(1)),
+        vec![],
+        |c| c.checkpoint_every = None,
+        |_| {},
+        4,
+    )
+    .await;
+    assert_eq!(s.summary.checkpoints, 0);
+    assert!(checkpoint_at(&journal::read(&b).unwrap()).is_empty());
+    // The default: every 15 minutes, so none in 4 s but the stop's.
+    let c = dir.path().join("c.jsonl");
+    let s = session(&c, saving(100, dec!(1)), vec![], |_| {}, |_| {}, 4).await;
+    assert_eq!(s.summary.checkpoints, 1);
+    assert_eq!(
+        LiveConfig::new(SEED, c.clone()).checkpoint_every,
+        Some(Duration::from_secs(900))
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_restores_the_latest_checkpoint_and_replays_only_what_follows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    let every = |c: &mut LiveConfig| {
+        c.checkpoint_every = Some(Duration::from_secs(2));
+        c.log = Some(note);
+    };
+    session(&path, saving(100, dec!(1)), vec![], every, |_| {}, 7).await;
+    crash_before_stop(&path);
+    let kept = journal::read(&path).unwrap();
+    let kept_text = std::fs::read_to_string(&path).unwrap();
+    let last = *checkpoint_at(&kept).last().unwrap();
+    let after = inputs_in(&kept[last..]);
+    assert!(after > 0 && after < inputs_in(&kept), "{after}");
+    let sent_before = kept
+        .iter()
+        .filter(|r| matches!(r, journal::Record::Out { cmds } if journal::touches_orders(cmds)))
+        .count();
+
+    let s = session(&path, saving(100, dec!(1)), vec![], every, |_| {}, 3).await;
+    assert!(s.summary.resumed);
+    assert_eq!(s.summary.restored_from, Some(last));
+    assert_eq!(s.summary.replayed_inputs, after);
+    assert_eq!(s.summary.checkpoint_skipped, None);
+    assert!(noted(&format!(
+        "Info restored the checkpoint at journal record {last}, then replayed {after} inputs"
+    )));
+    // The strategy carried on from its saved count, exactly as after a
+    // replay of the whole journal (the same journal, its checkpoints
+    // taken out).
+    let e = &s.summary.final_engine;
+    let sent = s.venue.book.lock().unwrap().submits;
+    assert!(sent > 0);
+    let filled = statuses(e)
+        .iter()
+        .filter(|s| **s == OrderStatus::Filled)
+        .count();
+    assert_eq!(filled, sent_before + sent);
+    assert_eq!(e.ledger().qty(SPY), Qty(Decimal::from(filled)));
+    let plain = dir.path().join("plain.jsonl");
+    let text: Vec<String> = kept_text
+        .lines()
+        .filter(|l| !l.starts_with(r#"{"r":"checkpoint""#))
+        .map(str::to_owned)
+        .collect();
+    std::fs::write(&plain, text.join("\n") + "\n").unwrap();
+    let p = session(&plain, saving(100, dec!(1)), vec![], every, |_| {}, 3).await;
+    assert!(p.summary.resumed);
+    assert_eq!(p.summary.restored_from, None);
+    assert_eq!(p.summary.replayed_inputs, inputs_in(&kept));
+    assert_eq!(p.venue.book.lock().unwrap().submits, sent);
+    assert_eq!(p.summary.final_engine.snapshot(), e.snapshot());
+    // And the whole journal still replays, to the same state.
+    let mut fresh = saving(100, dec!(1));
+    let rep = journal::replay(&mut fresh, SEED, &journal::read(&path).unwrap()).unwrap();
+    assert_eq!((rep.first_mismatch, rep.checkpoint_mismatch), (None, None));
+    assert_eq!(fresh.snapshot(), e.snapshot());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_replays_the_whole_journal_when_the_latest_checkpoint_is_damaged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    let every = |c: &mut LiveConfig| {
+        c.checkpoint_every = Some(Duration::from_secs(2));
+        c.log = Some(note);
+    };
+    session(&path, saving(100, dec!(1)), vec![], every, |_| {}, 7).await;
+    crash_before_stop(&path);
+    let kept = journal::read(&path).unwrap();
+    let last = *checkpoint_at(&kept).last().unwrap();
+    // Its hash damaged: it is no longer the hash of the state the
+    // session had there.
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+    let at = lines[last].find(r#""hash":""#).unwrap() + 8;
+    lines[last].replace_range(at..at + 64, &"0".repeat(64));
+    std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+
+    let s = session(&path, saving(100, dec!(1)), vec![], every, |_| {}, 3).await;
+    assert!(s.summary.resumed);
+    assert_eq!(s.summary.restored_from, None);
+    let why = format!("record {last}: its state does not match its hash");
+    assert_eq!(s.summary.checkpoint_skipped.as_deref(), Some(why.as_str()));
+    assert_eq!(s.summary.replayed_inputs, inputs_in(&kept));
+    assert!(noted(&format!(
+        "Warn checkpoint at journal record {last} not used ({why}): replayed the whole journal"
+    )));
+    assert!(noted(&format!(
+        "Warn checkpoint at journal record {last}: the replay does not rebuild the state it recorded"
+    )));
+    let mut fresh = saving(100, dec!(1));
+    let rep = journal::replay(&mut fresh, SEED, &journal::read(&path).unwrap()).unwrap();
+    assert_eq!(rep.first_mismatch, None);
+    assert_eq!(rep.checkpoint_mismatch, Some(last));
+    assert_eq!(fresh.snapshot(), s.summary.final_engine.snapshot());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_declined_checkpoint_is_asked_for_again_at_the_next_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    let every = Duration::from_secs(2);
+    // Busy the first three times it is asked: inputs come every 250 ms,
+    // so it saves well before the next window.
+    let s = session(
+        &path,
+        declining(100, dec!(1), 3),
+        vec![],
+        |c| c.checkpoint_every = Some(every),
+        |_| {},
+        9,
+    )
+    .await;
+    let records = journal::read(&path).unwrap();
+    let journal::Record::Start { ts: start, .. } = records[0] else {
+        panic!("{:?}", records[0]);
+    };
+    let first = records
+        .iter()
+        .find_map(|r| match r {
+            journal::Record::Checkpoint { ts, .. } => Some(*ts),
+            _ => None,
+        })
+        .unwrap();
+    let after = first.since(start).unwrap();
+    assert!(
+        after >= every && after < every + Duration::from_secs(1),
+        "first checkpoint {after:?} after the start"
+    );
+    assert!(s.summary.checkpoints >= 4, "{}", s.summary.checkpoints);
+    let mut fresh = saving(100, dec!(1));
+    let rep = journal::replay(&mut fresh, SEED, &records).unwrap();
+    assert_eq!((rep.first_mismatch, rep.checkpoint_mismatch), (None, None));
 }

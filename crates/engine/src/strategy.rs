@@ -32,12 +32,29 @@ pub trait Strategy: Send {
 
     fn on_stop(&mut self, _ctx: &mut Ctx<'_>) {}
 
-    /// Strategy-private state to persist (latches the broker cannot hold),
-    /// as JSON. Persistence arrives with the journal in phase 4.
+    /// Everything this strategy needs to carry on as if it had never
+    /// stopped (counters, latches, indicator windows, anything it decides
+    /// on), as text, JSON for instance. The engine's own state (orders,
+    /// positions, timers, subscriptions) is saved with it, so leave that
+    /// out.
+    ///
+    /// It goes into [`Engine::snapshot`](crate::Engine::snapshot), which
+    /// the live runtime journals as checkpoints: a restart restores the
+    /// latest and replays only what followed it. `None`, the default, means
+    /// the strategy cannot be restored, so no checkpoints are written and a
+    /// restart replays the whole journal.
+    ///
+    /// The same state must always give the same text: replays compare
+    /// checkpoints by hash, and `load` of `save`'s text must lead `save`
+    /// back to that text.
     fn save(&self) -> Option<String> {
         None
     }
 
+    /// Takes back what [`save`](Self::save) returned, on a freshly built
+    /// strategy, when an engine is restored. After a mid-session restore
+    /// `on_start` is not called again: the strategy goes on from the next
+    /// event.
     fn load(&mut self, _state: &str) {}
 }
 
