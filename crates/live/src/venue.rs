@@ -85,6 +85,13 @@ pub trait Venue: Send + Sync + 'static {
         cid: ClientOrderId,
     ) -> impl Future<Output = Result<Option<OrderState>, VenueError>> + Send;
 
+    /// Look for account activity the venue books without streaming it
+    /// (option expiries, assignments, exercises) now, rather than at the
+    /// next poll: the reconciler holds a position mismatch such activity
+    /// may explain. Its events arrive as reports. A venue that streams
+    /// everything ignores it.
+    fn poll_activity(&self) {}
+
     /// The account an adoption is planned from ([`crate::adopt`]): this
     /// venue's own, except a dry run's, which reads the real one.
     fn adoption_account(&self) -> impl Future<Output = DataPayload> + Send {

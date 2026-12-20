@@ -62,6 +62,12 @@ pub struct LiveConfig {
     pub stale_after: Option<Duration>,
     /// How often to compare the engine with the venue's account.
     pub reconcile_every: Option<Duration>,
+    /// How long a position mismatch on an option, or on the shares of an
+    /// underlying the engine holds options on, may last before it halts
+    /// (see [`crate::recon`]): venues book expiries and assignments before
+    /// they report them. Meanwhile the venue is asked for its account
+    /// activity at each reconciliation.
+    pub reconcile_grace: Duration,
     /// Journal a checkpoint (the engine's whole state) once this much
     /// engine time has passed since the last, at the next input, and at a
     /// clean stop; a restart then replays only what follows the latest.
@@ -90,6 +96,7 @@ impl LiveConfig {
             data_timeout: Duration::from_secs(15),
             stale_after: Some(Duration::from_secs(300)),
             reconcile_every: Some(Duration::from_secs(60)),
+            reconcile_grace: Duration::from_secs(300),
             checkpoint_every: Some(Duration::from_secs(15 * 60)),
             adopt: Vec::new(),
             log: None,
@@ -784,6 +791,7 @@ pub async fn run<V: Venue>(
             }
         })
     });
+    let grace = cfg.reconcile_grace;
     let mut core = Core {
         engine,
         journal,
@@ -796,7 +804,7 @@ pub async fn run<V: Venue>(
         commands: 0,
         day: None,
         last_loss_check: i64::MIN,
-        recon: Reconciler::default(),
+        recon: Reconciler::with_grace(grace),
         feeds: BTreeMap::new(),
         open_since: None,
         last_checkpoint: Timestamp::MIN,
@@ -915,7 +923,10 @@ pub async fn run<V: Venue>(
                 Some(Control::Halt(why)) => core.halt(&clock, why)?,
                 Some(Control::AutoHalt(why)) => core.halt_automatic(&clock, why)?,
                 Some(Control::Reconcile(snap)) => {
-                    let out = core.recon.check(&core.engine, &snap);
+                    let out = core.recon.check(&core.engine, &snap, clock.now());
+                    if out.poll_activity {
+                        core.venue.poll_activity();
+                    }
                     for cid in out.resync {
                         let why = pending_of(&core.engine, cid);
                         let _ = core.exec.send(ExecMsg::Resync(cid, why));

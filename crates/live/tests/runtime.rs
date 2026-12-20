@@ -106,6 +106,8 @@ struct Book {
     account_asks: usize,
     /// It never answers an `Account` request.
     account_hangs: bool,
+    /// Times it was asked to look for account activity.
+    activity_polls: usize,
     script: VecDeque<Mode>,
     /// cid → (qty, filled)
     orders: BTreeMap<ClientOrderId, (Decimal, bool)>,
@@ -135,6 +137,10 @@ impl MockVenue {
 }
 
 impl Venue for MockVenue {
+    fn poll_activity(&self) {
+        self.book.lock().unwrap().activity_polls += 1;
+    }
+
     async fn execute(&self, cmd: &Command) -> Result<(), VenueError> {
         if let Command::Subscribe { .. } = cmd {
             self.book.lock().unwrap().subscribes += 1;
@@ -1832,5 +1838,58 @@ async fn a_venue_that_cannot_take_the_books_refuses_the_start() {
         std::fs::read(&path).unwrap(),
         before,
         "the journal as it was"
+    );
+}
+
+/// The adopted put is not in the venue's snapshot (this one lists SPY
+/// only), nor are the adopted shares (it counts only its own fills): as if
+/// both had been assigned or expired overnight, before the activity was
+/// reported. Within the grace window the session goes on, asking the venue
+/// for its activity at each reconciliation; past it, it halts.
+#[tokio::test(start_paused = true)]
+async fn an_option_mismatch_is_graced_while_the_venue_is_asked_for_its_activity() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    let (s, venue) = run_session(
+        &path,
+        saving(3, dec!(1)),
+        holding(),
+        |c| {
+            adopt_rules(c);
+            c.reconcile_every = Some(Duration::from_secs(1));
+        },
+        |_| {},
+        6,
+        u64::MAX,
+    )
+    .await;
+    let s = s.unwrap();
+    assert_eq!(s.halted, None);
+    assert_eq!(s.reconcile.mismatches, 0);
+    assert!(s.reconcile.graced >= 8, "{:?}", s.reconcile);
+    let polls = venue.book.lock().unwrap().activity_polls;
+    assert!(polls >= 4, "{polls}");
+
+    // Two seconds of grace: halted.
+    let path = dir.path().join("k.jsonl");
+    let (s, _) = run_session(
+        &path,
+        saving(3, dec!(1)),
+        holding(),
+        |c| {
+            adopt_rules(c);
+            c.reconcile_every = Some(Duration::from_secs(1));
+            c.reconcile_grace = Duration::from_secs(2);
+        },
+        |_| {},
+        6,
+        u64::MAX,
+    )
+    .await;
+    let why = s.unwrap().halted.expect("halted");
+    assert!(why.starts_with("reconcile: SPY: engine 1"), "{why}");
+    assert!(
+        why.contains("SPY270115P00500000: engine -1, venue 0"),
+        "{why}"
     );
 }

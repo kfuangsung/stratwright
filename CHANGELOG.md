@@ -9,6 +9,18 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **Reconciler grace for option activity** (`LiveConfig::reconcile_grace`,
+  default 5 minutes). Venues book option expiries, assignments and
+  exercises overnight, so positions change before the activity is
+  reported. A position mismatch on an option, or on the shares of an
+  underlying the engine holds options on, now halts only once it has
+  lasted the grace window, as well as the usual two runs. Until then,
+  every reconciliation asks the venue to look for account activity at
+  once (`Venue::poll_activity`, which is a no-op by default). Alpaca's
+  10-minute option-activity poll wakes early, and its expiry and
+  assignment events arrive as usual. Other mismatches halt as before.
+  `Counts::graced` counts mismatches held back.
+  `AlpacaVenue::spawn_option_activities` starts that poll alone.
 - **Venue quotes in dry runs** (`DryRun::spawn_venue_quotes`), the live
   twin of `DataProvider::venue_quotes`. Every 5 s, `paper --dry-run`
   asks the real venue for quotes for the symbols its in-process venue
