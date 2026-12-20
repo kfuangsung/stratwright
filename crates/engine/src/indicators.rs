@@ -267,6 +267,25 @@ mod tests {
         e.update(2.0);
         assert_eq!(e.update(3.0), Some(2.0), "seeded with the SMA");
         assert_eq!(e.update(4.0), Some(3.0), "2 + 0.5 × (4 − 2)");
+        assert_eq!(e.value(), Some(3.0));
+        assert_eq!(Ema::new(3).value(), None);
+    }
+
+    #[test]
+    fn rsi_seeds_with_simple_averages_then_smooths_wilder_style() {
+        let mut r = Rsi::new(2);
+        assert_eq!(r.update(10.0), None, "primes");
+        assert_eq!(r.update(11.0), None, "one change of two");
+        // Gains 1, 0 and losses 0, 0.5: averages 0.5 and 0.25.
+        let v = r.update(10.5).unwrap();
+        assert!(close(v, 100.0 - 100.0 / 3.0), "{v}");
+        // (0.5 × 1 + 1.5) / 2 = 1, (0.25 × 1 + 0) / 2 = 0.125.
+        let v = r.update(12.0).unwrap();
+        assert!(close(v, 100.0 - 100.0 / 9.0), "{v}");
+        // (1 + 0) / 2 = 0.5, (0.125 + 1) / 2 = 0.5625.
+        let v = r.update(11.0).unwrap();
+        assert!(close(v, 100.0 - 100.0 / (1.0 + 0.5 / 0.5625)), "{v}");
+        assert_eq!(r.value(), Some(v));
     }
 
     #[test]

@@ -22,8 +22,8 @@ use tokio::sync::mpsc;
 
 const P600: &str = "SPY270115P00600000";
 
-/// Activity requests seen; from the second on, the put has expired.
-type Shared = Arc<Mutex<usize>>;
+/// Each activity request's query; from the second on, the put has expired.
+type Shared = Arc<Mutex<Vec<String>>>;
 
 async fn handler(State(m): State<Shared>, uri: Uri) -> Response {
     let ok = |v| (StatusCode::OK, axum::Json(v)).into_response();
@@ -45,8 +45,13 @@ async fn handler(State(m): State<Shared>, uri: Uri) -> Response {
     }
     let n = {
         let mut m = m.lock().unwrap();
-        *m += 1;
-        *m
+        m.push(
+            uri.query()
+                .unwrap_or("")
+                .replace("%2C", ",")
+                .replace("%3A", ":"),
+        );
+        m.len()
     };
     let acts = if n == 1 {
         json!([])
@@ -97,7 +102,7 @@ async fn the_activity_poll_runs_early_when_asked_and_reports_what_it_finds() {
         let asked = asked.clone();
         async move {
             for _ in 0..200 {
-                if *asked.lock().unwrap() >= n {
+                if asked.lock().unwrap().len() >= n {
                     return true;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -109,7 +114,27 @@ async fn the_activity_poll_runs_early_when_asked_and_reports_what_it_finds() {
     let task = v.spawn_option_activities();
     assert!(wait_for(1).await, "polled at once");
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(*asked.lock().unwrap(), 1, "then not for 10 minutes");
+    assert_eq!(asked.lock().unwrap().len(), 1, "then not for 10 minutes");
+    // Option expiries, assignments and exercises of the last week, in
+    // pages of 100.
+    let q = asked.lock().unwrap()[0].clone();
+    let param = |k: &str| {
+        q.split('&')
+            .find_map(|kv| kv.strip_prefix(&format!("{k}=")[..]))
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        param("activity_types").as_deref(),
+        Some("OPEXP,OPASN,OPEXC"),
+        "{q}"
+    );
+    assert_eq!(param("page_size").as_deref(), Some("100"), "{q}");
+    let after: jiff::Timestamp = param("after").expect("after").parse().unwrap();
+    let week_ago = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(7 * 24);
+    assert!(
+        (week_ago - after).abs() < jiff::SignedDuration::from_secs(60),
+        "{q}"
+    );
     assert!(rx.try_recv().is_err(), "nothing to report yet");
 
     v.poll_activity();

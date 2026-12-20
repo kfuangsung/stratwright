@@ -202,6 +202,7 @@ mod tests {
         assert_eq!(c.mark(s), None);
         c.on_bar(Timestamp::EPOCH, bar(1, 10.0));
         assert_eq!(c.mark(s), Some(10.0));
+        assert!(c.last_trade(s).is_none());
         c.on_trade(
             Trade {
                 sym: s,
@@ -211,6 +212,10 @@ mod tests {
             Timestamp::EPOCH,
         );
         assert_eq!(c.mark(s), Some(11.0));
+        assert_eq!(
+            c.last_trade(s).map(|t| (t.price, t.size)),
+            Some((11.0, 1.0))
+        );
         c.on_quote(
             Quote {
                 sym: s,

@@ -25,8 +25,10 @@ const BTC: SymbolId = SymbolId(1);
 
 /// Each bars request: its path, and its `adjustment` parameter if any.
 type Asked = Arc<Mutex<Vec<(String, Option<String>)>>>;
+/// Each bars request: its path and its whole query, decoded.
+type Queries = Arc<Mutex<Vec<(String, String)>>>;
 
-async fn handler(State(asked): State<Asked>, uri: Uri) -> Response {
+async fn handler(State((asked, queries)): State<(Asked, Queries)>, uri: Uri) -> Response {
     let ok = |v: Value| (StatusCode::OK, axum::Json(v)).into_response();
     let path = uri.path().to_owned();
     if path == "/v2/account" {
@@ -47,6 +49,12 @@ async fn handler(State(asked): State<Asked>, uri: Uri) -> Response {
             .find_map(|kv| kv.strip_prefix(&format!("{k}=")[..]))
             .map(|v| v.replace("%2F", "/"))
     };
+    queries.lock().unwrap().push((
+        path.clone(),
+        q.replace("%2F", "/")
+            .replace("%3A", ":")
+            .replace("%2C", ","),
+    ));
     asked.lock().unwrap().push((path, param("adjustment")));
     let sym = param("symbols").unwrap_or_default();
     ok(json!({
@@ -57,8 +65,15 @@ async fn handler(State(asked): State<Asked>, uri: Uri) -> Response {
 }
 
 async fn venue(config: Option<Adjustment>) -> (Arc<AlpacaVenue>, Asked) {
-    let asked: Asked = Arc::default();
-    let app = Router::new().fallback(handler).with_state(asked.clone());
+    let (v, asked, _) = venue_seen(config).await;
+    (v, asked)
+}
+
+async fn venue_seen(config: Option<Adjustment>) -> (Arc<AlpacaVenue>, Asked, Queries) {
+    let (asked, queries): (Asked, Queries) = Default::default();
+    let app = Router::new()
+        .fallback(handler)
+        .with_state((asked.clone(), queries.clone()));
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", l.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
@@ -99,7 +114,7 @@ async fn venue(config: Option<Adjustment>) -> (Arc<AlpacaVenue>, Asked) {
     )
     .await
     .unwrap();
-    (v, asked)
+    (v, asked, queries)
 }
 
 fn bars(sym: SymbolId, adjustment: Option<Adjustment>) -> DataRequest {
@@ -172,4 +187,29 @@ async fn crypto_bars_are_as_traded_whatever_is_asked() {
         assert!(asked[0].0.contains("/crypto/"), "{asked:?}");
         assert_eq!(asked[0].1, None, "no adjustment sent for crypto");
     }
+}
+
+/// A bars request asks for the span's timeframe, from one bar before the
+/// start (Alpaca labels a bar by its opening) to the end, on the
+/// configured stock feed; crypto from the US venue.
+#[tokio::test]
+async fn a_bars_request_asks_for_the_span_and_the_window() {
+    let (v, _, queries) = venue_seen(Some(Adjustment::Raw)).await;
+    closes(&v.answer(&bars(SPY, None)).await);
+    closes(&v.answer(&bars(BTC, None)).await);
+    let queries = queries.lock().unwrap().clone();
+    let has = |i: usize, kv: &str| {
+        let (path, q) = &queries[i];
+        assert!(q.split('&').any(|p| p == kv), "{path}?{q} lacks {kv}");
+    };
+    assert_eq!(queries.len(), 2);
+    for i in 0..2 {
+        has(i, "timeframe=1Hour");
+        has(i, "start=2026-12-17T23:00:00Z");
+        has(i, "end=2026-12-19T00:00:00Z");
+    }
+    has(0, "feed=iex");
+    has(0, "symbols=SPY");
+    has(1, "symbols=BTC/USD");
+    assert_eq!(queries[1].0, "/v1beta3/crypto/us/bars");
 }

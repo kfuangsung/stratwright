@@ -1410,7 +1410,8 @@ impl AlpacaVenue {
         }));
     }
 
-    /// US equity session events from Alpaca's clock: PreOpen 30 minutes
+    /// US equity session events from Alpaca's clock (see [`nap`] and
+    /// [`session_open`]): PreOpen 30 minutes
     /// before the open, Open (with the scheduled open and close), Close.
     async fn sessions(self: Arc<Self>) {
         let mut announced_open = false;
@@ -1449,10 +1450,9 @@ impl AlpacaVenue {
                     // shut, if within a day before this close; else
                     // (started mid-session, or asleep through a session)
                     // today's calendar.
-                    let day = Duration::from_secs(86_400);
-                    let opens_at = match next_open {
-                        Some(o) if closes_at.since(o).is_some_and(|d| d < day) => Some(o),
-                        _ => self.todays_open(ts(c.timestamp)).await,
+                    let opens_at = match session_open(next_open, closes_at) {
+                        Some(o) => Some(o),
+                        None => self.todays_open(ts(c.timestamp)).await,
                     };
                     self.market.event(EventKind::Session(SessionEvent {
                         phase: SessionPhase::Open,
@@ -1461,11 +1461,11 @@ impl AlpacaVenue {
                     }));
                     announced_open = true;
                 }
-                if until(ts(c.next_close)) > Duration::from_secs(3600) {
-                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                let (sleep, due) = nap(until(ts(c.next_close)));
+                tokio::time::sleep(sleep).await;
+                if !due {
                     continue;
                 }
-                tokio::time::sleep(until(ts(c.next_close))).await;
                 self.market
                     .event(EventKind::Session(SessionEvent::new(SessionPhase::Close)));
                 announced_open = false;
@@ -1474,13 +1474,11 @@ impl AlpacaVenue {
                 let open = ts(c.next_open);
                 next_open = Some(open);
                 let pre = open.saturating_sub(Duration::from_secs(1800));
-                let wait = until(pre);
-                if wait > Duration::from_secs(3600) {
-                    // Re-read the clock hourly rather than trust one long sleep.
-                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                let (sleep, due) = nap(until(pre));
+                tokio::time::sleep(sleep).await;
+                if !due {
                     continue;
                 }
-                tokio::time::sleep(wait).await;
                 // Once per open, however often the clock is read around it.
                 if announced_pre != Some(open) {
                     self.market
@@ -1939,6 +1937,64 @@ impl Venue for AlpacaVenue {
             });
         }
         Ok(Some(s))
+    }
+}
+
+/// The longest the session loop sleeps before it reads Alpaca's clock
+/// again, rather than trust one long sleep.
+const CLOCK_REREAD: Duration = Duration::from_secs(3600);
+
+/// The session loop's next sleep toward an event `until` away: all of it,
+/// and the event is then due (`true`); or, when that is longer than
+/// [`CLOCK_REREAD`], that long, then the clock again (`false`).
+fn nap(until: Duration) -> (Duration, bool) {
+    if until > CLOCK_REREAD {
+        (CLOCK_REREAD, false)
+    } else {
+        (until, true)
+    }
+}
+
+/// This session's open, when it is announced with the session's close: the
+/// open the clock gave while the market was shut, if it is less than a day
+/// before `closes_at`. Else `None`: the process started mid-session, or
+/// slept through a session, and the calendar is asked.
+fn session_open(next_open: Option<Timestamp>, closes_at: Timestamp) -> Option<Timestamp> {
+    next_open.filter(|o| {
+        closes_at
+            .since(*o)
+            .is_some_and(|d| d < Duration::from_secs(86_400))
+    })
+}
+
+#[cfg(test)]
+mod session_loop_tests {
+    use super::*;
+
+    #[test]
+    fn the_session_loop_sleeps_to_an_event_at_most_an_hour_at_a_time() {
+        let s = Duration::from_secs;
+        assert_eq!(nap(s(0)), (s(0), true));
+        assert_eq!(nap(s(10)), (s(10), true));
+        assert_eq!(nap(s(3600)), (s(3600), true), "an hour exactly: due");
+        assert_eq!(nap(s(3600) + Duration::from_nanos(1)), (s(3600), false));
+        assert_eq!(nap(s(86_400)), (s(3600), false));
+    }
+
+    #[test]
+    fn a_sessions_open_is_the_one_given_less_than_a_day_before_its_close() {
+        let close = Timestamp::from_secs(1_800_000_000);
+        let before = |secs: u64| Some(close.saturating_sub(Duration::from_secs(secs)));
+        let open = before(6 * 3600 + 1800);
+        assert_eq!(session_open(open, close), open);
+        assert_eq!(session_open(before(86_400), close), None, "a day: stale");
+        let just = close
+            .saturating_sub(Duration::from_secs(86_400))
+            .saturating_add(Duration::from_nanos(1));
+        assert_eq!(session_open(Some(just), close), Some(just));
+        assert_eq!(session_open(None, close), None);
+        let after = close.saturating_add(Duration::from_secs(60));
+        assert_eq!(session_open(Some(after), close), None, "after the close");
     }
 }
 
