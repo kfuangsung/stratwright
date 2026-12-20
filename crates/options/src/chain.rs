@@ -169,6 +169,71 @@ mod tests {
         assert_eq!(utc(date(2025, 11, 2)), "2025-11-02T21:00:00Z", "DST ends");
         assert_eq!(utc(date(2024, 3, 10)), "2024-03-10T20:00:00Z");
         assert_eq!(utc(date(2024, 11, 1)), "2024-11-01T20:00:00Z");
+        // The day before each change, in years whose month starts on a
+        // Saturday (2025), a Friday (2024) and a Sunday (2026).
+        for (d, h) in [
+            (date(2025, 3, 8), 21),
+            (date(2025, 11, 1), 20),
+            (date(2024, 3, 9), 21),
+            (date(2024, 3, 10), 20),
+            (date(2024, 11, 2), 20),
+            (date(2024, 11, 3), 21),
+            (date(2026, 3, 7), 21),
+            (date(2026, 3, 8), 20),
+            (date(2026, 10, 31), 20),
+            (date(2026, 11, 1), 21),
+        ] {
+            assert_eq!(utc(d), format!("{d}T{h}:00:00Z"));
+        }
+    }
+
+    #[test]
+    fn time_to_expiry_is_in_365_day_years_to_the_close() {
+        let exp = date(2027, 1, 15);
+        let close = us_close(exp);
+        let ago = |secs: i64| Timestamp::from_nanos(close.as_nanos() - secs * 1_000_000_000);
+        assert_eq!(time_to_expiry(ago(365 * 86_400), exp), 1.0);
+        assert_eq!(time_to_expiry(ago(36_500 * 864), exp), 1.0);
+        assert_eq!(time_to_expiry(ago(0), exp), 0.0);
+        assert_eq!(time_to_expiry(ago(-60), exp), 0.0, "after the close");
+    }
+
+    #[test]
+    fn spreads_expiries_and_fridays() {
+        let now = Timestamp::from_secs(1_736_172_000); // 2025-01-06T14:00Z
+        let m = Inputs {
+            spot: 100.0,
+            now,
+            rate: 0.04,
+            div: 0.0,
+        };
+        let (e10, e24, e38) = (date(2025, 1, 16), date(2025, 1, 30), date(2025, 2, 13));
+        let rows = annotate(
+            &[
+                contract(Right::Put, 95, e10, 1.0, 1.5),
+                contract(Right::Put, 95, e24, 2.0, 2.0),
+                contract(Right::Put, 95, e38, 3.0, 2.9),
+            ],
+            m,
+        );
+        assert_eq!(rows.iter().map(|r| r.dte).collect::<Vec<_>>(), [10, 24, 38]);
+        assert_eq!((rows[0].mid, rows[0].spread), (Some(1.25), Some(0.4)));
+        assert_eq!(
+            (rows[1].mid, rows[1].spread),
+            (Some(2.0), Some(0.0)),
+            "locked"
+        );
+        assert_eq!((rows[2].mid, rows[2].spread), (None, None), "crossed");
+        assert_eq!(nearest_expiry(&rows, 30), Some(e24));
+        assert_eq!(
+            nearest_expiry(&rows, 31),
+            Some(e24),
+            "a tie goes to the earlier row"
+        );
+        assert_eq!(nearest_expiry(&rows, 36), Some(e38));
+        assert_eq!(nearest_expiry(&rows, 0), Some(e10));
+        assert_eq!(nearest_expiry(&[], 30), None);
+        assert!(!is_friday(e10), "a Thursday");
     }
 
     #[test]

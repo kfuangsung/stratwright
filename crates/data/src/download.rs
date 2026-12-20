@@ -139,7 +139,8 @@ mod tests {
     use super::*;
     use crate::{BarRow, QuoteRow, SessionDay, TradeRow};
 
-    /// Two bars a day at 14:31 and 14:32 UTC, every day.
+    /// Two bars a day at 14:31 and 14:32 UTC, every day; a quote and a
+    /// trade at the start of each request.
     #[derive(Default)]
     struct Fake {
         calls: usize,
@@ -176,19 +177,30 @@ mod tests {
         fn quotes(
             &mut self,
             _: &str,
-            _: Timestamp,
+            from: Timestamp,
             _: Timestamp,
         ) -> Result<Vec<QuoteRow>, DataError> {
             self.calls += 1;
-            Ok(vec![])
+            Ok(vec![QuoteRow {
+                ts: from,
+                bid: 1.0,
+                ask: 1.1,
+                bid_size: 1.0,
+                ask_size: 1.0,
+            }])
         }
         fn trades(
             &mut self,
             _: &str,
-            _: Timestamp,
+            from: Timestamp,
             _: Timestamp,
         ) -> Result<Vec<TradeRow>, DataError> {
-            Ok(vec![])
+            self.calls += 1;
+            Ok(vec![TradeRow {
+                ts: from,
+                price: 1.0,
+                size: 1.0,
+            }])
         }
         fn calendar(&mut self, _: Date, _: Date) -> Result<Vec<SessionDay>, DataError> {
             Ok(vec![])
@@ -309,14 +321,23 @@ mod tests {
             end: "2024-01-11".parse().unwrap(),
             bars: Some((60, Adjustment::Raw)),
             quotes: true,
-            trades: false,
+            trades: true,
             complete_before: "2024-01-09".parse().unwrap(),
             bar_chunk_days: 5,
         };
         let mut src = Fake::default();
         let st = download(&store, &mut src, &plan, |_| {}).unwrap();
-        // 8 complete days: bars in 2 chunks, quotes 1 request per day.
-        assert_eq!((st.requests, st.days_written, st.rows), (2 + 8, 16, 16));
+        // 8 complete days: bars in 2 chunks, quotes and trades 1 request
+        // per day; 2 bars, a quote and a trade a day.
+        assert_eq!(
+            st,
+            Stats {
+                requests: 2 + 8 + 8,
+                days_written: 24,
+                days_cached: 0,
+                rows: 32,
+            }
+        );
         let kind = Kind::Bars {
             span_secs: 60,
             adjustment: Adjustment::Raw,
@@ -326,6 +347,15 @@ mod tests {
         // Second run: everything cached, no requests.
         let before = src.calls;
         let st = download(&store, &mut src, &plan, |_| {}).unwrap();
-        assert_eq!((src.calls, st.days_cached), (before, 16));
+        assert_eq!(
+            (src.calls, st),
+            (
+                before,
+                Stats {
+                    days_cached: 24,
+                    ..Stats::default()
+                }
+            )
+        );
     }
 }

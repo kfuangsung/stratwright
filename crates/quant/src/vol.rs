@@ -235,6 +235,52 @@ mod tests {
     }
 
     #[test]
+    fn every_estimator_by_hand_over_a_three_bar_window() {
+        // Bars built from log prices, so every log ratio is a difference.
+        let e = |o: f64, h: f64, l: f64, c: f64| {
+            Ohlc::new(
+                100.0 * o.exp(),
+                100.0 * h.exp(),
+                100.0 * l.exp(),
+                100.0 * c.exp(),
+            )
+        };
+        let b = [
+            e(0.0, 0.02, -0.01, 0.01),
+            e(0.015, 0.04, 0.0, 0.03),
+            e(0.02, 0.05, 0.01, 0.045),
+            e(0.05, 0.06, 0.03, 0.035),
+        ];
+        let var = |v: Option<f64>| v.unwrap().powi(2);
+        let ln2 = std::f64::consts::LN_2;
+        // Returns 0.02, 0.015, -0.01: sample variance 31/120000.
+        let cc = var(close_to_close(&b, 3, 1.0));
+        assert!((cc - 31.0 / 120_000.0).abs() < 1e-15, "{cc}");
+        // Ranges 0.04, 0.04, 0.03 over the last three bars.
+        let pk = var(parkinson(&b, 3, 1.0));
+        assert!((pk - 0.0041 / (12.0 * ln2)).abs() < 1e-15, "{pk}");
+        // Open to close 0.015, 0.025, -0.015: squares sum to 0.001075.
+        let gk = var(garman_klass(&b, 3, 1.0));
+        let want = (0.5 * 0.0041 - (2.0 * ln2 - 1.0) * 0.001075) / 3.0;
+        assert!((gk - want).abs() < 1e-15, "{gk}");
+        // Rogers-Satchell terms 7e-4, 5e-4 and 3.5e-4.
+        let rs = var(rogers_satchell(&b, 3, 1.0));
+        assert!((rs - 31.0 / 60_000.0).abs() < 1e-15, "{rs}");
+        // Overnight 0.005, -0.01, 0.005 (variance 3/40000), open to close
+        // variance 13/30000, k = 0.34 / (1.34 + 4/2) = 17/167.
+        let yz = var(yang_zhang(&b, 3, 1.0));
+        assert!((yz - 11_687.0 / 20_040_000.0).abs() < 1e-15, "{yz}");
+        // Each needs its whole window; two returns are enough.
+        assert_eq!(close_to_close(&b[1..], 3, 1.0), None);
+        assert_eq!(yang_zhang(&b[1..], 3, 1.0), None);
+        assert!(close_to_close(&b, 2, 1.0).is_some() && yang_zhang(&b, 2, 1.0).is_some());
+        // A close outside the bar's range makes Garman-Klass negative: no
+        // answer rather than a NaN.
+        let odd = Ohlc::new(100.0, 100.0, 100.0, 110.0);
+        assert_eq!(garman_klass(&[odd], 1, 1.0), None);
+    }
+
+    #[test]
     fn annualisation_scales_with_sqrt_periods() {
         let b: Vec<Ohlc> = (0..30)
             .map(|i| {
