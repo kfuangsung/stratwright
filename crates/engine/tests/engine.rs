@@ -309,6 +309,127 @@ fn risk_gate_refuses_what_it_should() {
     assert!(gate(config(), off_tick, vec![]).unwrap().contains("tick"));
 }
 
+/// The band is measured from the far touch, one way: a limit may not reach
+/// more than 10% through it, and one at or inside it is never refused.
+#[test]
+fn the_price_band_is_measured_from_the_far_touch() {
+    let touch = || vec![quote(SPY, 99.0, 101.0)];
+    let sell = |px: Decimal| OrderIntent {
+        side: Side::Sell,
+        ..limit_buy(SPY, dec!(1), px)
+    };
+    let band = |r: Option<String>| r.map(|m| (m.contains("band"), m));
+    // Buys: up to the ask × 1.1.
+    assert_eq!(
+        gate(config(), limit_buy(SPY, dec!(1), dec!(111.1)), touch()),
+        None
+    );
+    let (hit, m) = band(gate(
+        config(),
+        limit_buy(SPY, dec!(1), dec!(111.11)),
+        touch(),
+    ))
+    .unwrap();
+    assert!(hit && m.contains("111.11") && m.contains("from 101"), "{m}");
+    // A bid far below the market reaches nothing.
+    assert_eq!(
+        gate(config(), limit_buy(SPY, dec!(1), dec!(50)), touch()),
+        None
+    );
+    // Sells: down to the bid × 0.9.
+    assert_eq!(gate(config(), sell(dec!(89.1)), touch()), None);
+    let (hit, m) = band(gate(config(), sell(dec!(89.09)), touch())).unwrap();
+    assert!(hit && m.contains("from 99"), "{m}");
+    assert_eq!(gate(config(), sell(dec!(150)), touch()), None);
+    // A wide market: the far touch is the reference, not the mid.
+    let wide = || vec![quote(SPY, 80.0, 120.0)];
+    assert_eq!(
+        gate(config(), limit_buy(SPY, dec!(1), dec!(131)), wide()),
+        None
+    );
+    assert_eq!(gate(config(), sell(dec!(73)), wide()), None);
+    // No two-sided quote: the mark (here the 100.00 bar) stands in.
+    let one_sided = || vec![quote(SPY, 0.0, 101.0)];
+    assert_eq!(
+        gate(config(), limit_buy(SPY, dec!(1), dec!(110)), one_sided()),
+        None
+    );
+    assert!(
+        band(gate(
+            config(),
+            limit_buy(SPY, dec!(1), dec!(110.01)),
+            one_sided()
+        ))
+        .unwrap()
+        .0
+    );
+    assert_eq!(
+        gate(config(), limit_buy(SPY, dec!(1), dec!(50)), one_sided()),
+        None
+    );
+    // No band: anything goes.
+    let mut off = config();
+    off.risk.price_band = None;
+    assert_eq!(gate(off, limit_buy(SPY, dec!(1), dec!(500)), touch()), None);
+}
+
+/// Stop prices keep the two-way band around the mark.
+#[test]
+fn stop_prices_stay_within_the_band_around_the_mark() {
+    let touch = || vec![quote(SPY, 99.0, 101.0)];
+    let stop = |side: Side, stop: Decimal, limit: Option<Decimal>| OrderIntent {
+        side,
+        kind: match limit {
+            None => OrderKind::Stop { stop: Price(stop) },
+            Some(l) => OrderKind::StopLimit {
+                stop: Price(stop),
+                limit: Price(l),
+            },
+        },
+        ..limit_buy(SPY, dec!(1), dec!(1))
+    };
+    // Mark: the 100.00 mid.
+    assert_eq!(
+        gate(config(), stop(Side::Buy, dec!(110), None), touch()),
+        None
+    );
+    let m = gate(config(), stop(Side::Buy, dec!(110.01), None), touch()).unwrap();
+    assert!(m.contains("band from 100"), "{m}");
+    assert!(
+        gate(config(), stop(Side::Sell, dec!(89.99), None), touch())
+            .is_some_and(|m| m.contains("band"))
+    );
+    assert_eq!(
+        gate(config(), stop(Side::Sell, dec!(90), None), touch()),
+        None
+    );
+    // A stop-limit's limit too, either way.
+    assert_eq!(
+        gate(
+            config(),
+            stop(Side::Buy, dec!(105), Some(dec!(109))),
+            touch()
+        ),
+        None
+    );
+    assert!(
+        gate(
+            config(),
+            stop(Side::Buy, dec!(105), Some(dec!(111))),
+            touch()
+        )
+        .is_some_and(|m| m.contains("band"))
+    );
+    assert!(
+        gate(
+            config(),
+            stop(Side::Buy, dec!(105), Some(dec!(89))),
+            touch()
+        )
+        .is_some_and(|m| m.contains("band"))
+    );
+}
+
 #[test]
 fn risk_gate_counts_open_orders_and_opposing_sides() {
     // A strategy that submits a buy then a sell on SPY on the first bar.

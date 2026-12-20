@@ -6,8 +6,8 @@ use std::fmt;
 
 use rust_decimal::Decimal;
 use stratwright_core::{
-    ClientOrderId, Instruments, Ledger, Money, OrderIntent, PositionIntent, Price, Qty, Side,
-    StrategyId, VenueCapabilities, Violation, capabilities, notional,
+    ClientOrderId, Instruments, Ledger, Money, OrderIntent, OrderKind, PositionIntent, Price, Qty,
+    Side, StrategyId, VenueCapabilities, Violation, capabilities, notional,
 };
 
 use crate::cache::{MarketCache, to_price};
@@ -24,8 +24,13 @@ pub struct RiskLimits {
     pub max_position_notional: Option<Money>,
     pub max_open_orders_per_strategy: Option<usize>,
     pub max_open_orders_total: Option<usize>,
-    /// A limit or stop price may sit at most this fraction away from the
-    /// current mark (0.10 = 10%). Skipped when there is no mark.
+    /// How far through the market an order's price may reach, as a
+    /// fraction (0.10 = 10%). A limit order is measured from the far touch:
+    /// a buy is refused only above the ask × (1 + band), a sell only below
+    /// the bid × (1 − band), so a limit at or inside the touch is never
+    /// refused. With no two-sided quote the mark stands in for the touch.
+    /// Stop and stop-limit prices may sit at most the band away from the
+    /// mark, either way. Skipped when there is no price to measure from.
     pub price_band: Option<Decimal>,
     /// Buys must be covered by cash left after open buy orders and
     /// `min_cash_buffer`.
@@ -111,9 +116,11 @@ pub enum RiskReject {
         open: usize,
         max: usize,
     },
+    /// `price` reaches more than the band beyond `reference`: the far
+    /// touch (else the mark) for a limit order, the mark for a stop.
     PriceBand {
         price: Price,
-        mark: Price,
+        reference: Price,
     },
     InsufficientCash {
         need: Money,
@@ -152,8 +159,8 @@ impl fmt::Display for RiskReject {
                 write!(f, "position notional {notional} would exceed {max}")
             }
             Self::TooManyOpenOrders { open, max } => write!(f, "{open} open orders, limit {max}"),
-            Self::PriceBand { price, mark } => {
-                write!(f, "price {price} is outside the band around {mark}")
+            Self::PriceBand { price, reference } => {
+                write!(f, "price {price} is outside the band from {reference}")
             }
             Self::InsufficientCash { need, available } => {
                 write!(f, "needs {need} cash, {available} available")
@@ -192,6 +199,45 @@ fn reference_price(o: &OrderIntent, cache: &MarketCache) -> Option<Price> {
         .limit()
         .or(o.kind.stop())
         .or_else(|| cache.touch(o.sym, o.side == Side::Buy).and_then(to_price))
+}
+
+/// The price band (see [`RiskLimits::price_band`]).
+fn price_band(o: &OrderIntent, band: Decimal, cache: &MarketCache) -> Result<(), RiskReject> {
+    match o.kind {
+        OrderKind::Market => Ok(()),
+        OrderKind::Limit { limit } => {
+            let buy = o.side == Side::Buy;
+            let Some(touch) = cache.touch(o.sym, buy).and_then(to_price) else {
+                return Ok(());
+            };
+            let through = if buy {
+                limit.0 > touch.0 * (Decimal::ONE + band)
+            } else {
+                limit.0 < touch.0 * (Decimal::ONE - band)
+            };
+            if through {
+                return Err(RiskReject::PriceBand {
+                    price: limit,
+                    reference: touch,
+                });
+            }
+            Ok(())
+        }
+        OrderKind::Stop { .. } | OrderKind::StopLimit { .. } => {
+            let Some(mark) = cache.mark(o.sym).and_then(to_price) else {
+                return Ok(());
+            };
+            for p in [o.kind.limit(), o.kind.stop()].into_iter().flatten() {
+                if (p.0 - mark.0).abs() > mark.0 * band {
+                    return Err(RiskReject::PriceBand {
+                        price: p,
+                        reference: mark,
+                    });
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 /// A close may only reduce the account's position: with every open order
@@ -318,14 +364,8 @@ pub(crate) fn check(input: &RiskInput<'_>, o: &OrderIntent) -> Result<(), RiskRe
         });
     }
 
-    if let Some(band) = limits.price_band
-        && let Some(mark) = cache.mark(o.sym).and_then(to_price)
-    {
-        for p in [o.kind.limit(), o.kind.stop()].into_iter().flatten() {
-            if (p.0 - mark.0).abs() > mark.0 * band {
-                return Err(RiskReject::PriceBand { price: p, mark });
-            }
-        }
+    if let Some(band) = limits.price_band {
+        price_band(o, band, cache)?;
     }
 
     // Open orders, excluding the one being replaced.

@@ -147,6 +147,13 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
   and more accurate. `bsm::price` no longer computes the Greeks.
 - Alpaca chain requests fetch 1,000 snapshots per page instead of 100: a
   1,700-contract chain went from 6.2 s to 2.8 s on paper.
+- **The price band is measured from the far touch.** A limit buy is
+  refused only above the ask × (1 + band), and a limit sell only below the
+  bid × (1 − band). A limit at or inside the touch is never refused, so a
+  passive order far from the market, or a fair price in a wide market, now
+  passes. With no two-sided quote, the mark stands in for the touch. Stop
+  and stop-limit prices keep the two-way band around the mark.
+  **Breaking:** `RiskReject::PriceBand`'s `mark` field is now `reference`.
 
 ### Fixed
 
