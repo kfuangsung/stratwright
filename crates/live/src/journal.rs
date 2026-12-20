@@ -16,8 +16,9 @@
 //! the engine it rebuilt.
 
 use std::{
+    borrow::Borrow,
     fs::{File, OpenOptions},
-    io::{self, BufRead, BufReader, BufWriter, Write},
+    io::{self, BufRead, BufReader, BufWriter, Seek, SeekFrom, Write},
     path::Path,
     sync::Arc,
 };
@@ -260,52 +261,103 @@ pub fn read(path: &Path) -> io::Result<Vec<Record>> {
 /// [`read`], plus the length in bytes of the part that holds whole
 /// records: where appending must resume.
 pub fn read_valid(path: &Path) -> io::Result<(Vec<Record>, u64)> {
-    let mut out = vec![];
-    let mut r = BufReader::new(File::open(path)?);
-    let mut buf = String::new();
-    let (mut n, mut good) = (0, 0u64);
-    loop {
-        buf.clear();
-        let len = r.read_line(&mut buf)?;
-        if len == 0 {
-            break;
-        }
-        n += 1;
-        let complete = buf.ends_with('\n');
-        match serde_json::from_str(buf.trim_end_matches('\n')) {
-            Ok(rec) if complete => {
-                out.push(rec);
-                good += len as u64;
+    let mut it = records(path)?;
+    let out = it
+        .by_ref()
+        .map(|r| r.map(|(_, rec)| rec))
+        .collect::<io::Result<_>>()?;
+    Ok((out, it.valid()))
+}
+
+/// A journal's records one at a time, as [`read`] reads them, each with the
+/// byte offset it begins at: memory for one record, however long the
+/// journal.
+pub fn records(path: &Path) -> io::Result<Records> {
+    records_at(path, 0, 0)
+}
+
+/// [`records`] from the record beginning at byte `offset`, record `index`.
+fn records_at(path: &Path, offset: u64, index: usize) -> io::Result<Records> {
+    let mut f = File::open(path)?;
+    f.seek(SeekFrom::Start(offset))?;
+    Ok(Records {
+        r: BufReader::new(f),
+        buf: String::new(),
+        lines: index,
+        valid: offset,
+        done: false,
+    })
+}
+
+/// See [`records`].
+#[derive(Debug)]
+pub struct Records {
+    r: BufReader<File>,
+    buf: String,
+    lines: usize,
+    valid: u64,
+    done: bool,
+}
+
+impl Records {
+    /// The bytes of whole records read so far: once the records are done,
+    /// where appending must resume.
+    pub fn valid(&self) -> u64 {
+        self.valid
+    }
+
+    fn read(&mut self) -> io::Result<Option<(u64, Record)>> {
+        self.buf.clear();
+        let len = self.r.read_line(&mut self.buf)?;
+        // Only the last line can be torn: unended, or (cut at a newline
+        // inside a string) unreadable.
+        let Some(line) = self.buf.strip_suffix('\n') else {
+            return Ok(None);
+        };
+        self.lines += 1;
+        match serde_json::from_str(line) {
+            Ok(rec) => {
+                let at = self.valid;
+                self.valid += len as u64;
+                Ok(Some((at, rec)))
             }
-            // Only the last line can be torn.
-            _ if !complete => break,
-            Ok(_) => unreachable!("complete is true here"),
-            Err(e) => {
-                let at_end = r.fill_buf()?.is_empty();
-                if at_end {
-                    break;
-                }
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("journal line {n}: {e}"),
-                ));
-            }
+            Err(_) if self.r.fill_buf()?.is_empty() => Ok(None),
+            Err(e) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("journal line {}: {e}", self.lines),
+            )),
         }
     }
-    Ok((out, good))
+}
+
+impl Iterator for Records {
+    type Item = io::Result<(u64, Record)>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let r = self.read().transpose();
+        self.done = !matches!(r, Some(Ok(_)));
+        r
+    }
 }
 
 /// The id seed a journal was started with: what a resume or replay must
-/// use. `None` for a missing or empty journal.
+/// use. `None` for a missing or empty journal. Reads only up to the first
+/// `Start`.
 pub fn seed_of(path: &Path) -> io::Result<Option<u64>> {
-    match read_valid(path) {
-        Ok((r, _)) => Ok(r.into_iter().find_map(|r| match r {
-            Record::Start { seed, .. } => Some(seed),
-            _ => None,
-        })),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+    let it = match records(path) {
+        Ok(it) => it,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    for r in it {
+        if let (_, Record::Start { seed, .. }) = r? {
+            return Ok(Some(seed));
+        }
     }
+    Ok(None)
 }
 
 /// The SHA-256 of a checkpoint's state text, in lowercase hex.
@@ -394,6 +446,8 @@ pub enum ReplayError {
     /// [`replay_from`]: the engine cannot be restored from that record.
     /// The engine is unchanged.
     Checkpoint(String),
+    /// [`resume_path`]: the journal could not be read.
+    Io(io::Error),
 }
 
 impl std::fmt::Display for ReplayError {
@@ -402,6 +456,7 @@ impl std::fmt::Display for ReplayError {
             Self::Engine(e) => write!(f, "replay: {e}"),
             Self::Header(s) => write!(f, "replay: {s}"),
             Self::Checkpoint(s) => write!(f, "replay: checkpoint {s}"),
+            Self::Io(e) => write!(f, "replay: {e}"),
         }
     }
 }
@@ -411,26 +466,38 @@ impl std::error::Error for ReplayError {}
 /// Every session's header: the journal begins with one, each was written
 /// with `seed`, and on this platform.
 fn check_headers(seed: u64, records: &[Record]) -> Result<(), ReplayError> {
-    if !matches!(records.first(), Some(Record::Start { .. })) {
+    let starts = records.iter().filter_map(|r| match r {
+        Record::Start { seed, target, .. } => Some((*seed, target.as_deref())),
+        _ => None,
+    });
+    check_starts(
+        seed,
+        matches!(records.first(), Some(Record::Start { .. })),
+        starts,
+    )
+}
+
+/// [`check_headers`], given whether the journal begins with `Start` and
+/// each `Start`'s seed and target.
+fn check_starts<'a>(
+    seed: u64,
+    begins: bool,
+    starts: impl IntoIterator<Item = (u64, Option<&'a str>)>,
+) -> Result<(), ReplayError> {
+    if !begins {
         return Err(ReplayError::Header(
             "journal does not begin with start".into(),
         ));
     }
     let here = build_target();
-    for r in records {
-        let Record::Start {
-            seed: s, target, ..
-        } = r
-        else {
-            continue;
-        };
-        if *s != seed {
+    for (s, target) in starts {
+        if s != seed {
             return Err(ReplayError::Header(format!(
                 "journal seed {s}, engine seed {seed}"
             )));
         }
         if let Some(t) = target
-            && *t != here
+            && t != here
         {
             return Err(ReplayError::Header(format!(
                 "journal written on {t}, replaying on {here}: floating-point results \
@@ -455,7 +522,7 @@ pub fn replay(
         stopped: true,
         ..ReplayReport::default()
     };
-    replay_records(engine, records, 0, &mut rep)?;
+    replay_records(engine, records.iter().enumerate().map(Ok), &mut rep)?;
     Ok(rep)
 }
 
@@ -476,21 +543,33 @@ pub fn replay_from(
             "record {at}: not a checkpoint"
         )));
     };
+    let mut rep = restore_at(engine, at, hash, state)?;
+    let after = records.iter().enumerate().skip(at + 1).map(Ok);
+    replay_records(engine, after, &mut rep)?;
+    Ok(rep)
+}
+
+/// Restores `engine` from the checkpoint at record `at`: the report of a
+/// replay that begins there.
+fn restore_at(
+    engine: &mut Engine,
+    at: usize,
+    hash: &str,
+    state: &str,
+) -> Result<ReplayReport, ReplayError> {
     let snap = checkpoint_snapshot(hash, state)
         .map_err(|e| ReplayError::Checkpoint(format!("record {at}: {e}")))?;
     let started = snap.started();
     engine
         .restore(snap)
         .map_err(|e| ReplayError::Checkpoint(format!("record {at}: {e}")))?;
-    let mut rep = ReplayReport {
+    Ok(ReplayReport {
         stopped: !started,
         checkpoints: 1,
         checkpoint_mismatch: (!state_matches(engine, hash)).then_some(at),
         restored_from: Some(at),
         ..ReplayReport::default()
-    };
-    replay_records(engine, records, at + 1, &mut rep)?;
-    Ok(rep)
+    })
 }
 
 /// How a restart continues a journal: from its latest checkpoint when the
@@ -517,11 +596,147 @@ pub fn resume(
     }
 }
 
-/// Replays `records[from..]` into `rep`.
-fn replay_records(
+/// The most bytes of records after a journal's latest checkpoint that
+/// [`resume_path`] holds in memory; past it, it reads them again.
+pub const KEEP: u64 = 16 << 20;
+
+/// What [`resume_path`] read and replayed.
+#[derive(Debug, PartialEq)]
+pub struct Resumed {
+    /// The replay's report: the default when the journal holds no records.
+    pub report: ReplayReport,
+    /// The records the journal holds; none: nothing was replayed.
+    pub records: usize,
+    /// The bytes of whole records: where appending must resume.
+    pub valid: u64,
+}
+
+/// [`resume`], reading the journal at `path` as it goes: memory for at most
+/// `keep` bytes of records ([`KEEP`]), however long the journal. `None`
+/// when there is no journal.
+///
+/// One pass reads every record, showing each to `observe` with its index,
+/// and notes the latest checkpoint, keeping the records from it while they
+/// fit in `keep`. The engine is restored from it, and what follows it is
+/// replayed: from memory, or read again from the checkpoint. A replay from
+/// the start (no checkpoint, or one that cannot be restored) reads the
+/// journal again, unless all of it fit.
+pub fn resume_path(
     engine: &mut Engine,
-    records: &[Record],
-    from: usize,
+    seed: u64,
+    path: &Path,
+    keep: u64,
+    mut observe: impl FnMut(usize, &Record),
+) -> Result<Option<Resumed>, ReplayError> {
+    let mut it = match records(path) {
+        Ok(it) => it,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(ReplayError::Io(e)),
+    };
+    let (mut n, mut begins, mut starts) = (0, false, vec![]);
+    // The latest checkpoint (its index and offset), and the records from it
+    // (from the start, before one) while they fit.
+    let mut latest: Option<(usize, u64)> = None;
+    let (mut kept, mut kept_bytes) = (Some(vec![]), 0);
+    while let Some(r) = it.next() {
+        let (offset, rec) = r.map_err(ReplayError::Io)?;
+        observe(n, &rec);
+        match &rec {
+            Record::Start { seed, target, .. } => {
+                begins |= n == 0;
+                starts.push((*seed, target.clone()));
+            }
+            Record::Checkpoint { .. } => {
+                latest = Some((n, offset));
+                (kept, kept_bytes) = (Some(vec![]), 0);
+            }
+            _ => {}
+        }
+        if let Some(k) = &mut kept {
+            kept_bytes += it.valid() - offset;
+            if kept_bytes > keep {
+                kept = None;
+            } else {
+                k.push(rec);
+            }
+        }
+        n += 1;
+    }
+    let valid = it.valid();
+    drop(it);
+    if n == 0 {
+        return Ok(Some(Resumed {
+            report: ReplayReport::default(),
+            records: 0,
+            valid,
+        }));
+    }
+    check_starts(seed, begins, starts.iter().map(|(s, t)| (*s, t.as_deref())))?;
+    let from_start = |engine: &mut Engine, kept: Option<Vec<Record>>| {
+        let mut rep = ReplayReport {
+            stopped: true,
+            ..ReplayReport::default()
+        };
+        match kept {
+            Some(k) => replay_records(engine, k.into_iter().enumerate().map(Ok), &mut rep)?,
+            None => replay_records(engine, stream(path, 0, 0)?, &mut rep)?,
+        }
+        Ok::<_, ReplayError>(rep)
+    };
+    let report = match latest {
+        None => from_start(engine, kept)?,
+        Some((at, offset)) => {
+            let mut tail: Box<dyn Iterator<Item = Result<(usize, Record), ReplayError>>> =
+                match kept {
+                    Some(k) => {
+                        Box::new(k.into_iter().enumerate().map(move |(i, r)| Ok((at + i, r))))
+                    }
+                    None => Box::new(stream(path, offset, at)?),
+                };
+            let Some(Ok((_, Record::Checkpoint { hash, state, .. }))) = tail.next() else {
+                return Err(ReplayError::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("record {at} changed while it was read"),
+                )));
+            };
+            match restore_at(engine, at, &hash, &state) {
+                Ok(mut rep) => {
+                    replay_records(engine, tail, &mut rep)?;
+                    rep
+                }
+                Err(ReplayError::Checkpoint(why)) => {
+                    drop(tail);
+                    let mut rep = from_start(engine, None)?;
+                    rep.checkpoint_skipped = Some((at, why));
+                    rep
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    };
+    Ok(Some(Resumed {
+        report,
+        records: n,
+        valid,
+    }))
+}
+
+/// The records from byte `offset`, record `index`, numbered.
+fn stream(
+    path: &Path,
+    offset: u64,
+    index: usize,
+) -> Result<impl Iterator<Item = Result<(usize, Record), ReplayError>>, ReplayError> {
+    let it = records_at(path, offset, index).map_err(ReplayError::Io)?;
+    Ok(it
+        .enumerate()
+        .map(move |(k, r)| r.map(|(_, rec)| (index + k, rec)).map_err(ReplayError::Io)))
+}
+
+/// Replays `records`, each with its index in the journal, into `rep`.
+fn replay_records<R: Borrow<Record>>(
+    engine: &mut Engine,
+    records: impl IntoIterator<Item = Result<(usize, R), ReplayError>>,
     rep: &mut ReplayReport,
 ) -> Result<(), ReplayError> {
     let mut pending: Option<(usize, Vec<Command>)> = None;
@@ -531,7 +746,9 @@ fn replay_records(
             rep.first_mismatch = Some((at, want.to_vec(), got));
         }
     };
-    for (i, r) in records.iter().enumerate().skip(from) {
+    for item in records {
+        let (i, r) = item?;
+        let r = r.borrow();
         // A batch with no `Out` after it produced no commands.
         if !matches!(r, Record::Out { .. })
             && let Some((at, got)) = pending.take()

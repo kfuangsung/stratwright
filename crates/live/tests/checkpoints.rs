@@ -413,3 +413,222 @@ fn a_strategy_whose_state_does_not_survive_save_and_load_is_reported() {
     assert_eq!(rep.checkpoint_mismatch, Some(at));
     assert!(rep.first_mismatch.is_some(), "and it trades differently");
 }
+
+/// Writes `records` as a journal file, then `extra` (a torn line, say).
+fn write(dir: &std::path::Path, name: &str, records: &[Record], extra: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    let mut text = String::new();
+    for r in records {
+        text.push_str(&serde_json::to_string(r).unwrap());
+        text.push('\n');
+    }
+    text.push_str(extra);
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+/// `resume_path` on the file against `resume` on the records read whole:
+/// the same report, engine, records shown and append offset, whatever it
+/// could keep in memory.
+fn same_as_resume(path: &std::path::Path, saves: bool) {
+    let (records, valid) = journal::read_valid(path).unwrap();
+    let mut whole = engine(saves);
+    let want = journal::resume(&mut whole, SEED, &records);
+    let size = std::fs::metadata(path).unwrap().len();
+    for keep in [journal::KEEP, size, size / 3, 200, 0] {
+        let mut e = engine(saves);
+        let mut seen = vec![];
+        let got = journal::resume_path(&mut e, SEED, path, keep, |i, r| {
+            seen.push((i, r.clone()));
+        });
+        let shown: Vec<Record> = seen.iter().map(|(_, r)| r.clone()).collect();
+        assert_eq!(shown, records, "keep {keep}: every record, in order");
+        assert!(seen.iter().enumerate().all(|(k, (i, _))| k == *i));
+        match (&want, got) {
+            (Ok(want), Ok(Some(got))) => {
+                assert_eq!(&got.report, want, "keep {keep}");
+                assert_eq!((got.records, got.valid), (records.len(), valid));
+                assert_eq!(e.snapshot(), whole.snapshot(), "keep {keep}");
+            }
+            (Err(want), Err(got)) => assert_eq!(got.to_string(), want.to_string()),
+            (want, got) => panic!("keep {keep}: {want:?} but {got:?}"),
+        }
+    }
+}
+
+#[test]
+fn resume_path_replays_every_journal_shape_as_resume_does_whatever_it_keeps() {
+    let dir = tempfile::tempdir().unwrap();
+    let (full, _) = recorded(true);
+    let cps = checkpoints(&full);
+    same_as_resume(&write(dir.path(), "full", &full, ""), true);
+    // A crash after the third checkpoint, mid-session.
+    same_as_resume(&write(dir.path(), "crash", &full[..cps[2] + 9], ""), true);
+    // A crash right after a checkpoint: nothing follows it.
+    same_as_resume(&write(dir.path(), "at", &full[..=cps[1]], ""), true);
+    // The latest checkpoint damaged: the replay from the start.
+    let mut damaged = full.clone();
+    if let Record::Checkpoint { hash, .. } = &mut damaged[*cps.last().unwrap()] {
+        *hash = "0".repeat(64);
+    }
+    same_as_resume(&write(dir.path(), "damaged", &damaged, ""), true);
+    // No checkpoints: strategies that save nothing.
+    let (plain, _) = recorded(false);
+    assert!(checkpoints(&plain).is_empty());
+    same_as_resume(&write(dir.path(), "plain", &plain, ""), false);
+    // A torn last line, unended or cut inside a string, is not a record.
+    let torn = serde_json::to_string(&full[5]).unwrap();
+    same_as_resume(
+        &write(dir.path(), "torn", &full, &torn[..torn.len() / 2]),
+        true,
+    );
+    same_as_resume(
+        &write(
+            dir.path(),
+            "cut",
+            &full,
+            &format!("{}\n", &torn[..torn.len() / 2]),
+        ),
+        true,
+    );
+    // Two sessions, the second begun after the first's last checkpoint.
+    let mut two = full.clone();
+    two.push(Record::Start {
+        ts: t(50),
+        seed: SEED,
+        target: Some(journal::build_target()),
+        adopted: vec![],
+    });
+    same_as_resume(&write(dir.path(), "two", &two, ""), true);
+    // An output after the restored checkpoint, and one in a journal with
+    // none, that this engine does not make: the same mismatch, at the
+    // same record.
+    let tamper = |records: &mut Vec<Record>, after: usize| {
+        let i = (after..records.len())
+            .find(|&i| matches!(&records[i], Record::Out { cmds } if !cmds.is_empty()))
+            .unwrap();
+        if let Record::Out { cmds } = &mut records[i] {
+            cmds.pop();
+        }
+        i
+    };
+    let mut late = full[..cps[2] + 9].to_vec();
+    let i = tamper(&mut late, cps[2]);
+    let mut e = engine(true);
+    let rep = journal::resume(&mut e, SEED, &late).unwrap();
+    assert_eq!(rep.first_mismatch.map(|(at, ..)| at), Some(i - 1));
+    same_as_resume(&write(dir.path(), "late", &late, ""), true);
+    let mut early = plain.clone();
+    tamper(&mut early, 20);
+    same_as_resume(&write(dir.path(), "early", &early, ""), false);
+    // Refusals read the same: another seed, a journal not begun by `Start`.
+    let mut seeded = full.clone();
+    if let Record::Start { seed, .. } = &mut seeded[0] {
+        *seed = SEED + 1;
+    }
+    same_as_resume(&write(dir.path(), "seed", &seeded, ""), true);
+    same_as_resume(&write(dir.path(), "headless", &full[1..], ""), true);
+    same_as_resume(&write(dir.path(), "headless-two", &two[1..], ""), true);
+}
+
+#[test]
+fn resume_path_without_a_journal_or_records_replays_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine(true);
+    let missing = dir.path().join("none");
+    assert_eq!(
+        journal::resume_path(&mut e, SEED, &missing, journal::KEEP, |_, _| {}).unwrap(),
+        None
+    );
+    for (name, text) in [("empty", ""), ("torn", "{\"r\":\"sta")] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text).unwrap();
+        let got = journal::resume_path(&mut e, SEED, &path, journal::KEEP, |_, _| {})
+            .unwrap()
+            .unwrap();
+        assert_eq!((got.records, got.valid), (0, 0), "{name}");
+        assert_eq!(got.report, journal::ReplayReport::default());
+    }
+    assert_eq!(e.snapshot(), engine(true).snapshot(), "nothing replayed");
+    // A bad line before the end is an error, as `read` has it.
+    let (full, _) = recorded(true);
+    let path = write(dir.path(), "bad", &full[..3], "nonsense\n");
+    std::fs::write(
+        &path,
+        format!(
+            "{}{}\n",
+            std::fs::read_to_string(&path).unwrap(),
+            serde_json::to_string(&full[3]).unwrap()
+        ),
+    )
+    .unwrap();
+    let err = journal::resume_path(&mut engine(true), SEED, &path, journal::KEEP, |_, _| {})
+        .unwrap_err()
+        .to_string();
+    assert!(err.starts_with("replay: journal line 4: "), "{err}");
+    assert_eq!(
+        journal::read(&path).unwrap_err().to_string(),
+        err.trim_start_matches("replay: ")
+    );
+}
+
+#[test]
+fn records_come_one_at_a_time_with_their_offsets_and_seed_of_reads_only_the_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let (full, _) = recorded(true);
+    let path = write(dir.path(), "j", &full, "{\"r\":");
+    let mut it = journal::records(&path).unwrap();
+    let mut at = 0;
+    for (k, r) in it.by_ref().enumerate() {
+        let (offset, rec) = r.unwrap();
+        assert_eq!(offset, at);
+        assert_eq!(rec, full[k]);
+        at += serde_json::to_string(&rec).unwrap().len() as u64 + 1;
+    }
+    assert_eq!(it.valid(), at, "the torn tail is not counted");
+    assert_eq!(journal::read_valid(&path).unwrap().1, at);
+    assert!(it.next().is_none(), "done stays done");
+
+    // Only the first `Start` is read for the seed: damage after it does
+    // not matter there.
+    let head = write(dir.path(), "head", &full[..1], "nonsense\nnonsense\n");
+    assert_eq!(journal::seed_of(&head).unwrap(), Some(SEED));
+    assert!(journal::read(&head).is_err());
+    assert_eq!(journal::seed_of(&dir.path().join("none")).unwrap(), None);
+    let empty = write(dir.path(), "empty", &[], "");
+    assert_eq!(journal::seed_of(&empty).unwrap(), None);
+}
+
+/// What follows the latest checkpoint is held only while it fits: with no
+/// room, it is read again, so a change made after the first pass shows.
+#[test]
+fn resume_path_reads_again_what_it_had_no_room_to_keep() {
+    let dir = tempfile::tempdir().unwrap();
+    let (full, _) = recorded(true);
+    let last = *checkpoints(&full).last().unwrap();
+    let original = write(dir.path(), "original", &full, "");
+    let mut damaged = full.clone();
+    if let Record::Checkpoint { hash, .. } = &mut damaged[last] {
+        *hash = "0".repeat(64);
+    }
+    // The same length: only the checkpoint's hash differs.
+    let tampered = write(dir.path(), "tampered", &damaged, "");
+    let path = dir.path().join("j");
+    let run = |keep: u64| {
+        std::fs::copy(&original, &path).unwrap();
+        let n = full.len();
+        journal::resume_path(&mut engine(true), SEED, &path, keep, |i, _| {
+            if i + 1 == n {
+                std::fs::copy(&tampered, &path).unwrap();
+            }
+        })
+        .unwrap()
+        .unwrap()
+        .report
+    };
+    let kept = run(journal::KEEP);
+    assert_eq!(kept.restored_from, Some(last), "replayed from memory");
+    let reread = run(0);
+    assert_eq!(reread.restored_from, None, "read again: the damaged hash");
+    assert!(reread.checkpoint_skipped.is_some());
+}

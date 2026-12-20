@@ -9,6 +9,15 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **Streaming journal reads.** `journal::records` reads a journal one
+  record at a time, each with its byte offset. `journal::resume_path`
+  resumes from a journal file in bounded memory, however long the
+  journal: one pass shows every record to an observer and notes the
+  latest checkpoint, keeping what follows it while it fits in
+  `journal::KEEP` (16 MiB) and reading it again from the checkpoint's
+  offset if it doesn't. A replay from the start (no checkpoint, or one
+  that can't be restored) streams too. It replays exactly as `resume`
+  does on the records read whole.
 - **Adopting positions the account already holds.** When a journal first
   starts, `[[adopt]]` rules in a paper config (`LiveConfig::adopt`) take
   positions another program opened into the books of the strategy each
@@ -207,6 +216,15 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Changed
 
+- **A live restart reads its journal in bounded memory.** It used to hold
+  the whole journal in memory before replaying from the latest checkpoint:
+  about 4–5× the file's size at peak. On a synthetic 781 MB journal of
+  1.5 million records, peak RSS went from 822 MB to 7.6 MB, and the
+  restart got slightly faster (1.90 s to 1.75 s). `journal::seed_of` now
+  reads only up to the first `Start`; a paper start used to read the
+  whole journal twice just for its seed.
+- `journal::ReplayError` has a new variant, `Io`, for `resume_path`'s read
+  errors.
 - **Breaking:** `DataPayload::Quotes` holds `Vec<QuoteAt>`, not
   `Vec<Quote>`. Journals written before this still replay: the old shape
   reads as `ts: None`, and a reply with no new fields is written in the
