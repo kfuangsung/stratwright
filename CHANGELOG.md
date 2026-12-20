@@ -487,6 +487,15 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Fixed
 
+- **Alpaca: a replace sent as soon as a fill arrives is held to that
+  fill.** The adapter reported a fill before recording it: on the trade
+  stream for an instant, and for a second when the fill came from an
+  order lookup. A strategy that replaced the order on seeing the fill had
+  the paper guard's close cover computed from the old fill: what the old
+  order "still held" was too much. So a close bigger than the position
+  could pass the notional cap, and open the other way. Fills are now
+  recorded before they are reported. Crypto asset-fee checks still
+  follow their fills.
 - A strategy table whose value its factory refuses was refused at start
   as "… since <journal> began; start a new journal", even on a new
   journal, where a new journal would not help. It is now refused in the

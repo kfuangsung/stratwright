@@ -83,6 +83,8 @@ struct Ex {
     position_gets: usize,
     /// Each replace's request body, in turn.
     patches: Vec<Value>,
+    /// Trade updates go unsent: the adapter learns of them only by asking.
+    quiet: bool,
 }
 
 type Shared = Arc<Mutex<Ex>>;
@@ -94,6 +96,9 @@ impl Ex {
     }
 
     fn emit(&mut self, event: &str, o: &MOrder) {
+        if self.quiet {
+            return;
+        }
         let msg = json!({"stream": "trade_updates", "data": {"event": event, "order": o.json()}})
             .to_string();
         self.ws.retain(|tx| tx.send(msg.clone()).is_ok());
@@ -731,6 +736,80 @@ async fn closes_the_live_position_covers_skip_the_notional_cap() {
         .unwrap_err();
     assert!(format!("{e:?}").contains("left to another bot"), "{e:?}");
     assert_eq!(gets(), 7);
+}
+
+/// A fill the adapter learns by asking, not from the stream, counts from
+/// the moment the answer is back: a replace sized on it at once is held to
+/// what the order still holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fill_found_by_asking_sizes_the_next_replace_at_once() {
+    use stratwright_core::{
+        ClientOrderId, Command, OrderIntent, OrderKind, OrderUpdate, PositionIntent, Price, Qty,
+        Side, StrategyId, TimeInForce,
+    };
+    use stratwright_live::Venue;
+    let ex: Shared = Arc::default();
+    ex.lock().unwrap().position = Some(Decimal::from(100));
+    let app = Router::new()
+        .route("/stream", get(stream))
+        .fallback(rest)
+        .with_state(ex.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let (v, _tasks, _rx) = adapter_capped(addr, Decimal::from(50)).await;
+    let s = StrategyId(0);
+    let sell = |cid: u128, qty: i64| Command::Submit {
+        strategy: s,
+        cid: ClientOrderId::from_random_bits(cid),
+        intent: OrderIntent {
+            sym: stratwright_venue_tests::SPY,
+            side: Side::Sell,
+            qty: Qty(Decimal::from(qty)),
+            kind: OrderKind::Limit {
+                limit: Price(Decimal::from(500)),
+            },
+            tif: TimeInForce::Day,
+            extended_hours: false,
+            position_intent: None,
+        }
+        .with_position_intent(PositionIntent::SellToClose),
+    };
+    // Two closes hold all of the long 100.
+    v.execute(&sell(1, 10)).await.unwrap();
+    v.execute(&sell(2, 90)).await.unwrap();
+    let a = ClientOrderId::from_random_bits(1);
+    // `a` fills 4 of its 10 where the stream does not say so.
+    {
+        let mut e = ex.lock().unwrap();
+        e.quiet = true;
+        (e.bid, e.ask, e.size) = (500.0, 501.0, 4.0);
+        let mine = stratwright_live::render_cid(a);
+        let i = e.orders.iter().position(|o| o.cid == mine).unwrap();
+        e.match_one(i);
+        (e.bid, e.ask, e.size) = (0.0, 0.0, 0.0);
+        e.position = Some(Decimal::from(96));
+    }
+    let st = v.order_state(a).await.unwrap().expect("known");
+    assert!(
+        st.updates.iter().any(
+            |u| matches!(u, OrderUpdate::Fill { cum_qty, .. } if cum_qty.0 == Decimal::from(4))
+        ),
+        "{st:?}"
+    );
+    // `a` now holds 6: a replace of 7 is not covered (and over the cap).
+    let replace = |new: u128, qty: i64| Command::Replace {
+        strategy: s,
+        cid: a,
+        new_cid: ClientOrderId::from_random_bits(new),
+        qty: Qty(Decimal::from(qty)),
+        kind: OrderKind::Limit {
+            limit: Price(Decimal::from(501)),
+        },
+    };
+    let e = v.execute(&replace(100, 7)).await.expect_err("not covered");
+    assert!(format!("{e:?}").contains("paper guard: notional"), "{e:?}");
+    v.execute(&replace(101, 6)).await.unwrap();
 }
 
 /// A replace sends Alpaca the new quantity and limit under the
