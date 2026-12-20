@@ -9,6 +9,22 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **The price band's age limit** (`RiskLimits::band_max_age`, default
+  60 s; config `band_max_age=<seconds|none>`; paper
+  `[limits] band_max_age_seconds`). The market cache now records when it
+  got each quote and trade (`MarketCache::quote_at`, `touch_since`,
+  `mark_since`). A quote from a data reply is timed by when the venue took
+  it, but never later than it arrived. The band measures only from a
+  quote, trade or bar no older than the limit. An older one counts as no
+  price, so the order passes, as it does with no quote. Before, a quote
+  from a one-off request stayed in the cache unchanged, and weeks later it
+  could refuse a good price (or pass a bad one). Marks, notional caps and
+  the cash check still take the latest price of any age. State saved
+  before this change restores unchanged. Its quotes have no time, so the
+  band treats them as too old whenever an age limit is set.
+- **Option chain replies update the market cache.** A chain's quotes for
+  contracts already registered are cached with their times, the same way
+  `Quotes` replies are. Marks and the band follow the chain's prices.
 - **Reconciler grace for option activity** (`LiveConfig::reconcile_grace`,
   default 5 minutes). Venues book option expiries, assignments and
   exercises overnight, so positions change before the activity is

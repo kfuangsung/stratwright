@@ -718,11 +718,11 @@ impl Engine {
     fn process(&mut self, ev: &Event) {
         match &ev.kind {
             EventKind::Quote(q) => {
-                self.st.book.cache.on_quote(*q);
+                self.st.book.cache.on_quote(*q, ev.ts);
                 self.deliver_to_subscribers(q.sym, ev);
             }
             EventKind::Trade(t) => {
-                self.st.book.cache.on_trade(*t);
+                self.st.book.cache.on_trade(*t, ev.ts);
                 self.deliver_to_subscribers(t.sym, ev);
             }
             EventKind::Bar(b) => {
@@ -736,17 +736,35 @@ impl Engine {
             }
             EventKind::Timer(te) => self.deliver(te.timer.strategy.0 as usize, ev),
             EventKind::Data(de) => match self.st.requests.remove(&de.req) {
-                // Quotes in a reply are market data as of now: cache them, so
-                // marks and the risk gate see what the strategy sees.
-                Some(owner) if matches!(*de.payload, DataPayload::Quotes(_)) => {
-                    if let DataPayload::Quotes(qs) = &*de.payload {
-                        for q in qs {
-                            self.st.book.cache.on_quote(q.quote);
-                        }
-                    }
-                    self.deliver(owner.0 as usize, ev)
-                }
                 Some(owner) => {
+                    // Quotes in a reply, a chain's for the contracts that
+                    // are registered, are market data: cache them, so marks
+                    // and the risk gate see what the strategy sees, as of
+                    // when the venue took them (never later than now).
+                    let at = |ts: Option<Timestamp>| ts.map_or(ev.ts, |t| t.min(ev.ts));
+                    let cache = &mut self.st.book.cache;
+                    match &*de.payload {
+                        DataPayload::Quotes(qs) => {
+                            for q in qs {
+                                cache.on_quote(q.quote, at(q.ts));
+                            }
+                        }
+                        DataPayload::OptionChain(cs) => {
+                            for c in cs {
+                                if let Some(sym) = self.st.book.instruments.lookup(&c.id) {
+                                    let q = stratwright_core::Quote {
+                                        sym,
+                                        bid: c.bid,
+                                        ask: c.ask,
+                                        bid_size: c.bid_size,
+                                        ask_size: c.ask_size,
+                                    };
+                                    cache.on_quote(q, at(c.ts));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                     if let DataPayload::Account(a) = &*de.payload {
                         let mut v = VenuePositions::default();
                         for p in &a.positions {
@@ -934,6 +952,7 @@ impl State {
             ledger: &self.book.ledger,
             book: &self.book,
             cache: &self.book.cache,
+            now: self.now,
             strategy: me,
             replacing,
         }
