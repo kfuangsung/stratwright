@@ -17,8 +17,12 @@ use axum::{
 };
 use rust_decimal_macros::dec;
 use serde_json::json;
-use stratwright_alpaca::{AdapterConfig, AlpacaVenue, Credentials, PaperGuard};
-use stratwright_core::{EventKind, Instruments, Money, SessionEvent, SessionPhase, Timestamp};
+use stratwright_alpaca::{
+    AdapterConfig, AlpacaVenue, CLOCK_WARN_AFTER, Credentials, PaperGuard, SessionClock,
+};
+use stratwright_core::{
+    EventKind, Instruments, LogLevel, Money, SessionEvent, SessionPhase, Timestamp,
+};
 use stratwright_live::{LiveConfig, channels};
 use tokio::sync::mpsc;
 
@@ -31,6 +35,8 @@ struct Mock {
     served: usize,
     /// The calendar fails.
     no_calendar: bool,
+    /// The clock fails.
+    no_clock: bool,
     /// Each calendar request's query.
     calendar: Vec<String>,
 }
@@ -48,6 +54,11 @@ async fn handler(State(m): State<Shared>, uri: Uri) -> Response {
             "cash": "50000",
             "equity": "50000"
         })),
+        "/v2/clock" if m.no_clock => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(json!({"message": "clock down"})),
+        )
+            .into_response(),
         "/v2/clock" => {
             let i = m.served.min(m.clocks.len() - 1);
             m.served += 1;
@@ -87,6 +98,29 @@ async fn handler(State(m): State<Shared>, uri: Uri) -> Response {
 /// The sessions loop against `mock`, until an Open (or 5 s): every session
 /// event it sent, and the mock as it ended.
 async fn sessions(mock: Mock) -> (Vec<SessionEvent>, Shared) {
+    let (seen, mock, _) = run_sessions(mock, |seen, _| {
+        seen.iter().any(|s| s.phase == SessionPhase::Open)
+    })
+    .await;
+    (seen, mock)
+}
+
+/// The sessions loop against `mock` until `done` (or 5 s): every session
+/// event it sent, the mock as it ended, and what the adapter last made of
+/// the clock.
+async fn run_sessions(
+    mock: Mock,
+    done: impl Fn(&[SessionEvent], &SessionClock) -> bool,
+) -> (Vec<SessionEvent>, Shared, SessionClock) {
+    run_sessions_with(mock, |_| {}, done).await
+}
+
+/// [`run_sessions`], with the adapter set up by `setup` first.
+async fn run_sessions_with(
+    mock: Mock,
+    setup: impl FnOnce(&AlpacaVenue),
+    done: impl Fn(&[SessionEvent], &SessionClock) -> bool,
+) -> (Vec<SessionEvent>, Shared, SessionClock) {
     let mock: Shared = Arc::new(Mutex::new(mock));
     let app = Router::new().fallback(handler).with_state(mock.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -118,6 +152,7 @@ async fn sessions(mock: Mock) -> (Vec<SessionEvent>, Shared) {
     )
     .await
     .unwrap();
+    setup(&v);
     let task = v.spawn_sessions();
     let mut seen = vec![];
     for _ in 0..500 {
@@ -125,13 +160,13 @@ async fn sessions(mock: Mock) -> (Vec<SessionEvent>, Shared) {
             EventKind::Session(s) => Some(s),
             _ => None,
         }));
-        if seen.iter().any(|s| s.phase == SessionPhase::Open) {
+        if done(&seen, &v.session_clock()) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     task.abort();
-    (seen, mock)
+    (seen, mock, v.session_clock())
 }
 
 fn now() -> jiff::Timestamp {
@@ -254,4 +289,160 @@ async fn an_open_the_clock_gave_long_ago_is_not_this_sessions() {
     let open = seen.iter().find(|s| s.phase == SessionPhase::Open).unwrap();
     assert_eq!(open.opens_at, Some(open_on(now()).0));
     assert_eq!(mock.lock().unwrap().calendar.len(), 1);
+}
+
+/// What the clock said, for a status page: open with its close, or shut
+/// with its next open, and when it was read.
+#[tokio::test]
+async fn the_session_clock_says_what_alpaca_said_and_when() {
+    let t = now();
+    let before = ts(now());
+    let (_, _, c) = run_sessions(
+        Mock {
+            clocks: vec![(false, t + hours(5), t + hours(12))],
+            ..Mock::default()
+        },
+        |_, c| c.clock_at.is_some(),
+    )
+    .await;
+    assert!(!c.open);
+    assert_eq!(
+        (c.closes_at, c.next_open, c.failing_since),
+        (None, Some(ts(t + hours(5))), None)
+    );
+    assert!(
+        c.clock_at.unwrap() >= before,
+        "this machine's time of the read"
+    );
+    let (_, _, c) = run_sessions(
+        Mock {
+            clocks: vec![(true, t + hours(20), t + hours(3))],
+            ..Mock::default()
+        },
+        |_, c| c.clock_at.is_some(),
+    )
+    .await;
+    assert!(c.open);
+    assert_eq!(
+        (c.closes_at, c.next_open),
+        (Some(ts(t + hours(3))), Some(ts(t + hours(20))))
+    );
+}
+
+/// A clock that cannot be read announces nothing, and says since when.
+#[tokio::test]
+async fn an_unreadable_clock_announces_nothing_and_says_since_when() {
+    let before = ts(now());
+    let (seen, mock, c) = run_sessions(
+        Mock {
+            clocks: vec![(true, now(), now())],
+            no_clock: true,
+            ..Mock::default()
+        },
+        |_, c| c.failing_since.is_some(),
+    )
+    .await;
+    assert!(seen.is_empty());
+    assert_eq!(mock.lock().unwrap().served, 0);
+    assert_eq!((c.open, c.clock_at, c.next_open), (false, None, None));
+    assert!(c.failing_since.unwrap() >= before);
+}
+
+/// The warning goes to the operator's note hook.
+#[tokio::test]
+async fn a_clock_failing_past_the_limit_warns_the_operator() {
+    let notes: Arc<Mutex<Vec<(LogLevel, String)>>> = Arc::default();
+    let sink = notes.clone();
+    let (_, _, c) = run_sessions_with(
+        Mock {
+            clocks: vec![(true, now(), now())],
+            no_clock: true,
+            ..Mock::default()
+        },
+        move |v| {
+            v.warn_clock_after(Duration::ZERO);
+            v.on_note(Box::new(move |level, msg| {
+                sink.lock().unwrap().push((level, msg.to_owned()));
+            }));
+        },
+        |_, c| c.failing_since.is_some(),
+    )
+    .await;
+    assert!(c.failing_since.is_some());
+    let notes = notes.lock().unwrap();
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert_eq!(notes[0].0, LogLevel::Warn);
+    assert!(
+        notes[0]
+            .1
+            .starts_with("Alpaca's clock has not been read for 0 minutes ("),
+        "{notes:?}"
+    );
+    assert!(notes[0].1.contains("clock down"), "{notes:?}");
+}
+
+fn at(mins: u64) -> Timestamp {
+    Timestamp::from_secs(1_800_000_000).saturating_add(Duration::from_secs(mins * 60))
+}
+
+/// Failures warn once, when they have lasted ten minutes, and keep what
+/// the clock said before; the next read says so, and starts afresh.
+#[test]
+fn a_clock_failing_for_ten_minutes_warns_once_and_its_return_is_noted() {
+    let mut c = SessionClock::default();
+    assert_eq!(c.read(at(0), false, at(60), at(70)), None);
+    let read = c.clone();
+    assert_eq!(
+        (read.open, read.closes_at, read.next_open, read.clock_at),
+        (false, None, Some(at(60)), Some(at(0)))
+    );
+    for m in [1, 5, 10] {
+        assert_eq!(c.failed(at(m), "503"), None, "{m} min");
+    }
+    assert_eq!(c.failing_since, Some(at(1)));
+    assert_eq!(c.clock_at, Some(at(0)), "what it said before stays");
+    assert_eq!(c.next_open, Some(at(60)));
+    assert_eq!(CLOCK_WARN_AFTER, Duration::from_secs(600));
+    assert_eq!(
+        c.failed(at(11), "503 Service Unavailable"),
+        Some((
+            LogLevel::Warn,
+            "Alpaca's clock has not been read for 10 minutes (503 Service Unavailable): no \
+             session events until it is"
+                .into()
+        ))
+    );
+    assert_eq!(c.failed(at(12), "503"), None, "once");
+    assert_eq!(c.failed(at(50), "503"), None);
+    assert_eq!(
+        c.read(at(61), true, at(1500), at(450)),
+        Some((
+            LogLevel::Info,
+            "Alpaca's clock reads again, after 60 minutes".into()
+        ))
+    );
+    assert_eq!(
+        (
+            c.open,
+            c.closes_at,
+            c.next_open,
+            c.clock_at,
+            c.failing_since
+        ),
+        (true, Some(at(450)), Some(at(1500)), Some(at(61)), None)
+    );
+    // Short failures, then a read: nothing to say either time.
+    assert_eq!(c.failed(at(62), "503"), None);
+    assert_eq!(c.read(at(63), true, at(1500), at(450)), None);
+    // And a new long failure warns again.
+    assert_eq!(c.failed(at(64), "503"), None);
+    assert!(c.failed(at(74), "503").is_some(), "ten minutes exactly");
+
+    // Another limit, kept across reads.
+    let mut c = SessionClock::default().warn_after(Duration::from_secs(120));
+    assert_eq!(c.failed(at(0), "503"), None);
+    assert!(c.failed(at(2), "503").is_some());
+    c.read(at(3), false, at(60), at(70));
+    assert_eq!(c.failed(at(4), "503"), None);
+    assert!(c.failed(at(6), "503").is_some(), "still two minutes");
 }

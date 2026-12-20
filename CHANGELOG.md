@@ -9,6 +9,21 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **The session clock on the status page.** `<journal>.status.json` now
+  has a `session` object: `phase` ("open" or "closed"), `open`,
+  `closes_at`, `next_open`, `clock_at` (the last successful read of
+  Alpaca's clock, by this machine's time) and `failing_since`. A monitor
+  can then tell a shut market from a clock nobody can read. Until the
+  clock reads, no session is announced, so nothing that waits for an open
+  trades, and nothing else says so. Alpaca's adapter logs one warning
+  when its clock has failed for 10 minutes (which notifies), and a note
+  when it reads again. API: `AlpacaVenue::{session_clock, on_note,
+  warn_clock_after}`, `SessionClock`, `CLOCK_WARN_AFTER`.
+- **The Prometheus textfile** (`<journal>.prom`) also has every time in
+  the status, as `stratwright_<key>_seconds` (Unix), and an object's
+  numbers as `stratwright_<object>_<key>`: for example
+  `stratwright_last_step_seconds`, `stratwright_session_open` and
+  `stratwright_session_clock_at_seconds`.
 - **Seeded strategy states** (`paper|live [--dry-run] CONFIG --seed-state
   FILE`, and `check CONFIG --seed-state FILE`). On a journal's first
   start, strategies start from states given in FILE: a JSON object from a

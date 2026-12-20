@@ -24,4 +24,6 @@ pub use creds::{Credentials, PAPER_TRADING_HOST};
 pub use fees::AlpacaFees;
 pub use historical::{AlpacaHistory, StockFeed};
 pub use profile::capabilities;
-pub use venue::{AdapterConfig, AlpacaVenue, OnFatal, PaperGuard};
+pub use venue::{
+    AdapterConfig, AlpacaVenue, CLOCK_WARN_AFTER, OnFatal, OnNote, PaperGuard, SessionClock,
+};
