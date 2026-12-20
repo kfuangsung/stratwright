@@ -10,16 +10,16 @@ publish.workspace = true
 
 [dependencies]
 stratwright-core.workspace = true
-stratwright-engine.workspace = true
+stratwright-engine = { workspace = true, features = ["serde"] }
 rust_decimal.workspace = true
 stratwright-options.workspace = true
 jiff.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
 
 [dev-dependencies]
 stratwright-sim.workspace = true
 rust_decimal_macros.workspace = true
-serde = { version = "1", features = ["derive"] }
-serde_json.workspace = true
 jiff = { version = "1" }
 rand_chacha.workspace = true
 rand_core.workspace = true

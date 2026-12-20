@@ -52,9 +52,56 @@ impl SmaCross {
     }
 }
 
+/// What [`SmaCross`] saves: everything it decides on.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Saved {
+    /// The format, for a later build to read this one's.
+    v: u32,
+    sym: Option<SymbolId>,
+    fast: Sma,
+    slow: Sma,
+    long: bool,
+}
+
 impl Strategy for SmaCross {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Its averages (running sums included), whether it is long, and the
+    /// symbol `on_start` looked up. `None` if that text would not read back
+    /// (an average overflowed, which JSON cannot hold): no checkpoint,
+    /// rather than a wrong one.
+    fn save(&self) -> Option<String> {
+        let text = serde_json::to_string(&Saved {
+            v: 1,
+            sym: self.sym,
+            fast: self.fast.clone(),
+            slow: self.slow.clone(),
+            long: self.long,
+        })
+        .ok()?;
+        serde_json::from_str::<Saved>(&text).ok()?;
+        Some(text)
+    }
+
+    /// # Panics
+    ///
+    /// On text [`save`](Strategy::save) did not write: carrying on without
+    /// its state (say, flat while long) would trade wrongly, so the restore
+    /// fails instead.
+    fn load(&mut self, state: &str) {
+        let s: Saved = serde_json::from_str(state)
+            .unwrap_or_else(|e| panic!("{}: saved state does not read: {e}", self.name));
+        assert_eq!(
+            s.v, 1,
+            "{}: saved state format {} is unknown",
+            self.name, s.v
+        );
+        self.sym = s.sym;
+        self.fast = s.fast;
+        self.slow = s.slow;
+        self.long = s.long;
     }
 
     fn on_start(&mut self, ctx: &mut Ctx<'_>) {

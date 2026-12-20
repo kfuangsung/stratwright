@@ -4,11 +4,19 @@
 //! and returns `None` until the indicator has seen enough data. Inputs that
 //! are not finite are ignored (they leave the state unchanged), so one bad
 //! print cannot poison an average forever.
+//!
+//! With the `serde` feature each serializes whole, running sums included,
+//! so a strategy can carry its indicators in [`Strategy::save`]: restored,
+//! they go on bit for bit as if never stopped. (JSON has no NaN or
+//! infinity, and a sum can only become one by overflowing, past 1e308.)
+//!
+//! [`Strategy::save`]: crate::Strategy::save
 
 use std::collections::VecDeque;
 
 /// Simple moving average over the last `n` values.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Sma {
     n: usize,
     window: VecDeque<f64>,
@@ -43,7 +51,8 @@ impl Sma {
 
 /// Exponential moving average with `alpha = 2 / (n + 1)`, seeded with the
 /// SMA of the first `n` values.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Ema {
     n: usize,
     alpha: f64,
@@ -88,7 +97,8 @@ impl Ema {
 
 /// Population standard deviation over the last `n` values, from running
 /// sums of `x` and `x²` (centred on the first value to limit cancellation).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RollingStd {
     n: usize,
     window: VecDeque<f64>,
@@ -136,7 +146,8 @@ impl RollingStd {
 }
 
 /// Wilder's relative strength index.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Rsi {
     n: usize,
     prev: Option<f64>,
@@ -188,7 +199,8 @@ impl Rsi {
 }
 
 /// Wilder's average true range, from bars' high, low and close.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Atr {
     n: usize,
     prev_close: Option<f64>,
@@ -280,6 +292,46 @@ mod tests {
     }
 
     proptest! {
+        /// Saved and restored at any point, every indicator goes on exactly
+        /// as the one that never stopped.
+        #[cfg(feature = "serde")]
+        #[test]
+        fn a_restored_indicator_goes_on_bit_for_bit(
+            xs in prop::collection::vec(-1e6f64..1e6, 2..120),
+            cut in 0usize..120,
+            n in 1usize..12,
+        ) {
+            fn copy<T: serde::Serialize + serde::de::DeserializeOwned>(x: &T) -> T {
+                serde_json::from_str(&serde_json::to_string(x).unwrap()).unwrap()
+            }
+            let cut = cut % xs.len();
+            let (mut sma, mut ema, mut sd, mut rsi, mut atr) =
+                (Sma::new(n), Ema::new(n), RollingStd::new(n), Rsi::new(n), Atr::new(n));
+            for &x in &xs[..cut] {
+                sma.update(x);
+                ema.update(x);
+                sd.update(x);
+                rsi.update(x);
+                atr.update(x + 1.0, x - 1.0, x);
+            }
+            let (mut sma2, mut ema2, mut sd2, mut rsi2, mut atr2) =
+                (copy(&sma), copy(&ema), copy(&sd), copy(&rsi), copy(&atr));
+            prop_assert_eq!(&sma2, &sma);
+            prop_assert_eq!(&atr2, &atr);
+            for &x in &xs[cut..] {
+                let bits = |v: Option<f64>| v.map(f64::to_bits);
+                prop_assert_eq!(bits(sma2.update(x)), bits(sma.update(x)));
+                prop_assert_eq!(bits(ema2.update(x)), bits(ema.update(x)));
+                prop_assert_eq!(bits(sd2.update(x)), bits(sd.update(x)));
+                prop_assert_eq!(bits(rsi2.update(x)), bits(rsi.update(x)));
+                prop_assert_eq!(
+                    bits(atr2.update(x + 1.0, x - 1.0, x)),
+                    bits(atr.update(x + 1.0, x - 1.0, x))
+                );
+            }
+            prop_assert_eq!((sma2, ema2, sd2, rsi2, atr2), (sma, ema, sd, rsi, atr));
+        }
+
         #[test]
         fn rolling_windows_match_naive(xs in prop::collection::vec(-1e6f64..1e6, 1..200), n in 1usize..20) {
             let mut sma = Sma::new(n);
