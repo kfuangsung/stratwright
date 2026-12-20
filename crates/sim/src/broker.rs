@@ -3,7 +3,7 @@
 //! the market data the backtest feeds it, reporting cumulative fills exactly
 //! as a live venue does.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use indexmap::IndexMap;
 use rust_decimal::Decimal;
@@ -475,6 +475,40 @@ impl SimBroker {
 
     pub fn open_orders(&self) -> usize {
         self.working.len()
+    }
+
+    /// The symbols the venue needs quotes for: those of its working orders
+    /// (combo legs included), of orders on their way to it, and of the
+    /// positions it holds.
+    pub fn interest(&self) -> BTreeSet<SymbolId> {
+        let mut out = BTreeSet::new();
+        self.each_interest(|s| {
+            out.insert(s);
+            false
+        });
+        out
+    }
+
+    /// Whether [`interest`](Self::interest) holds a symbol outside `known`:
+    /// without allocating, so it can be asked at every event.
+    pub fn has_interest_outside(&self, known: &BTreeSet<SymbolId>) -> bool {
+        self.each_interest(|s| !known.contains(&s))
+    }
+
+    /// Calls `f` with each symbol of interest, perhaps more than once,
+    /// until it returns true; returns whether it did.
+    fn each_interest(&self, mut f: impl FnMut(SymbolId) -> bool) -> bool {
+        self.working.values().any(|w| f(w.intent.sym))
+            || self
+                .combos
+                .values()
+                .any(|c| c.legs.iter().any(|(_, l)| f(l.sym)))
+            || self.inflight.values().any(|cmd| match cmd {
+                Command::Submit { intent, .. } => f(intent.sym),
+                Command::SubmitCombo { legs, .. } => legs.iter().any(|(_, l)| f(l.sym)),
+                _ => false,
+            })
+            || self.positions.iter().any(|(s, q)| !q.is_zero() && f(*s))
     }
 
     /// A command leaves the engine at `now`; it reaches the venue after the

@@ -41,6 +41,25 @@ pub trait DataProvider: std::fmt::Debug {
     ) -> Vec<Quote> {
         Vec::new()
     }
+
+    /// Quotes the venue sees at `ev`'s time, just before it, for
+    /// `interest`: the symbols no strategy subscribes to that the venue has
+    /// a working order in, an order on its way, or a position
+    /// ([`SimBroker::interest`]). They reach the venue only (its fills, its
+    /// marks, its account replies), never strategies: live, the venue knows
+    /// the quotes of contracts no one streams. A strategy that never
+    /// subscribes and reads quotes through requests trades as it would
+    /// live. Called once per feed event, after
+    /// [`quotes_before`](Self::quotes_before); quotes for other symbols are
+    /// ignored.
+    fn venue_quotes(
+        &mut self,
+        _ev: &Event,
+        _interest: &BTreeSet<SymbolId>,
+        _instruments: &Instruments,
+    ) -> Vec<Quote> {
+        Vec::new()
+    }
 }
 
 /// The default: only what the feeds and the venue have.
@@ -77,11 +96,16 @@ pub struct Backtest {
     synth: VecDeque<Event>,
     /// The provider has been asked about the event at the head of `feeds`.
     modeled: bool,
+    /// A provider was given ([`Backtest::with_data`]): the default never
+    /// has venue quotes, so it is not asked.
+    venue_data: bool,
     subscribed: BTreeSet<SymbolId>,
     recorder: Recorder,
     journal: Vec<(Timestamp, Command)>,
     logs: Vec<LogLine>,
     events: u64,
+    /// Quotes shown to the venue alone ([`DataProvider::venue_quotes`]).
+    venue_quotes: u64,
     initial_cash: f64,
     /// Nothing after this is processed (see [`Backtest::until`]).
     until: Option<Timestamp>,
@@ -104,11 +128,13 @@ impl Backtest {
             staged: None,
             synth: VecDeque::new(),
             modeled: false,
+            venue_data: false,
             subscribed: BTreeSet::new(),
             recorder: Recorder::default(),
             journal: Vec::new(),
             logs: Vec::new(),
             events: 0,
+            venue_quotes: 0,
             initial_cash,
             until: None,
         }
@@ -127,6 +153,7 @@ impl Backtest {
 
     pub fn with_data(mut self, data: Box<dyn DataProvider>) -> Self {
         self.data = data;
+        self.venue_data = true;
         self
     }
 
@@ -160,6 +187,11 @@ impl Backtest {
     /// Market, order and reply events stepped through the engine.
     pub fn events(&self) -> u64 {
         self.events
+    }
+
+    /// Quotes shown to the venue alone ([`DataProvider::venue_quotes`]).
+    pub fn venue_quotes(&self) -> u64 {
+        self.venue_quotes
     }
 
     fn dispatch(&mut self, now: Timestamp, cmds: Vec<Command>) {
@@ -305,6 +337,21 @@ impl Backtest {
                         let ts = head.ts;
                         self.synth
                             .extend(qs.into_iter().map(|q| Event::new(ts, EventKind::Quote(q))));
+                        if self.venue_data && self.broker.has_interest_outside(&self.subscribed) {
+                            let mut interest = self.broker.interest();
+                            interest.retain(|s| !self.subscribed.contains(s));
+                            let head = self.feeds.peek().expect("peeked");
+                            let qs =
+                                self.data
+                                    .venue_quotes(head, &interest, self.broker.instruments());
+                            // The venue's alone: fills they cause are
+                            // reported before the feed event, as for any
+                            // market event the venue sees first.
+                            for q in qs.into_iter().filter(|q| interest.contains(&q.sym)) {
+                                self.venue_quotes += 1;
+                                self.broker.on_market(&Event::new(ts, EventKind::Quote(q)));
+                            }
+                        }
                         if !self.synth.is_empty() {
                             continue;
                         }

@@ -9,6 +9,18 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **Venue quotes in backtests** (`DataProvider::venue_quotes`). A
+  strategy that never subscribes, reading quotes only through requests,
+  can now trade in a backtest as it does live. Once per feed event the
+  provider is asked for quotes for the symbols the venue has an interest
+  in that no strategy subscribes to: those with a working order (combo
+  legs included), an order on its way, or a position. That set is
+  `SimBroker::interest`. The quotes reach the simulated venue only, for
+  its fills, marks and account replies. Strategies never see them, and
+  neither does the engine's quote cache, just as live. The default
+  provider is never asked, and the set is built only when it holds such a
+  symbol, so a backtest without venue quotes runs as fast as before.
+  `Backtest::venue_quotes()` counts them.
 - **Streaming journal reads.** `journal::records` reads a journal one
   record at a time, each with its byte offset. `journal::resume_path`
   resumes from a journal file in bounded memory, however long the
