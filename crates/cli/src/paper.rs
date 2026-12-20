@@ -778,25 +778,60 @@ fn log_line(ts: Timestamp, strategy: Option<StrategyId>, level: LogLevel, msg: &
 }
 
 /// The status as a Prometheus textfile (node_exporter's textfile
-/// collector): every number and flag in it, as `stratwright_<key>`.
+/// collector): see [`prom_text`].
 fn write_prom(path: &Path, v: &serde_json::Value) {
-    let mut out = String::new();
-    if let Some(m) = v.as_object() {
-        for (k, x) in m {
-            let n = match x {
-                serde_json::Value::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
-                serde_json::Value::Number(n) => n.as_f64(),
-                _ => None,
-            };
-            if let Some(n) = n {
-                out.push_str(&format!("stratwright_{k} {n}\n"));
-            }
-        }
-    }
     let tmp = path.with_extension("prom.tmp");
-    if std::fs::write(&tmp, out).is_ok() {
+    if std::fs::write(&tmp, prom_text(v)).is_ok() {
         let _ = std::fs::rename(tmp, path);
     }
+}
+
+/// Every number and flag in the status as `stratwright_<key>`, every time
+/// as `stratwright_<key>_seconds` (Unix), and an object's as
+/// `stratwright_<object>_<key>`. A null, or other text, is left out.
+fn prom_text(v: &serde_json::Value) -> String {
+    fn walk(prefix: &str, v: &serde_json::Value, out: &mut String) {
+        let Some(m) = v.as_object() else {
+            return;
+        };
+        for (k, x) in m {
+            let key = format!("{prefix}{k}");
+            let (name, n) = match x {
+                serde_json::Value::Bool(b) => (key, if *b { 1.0 } else { 0.0 }),
+                serde_json::Value::Number(n) => match n.as_f64() {
+                    Some(n) => (key, n),
+                    None => continue,
+                },
+                serde_json::Value::String(t) => match t.parse::<jiff::Timestamp>() {
+                    Ok(t) => (format!("{key}_seconds"), t.as_second() as f64),
+                    Err(_) => continue,
+                },
+                serde_json::Value::Object(_) => {
+                    walk(&format!("{key}_"), x, out);
+                    continue;
+                }
+                _ => continue,
+            };
+            out.push_str(&format!("stratwright_{name} {n}\n"));
+        }
+    }
+    let mut out = String::new();
+    walk("", v, &mut out);
+    out
+}
+
+/// The status page's `session`: what the venue's clock last said, and
+/// since when it cannot be read (see [`SessionClock`]).
+fn session_status(c: &stratwright_alpaca::SessionClock) -> serde_json::Value {
+    let t = |t: Option<Timestamp>| t.map(|t| t.to_string());
+    serde_json::json!({
+        "phase": if c.open { "open" } else { "closed" },
+        "open": c.open,
+        "closes_at": t(c.closes_at),
+        "next_open": t(c.next_open),
+        "clock_at": t(c.clock_at),
+        "failing_since": t(c.failing_since),
+    })
 }
 
 /// The shadow-gap report for a config's journal, its archives first, as
@@ -1766,6 +1801,9 @@ async fn drive<V: stratwright_live::Venue>(
         let h = h.clone();
         alpaca.on_fatal(Box::new(move |why| h.kill(why)));
     }
+    alpaca.on_note(Box::new(move |level, msg| {
+        log_line(clock.now(), None, level, &format!("alpaca: {msg}"));
+    }));
     for c in startup {
         let _ = h.reports.send(EventKind::Config(c));
     }
@@ -1803,6 +1841,7 @@ async fn drive<V: stratwright_live::Venue>(
                         "unresolved": x.unresolved.load(Relaxed),
                         "refused_killed": x.refused_killed.load(Relaxed),
                         "trade_stream_starts": alpaca.stream_starts.load(Relaxed),
+                        "session": session_status(&alpaca.session_clock()),
                 });
                 write_status(&status_path, &v);
                 write_prom(&prom_path, &v);
@@ -2600,6 +2639,92 @@ weight = 0.1
             .state
             .clone()
             .unwrap()
+    }
+
+    /// The textfile has every number and flag, every time as Unix seconds,
+    /// and an object's under its name; no nulls, no other text.
+    #[test]
+    fn the_prom_text_has_numbers_flags_times_and_objects() {
+        let v = serde_json::json!({
+            "inputs": 12,
+            "halted": false,
+            "ratio": 0.5,
+            "at": "2027-01-15T14:30:00Z",
+            "note": "not a time",
+            "missing": null,
+            "list": [1, 2],
+            "session": {
+                "phase": "open",
+                "open": true,
+                "closes_at": "2027-01-15T21:00:00Z",
+                "next_open": null,
+                "deep": {"n": 3},
+            },
+        });
+        let mut lines: Vec<String> = prom_text(&v).lines().map(str::to_owned).collect();
+        lines.sort();
+        assert_eq!(
+            lines,
+            [
+                "stratwright_at_seconds 1800023400",
+                "stratwright_halted 0",
+                "stratwright_inputs 12",
+                "stratwright_ratio 0.5",
+                "stratwright_session_closes_at_seconds 1800046800",
+                "stratwright_session_deep_n 3",
+                "stratwright_session_open 1",
+            ]
+        );
+        assert_eq!(prom_text(&serde_json::json!([1])), "");
+
+        // Both files are replaced whole: written aside, then renamed.
+        let dir = tempfile::tempdir().unwrap();
+        let (status, prom) = (dir.path().join("j.status.json"), dir.path().join("j.prom"));
+        std::fs::write(&prom, "old").unwrap();
+        write_status(&status, &v);
+        write_prom(&prom, &v);
+        let back: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&status).unwrap()).unwrap();
+        assert_eq!(back, v);
+        assert_eq!(std::fs::read_to_string(&prom).unwrap(), prom_text(&v));
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            2,
+            "no tmp left"
+        );
+    }
+
+    /// The status page's session: open with its close, or closed with the
+    /// next open; when the clock was read, and since when it fails.
+    #[test]
+    fn the_session_status_says_what_the_clock_said() {
+        let t = |s: i64| Timestamp::from_secs(1_800_000_000 + s);
+        let mut c = stratwright_alpaca::SessionClock::default();
+        assert_eq!(
+            session_status(&c),
+            serde_json::json!({"phase": "closed", "open": false, "closes_at": null,
+                               "next_open": null, "clock_at": null, "failing_since": null})
+        );
+        c.read(t(0), true, t(80_000), t(20_000));
+        c.failed(t(60), "503");
+        assert_eq!(
+            session_status(&c),
+            serde_json::json!({"phase": "open", "open": true,
+                               "closes_at": t(20_000).to_string(),
+                               "next_open": t(80_000).to_string(),
+                               "clock_at": t(0).to_string(),
+                               "failing_since": t(60).to_string()})
+        );
+        let prom = prom_text(&serde_json::json!({ "session": session_status(&c) }));
+        assert!(prom.contains("stratwright_session_open 1\n"), "{prom}");
+        assert!(
+            prom.contains("stratwright_session_failing_since_seconds 1800000060\n"),
+            "{prom}"
+        );
+        assert!(
+            prom.contains("stratwright_session_clock_at_seconds 1800000000\n"),
+            "{prom}"
+        );
     }
 
     /// `check` numbers strategies as the engine does (exercisers, then

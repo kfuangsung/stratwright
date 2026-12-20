@@ -47,8 +47,8 @@ use alpacars::{
 use rust_decimal::Decimal;
 use stratwright_core::{
     AssetClass, ClientOrderId, Command, DataPayload, DataRequest, EventKind, Instrument,
-    InstrumentId, Instruments, Money, OrderEvent, OrderIntent, Quote, QuoteAt, RejectReason,
-    SessionEvent, SessionPhase, SymbolId, Timestamp,
+    InstrumentId, Instruments, LogLevel, Money, OrderEvent, OrderIntent, Quote, QuoteAt,
+    RejectReason, SessionEvent, SessionPhase, SymbolId, Timestamp,
 };
 use stratwright_live::{
     MarketTx, OrderState, Snapshot, Venue, VenueError, VenueOrder, parse_cid, render_cid,
@@ -179,6 +179,108 @@ struct State {
 /// Called when the adapter cannot go on (refused credentials).
 pub type OnFatal = Box<dyn Fn(String) + Send + Sync>;
 
+/// Called with the adapter's notes for the operator: Alpaca's clock
+/// unreadable for long, and readable again.
+pub type OnNote = Box<dyn Fn(LogLevel, &str) + Send + Sync>;
+
+/// How long Alpaca's clock may stay unreadable before a warning: until it
+/// reads, no session is announced, so nothing that waits for an open
+/// trades.
+pub const CLOCK_WARN_AFTER: Duration = Duration::from_secs(600);
+
+/// What Alpaca's clock last said of the US equity session, and whether it
+/// can be read: see [`AlpacaVenue::session_clock`]. A monitor tells a shut
+/// market (`open` false, `clock_at` recent) from a clock nobody can read
+/// (`clock_at` old, `failing_since` set).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionClock {
+    /// The market was open at the last read.
+    pub open: bool,
+    /// The session's scheduled close, while open.
+    pub closes_at: Option<Timestamp>,
+    /// The next open the clock gave.
+    pub next_open: Option<Timestamp>,
+    /// When the clock was last read (this machine's time); `None` before
+    /// the first read.
+    pub clock_at: Option<Timestamp>,
+    /// Since when every read has failed; `None` while reads succeed.
+    pub failing_since: Option<Timestamp>,
+    /// The failure was warned of.
+    warned: bool,
+    /// How long reads may fail before a warning.
+    warn_after: Duration,
+}
+
+impl Default for SessionClock {
+    fn default() -> Self {
+        Self {
+            open: false,
+            closes_at: None,
+            next_open: None,
+            clock_at: None,
+            failing_since: None,
+            warned: false,
+            warn_after: CLOCK_WARN_AFTER,
+        }
+    }
+}
+
+impl SessionClock {
+    /// Warns of a clock that fails for `d`, not [`CLOCK_WARN_AFTER`].
+    pub fn warn_after(mut self, d: Duration) -> Self {
+        self.warn_after = d;
+        self
+    }
+
+    /// A read at `now`. A note if reads had failed long enough to warn.
+    pub fn read(
+        &mut self,
+        now: Timestamp,
+        open: bool,
+        next_open: Timestamp,
+        next_close: Timestamp,
+    ) -> Option<(LogLevel, String)> {
+        let note = self.failing_since.filter(|_| self.warned).map(|since| {
+            (
+                LogLevel::Info,
+                format!(
+                    "Alpaca's clock reads again, after {} minutes",
+                    now.since(since).unwrap_or_default().as_secs() / 60
+                ),
+            )
+        });
+        *self = Self {
+            open,
+            closes_at: open.then_some(next_close),
+            next_open: Some(next_open),
+            clock_at: Some(now),
+            failing_since: None,
+            warned: false,
+            warn_after: self.warn_after,
+        };
+        note
+    }
+
+    /// A failed read at `now`: a warning, once, when reads have failed for
+    /// [`CLOCK_WARN_AFTER`] (or as set). What the clock said before stays.
+    pub fn failed(&mut self, now: Timestamp, why: &str) -> Option<(LogLevel, String)> {
+        let since = *self.failing_since.get_or_insert(now);
+        let long = now.since(since).unwrap_or_default();
+        if self.warned || long < self.warn_after {
+            return None;
+        }
+        self.warned = true;
+        Some((
+            LogLevel::Warn,
+            format!(
+                "Alpaca's clock has not been read for {} minutes ({why}): no session events \
+                 until it is",
+                long.as_secs() / 60
+            ),
+        ))
+    }
+}
+
 pub struct AlpacaVenue {
     /// This adapter, for tasks spawned from `&self` methods.
     me: std::sync::Weak<AlpacaVenue>,
@@ -195,6 +297,9 @@ pub struct AlpacaVenue {
     st: Mutex<State>,
     subs: watch::Sender<BTreeSet<SymbolId>>,
     fatal: Mutex<Option<OnFatal>>,
+    note: Mutex<Option<OnNote>>,
+    /// What Alpaca's clock last said ([`AlpacaVenue::session_clock`]).
+    session: Mutex<SessionClock>,
     /// Serializes fee checks (the stream consumer and gap-fills both run them).
     fee_lock: tokio::sync::Mutex<()>,
     /// Times the trade-update stream was (re)connected.
@@ -438,6 +543,8 @@ impl AlpacaVenue {
             st: Mutex::new(st),
             subs,
             fatal: Mutex::new(None),
+            note: Mutex::new(None),
+            session: Mutex::new(SessionClock::default()),
             fee_lock: tokio::sync::Mutex::new(()),
             stream_starts: std::sync::atomic::AtomicU64::new(0),
             activity_poke: tokio::sync::Notify::new(),
@@ -448,6 +555,31 @@ impl AlpacaVenue {
     /// wires this to the kill switch.
     pub fn on_fatal(&self, f: OnFatal) {
         *self.fatal.lock().expect("fatal lock") = Some(f);
+    }
+
+    /// Where to send the adapter's notes for the operator (see [`OnNote`]);
+    /// the CLI wires this to its log, which notifies on a warning.
+    pub fn on_note(&self, f: OnNote) {
+        *self.note.lock().expect("note lock") = Some(f);
+    }
+
+    /// Warns of a clock that fails for `d`, not [`CLOCK_WARN_AFTER`].
+    pub fn warn_clock_after(&self, d: Duration) {
+        let mut s = self.session.lock().expect("session lock");
+        *s = std::mem::take(&mut *s).warn_after(d);
+    }
+
+    /// What Alpaca's clock last said of the session, for a status page.
+    pub fn session_clock(&self) -> SessionClock {
+        self.session.lock().expect("session lock").clone()
+    }
+
+    fn noted(&self, note: Option<(LogLevel, String)>) {
+        if let Some((level, msg)) = note
+            && let Some(f) = self.note.lock().expect("note lock").as_ref()
+        {
+            f(level, &msg);
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -1288,11 +1420,27 @@ impl AlpacaVenue {
         loop {
             // An Open is announced once per session, also when the process
             // starts mid-session.
-            let Ok(c) = self.trading.get_clock().await else {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-                continue;
+            let c = match self.trading.get_clock().await {
+                Ok(c) => c,
+                Err(e) => {
+                    let note = self
+                        .session
+                        .lock()
+                        .expect("session lock")
+                        .failed(now_ts(), &e.to_string());
+                    self.noted(note);
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    continue;
+                }
             };
             let ts = |t: jiff::Timestamp| Timestamp::from_jiff(t).unwrap_or(Timestamp::EPOCH);
+            let note = self.session.lock().expect("session lock").read(
+                now_ts(),
+                c.is_open,
+                ts(c.next_open),
+                ts(c.next_close),
+            );
+            self.noted(note);
             let until = |t: Timestamp| t.since(now_ts()).unwrap_or_default();
             if c.is_open {
                 if !announced_open {
