@@ -9,6 +9,26 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **Journal archives** (`stratwright journal archive <config> [--dry-run]`;
+  `stratwright_live::archive`). This cuts a cleanly stopped journal at its
+  latest checkpoint. The records up to and including that checkpoint are
+  copied byte for byte to `<stem>.<n>.jsonl` beside it. The journal is then
+  replaced atomically with a `Record::Link` to that file, followed by the
+  checkpoint and anything after it. The link records the file's SHA-256,
+  record count, seed and build target.
+  - A restart restores from that checkpoint and never reads the archive.
+  - Before changing anything, `archive::verify` checks that this build
+    restores the checkpoint and replays what follows to the journaled
+    commands and state.
+  - `archive::plan` refuses a journal that crashed, is running or has a
+    torn tail.
+  - `archive::archive` refuses if the journal changed since it was planned.
+    It also refuses an unrelated file in the archive's place. It takes over
+    an identical one, as left by an attempt that crashed.
+  - `replay`, `shadow` and `decisions export` follow the links back
+    (`archive::read_chain`). They check each archive's hash and read the
+    whole history, record for record.
+  - Archiving again extends the chain.
 - **The price band's age limit** (`RiskLimits::band_max_age`, default
   60 s; config `band_max_age=<seconds|none>`; paper
   `[limits] band_max_age_seconds`). The market cache now records when it

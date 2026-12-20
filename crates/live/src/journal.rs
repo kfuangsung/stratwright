@@ -14,6 +14,10 @@
 //! two inputs. A restart restores the latest one and replays only what
 //! follows it ([`resume`]); a replay from the start checks each one against
 //! the engine it rebuilt.
+//!
+//! A journal's history up to a checkpoint can be moved to an archive file
+//! ([`crate::archive`]): the journal then begins with a [`Record::Link`] to
+//! it, followed by that checkpoint, from which a replay begins.
 
 use std::{
     borrow::Borrow,
@@ -142,6 +146,23 @@ pub enum Record {
         ts: Timestamp,
         hash: String,
         state: String,
+    },
+    /// Only ever a journal's first record: its history up to the checkpoint
+    /// that follows was moved to `archive`, a file beside it, by
+    /// [`crate::archive::archive`]. The archive holds `records` records,
+    /// the last of them that checkpoint, and its bytes hash to `sha256`
+    /// (hex). `part` numbers it along the chain of archives, 1 the oldest;
+    /// `seed` and `target` are the journal's, as its archived `Start`s had
+    /// them. A replay restores the engine from the checkpoint that follows
+    /// ([`crate::archive::read_chain`] reads the whole history).
+    Link {
+        archive: String,
+        sha256: String,
+        records: u64,
+        part: u32,
+        seed: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
     },
 }
 
@@ -345,7 +366,7 @@ impl Iterator for Records {
 
 /// The id seed a journal was started with: what a resume or replay must
 /// use. `None` for a missing or empty journal. Reads only up to the first
-/// `Start`.
+/// `Start` (or the [`Record::Link`] an archived journal begins with).
 pub fn seed_of(path: &Path) -> io::Result<Option<u64>> {
     let it = match records(path) {
         Ok(it) => it,
@@ -353,7 +374,7 @@ pub fn seed_of(path: &Path) -> io::Result<Option<u64>> {
         Err(e) => return Err(e),
     };
     for r in it {
-        if let (_, Record::Start { seed, .. }) = r? {
+        if let (_, Record::Start { seed, .. } | Record::Link { seed, .. }) = r? {
             return Ok(Some(seed));
         }
     }
@@ -440,8 +461,8 @@ pub struct ReplayReport {
 #[derive(Debug)]
 pub enum ReplayError {
     Engine(EngineError),
-    /// The journal does not start with `Start`, or the seed or the build
-    /// target differs.
+    /// The journal does not start with `Start` (or a [`Record::Link`]
+    /// and its checkpoint), or the seed or the build target differs.
     Header(String),
     /// [`replay_from`]: the engine cannot be restored from that record.
     /// The engine is unchanged.
@@ -463,22 +484,25 @@ impl std::fmt::Display for ReplayError {
 
 impl std::error::Error for ReplayError {}
 
-/// Every session's header: the journal begins with one, each was written
-/// with `seed`, and on this platform.
+/// Every session's header: the journal begins with one (or with the link
+/// to its archive), each was written with `seed`, and on this platform.
 fn check_headers(seed: u64, records: &[Record]) -> Result<(), ReplayError> {
-    let starts = records.iter().filter_map(|r| match r {
-        Record::Start { seed, target, .. } => Some((*seed, target.as_deref())),
-        _ => None,
-    });
-    check_starts(
-        seed,
-        matches!(records.first(), Some(Record::Start { .. })),
-        starts,
-    )
+    let starts = records.iter().filter_map(header);
+    check_starts(seed, records.first().and_then(header).is_some(), starts)
 }
 
-/// [`check_headers`], given whether the journal begins with `Start` and
-/// each `Start`'s seed and target.
+/// A `Start`'s or a `Link`'s seed and target.
+fn header(r: &Record) -> Option<(u64, Option<&str>)> {
+    match r {
+        Record::Start { seed, target, .. } | Record::Link { seed, target, .. } => {
+            Some((*seed, target.as_deref()))
+        }
+        _ => None,
+    }
+}
+
+/// [`check_headers`], given whether the journal begins with `Start` (or
+/// `Link`) and each one's seed and target.
 fn check_starts<'a>(
     seed: u64,
     begins: bool,
@@ -642,7 +666,7 @@ pub fn resume_path(
         let (offset, rec) = r.map_err(ReplayError::Io)?;
         observe(n, &rec);
         match &rec {
-            Record::Start { seed, target, .. } => {
+            Record::Start { seed, target, .. } | Record::Link { seed, target, .. } => {
                 begins |= n == 0;
                 starts.push((*seed, target.clone()));
             }
@@ -740,6 +764,8 @@ fn replay_records<R: Borrow<Record>>(
     rep: &mut ReplayReport,
 ) -> Result<(), ReplayError> {
     let mut pending: Option<(usize, Vec<Command>)> = None;
+    // A link was the first record: the checkpoint next is the beginning.
+    let mut linked: Option<(usize, String)> = None;
     let check = |rep: &mut ReplayReport, at: usize, got: Vec<Command>, want: &[Command]| {
         rep.commands += want.len() as u64;
         if rep.first_mismatch.is_none() && got != want {
@@ -749,6 +775,24 @@ fn replay_records<R: Borrow<Record>>(
     for item in records {
         let (i, r) = item?;
         let r = r.borrow();
+        if let Some((at, archive)) = linked.take() {
+            let Record::Checkpoint { hash, state, .. } = r else {
+                return Err(ReplayError::Header(format!(
+                    "record {i}: the link at record {at} is not followed by its checkpoint"
+                )));
+            };
+            let begun = restore_at(engine, i, hash, state).map_err(|e| match e {
+                ReplayError::Checkpoint(why) => {
+                    ReplayError::Checkpoint(format!("{why}; the history before it is in {archive}"))
+                }
+                e => e,
+            })?;
+            rep.checkpoints += begun.checkpoints;
+            rep.checkpoint_mismatch = rep.checkpoint_mismatch.or(begun.checkpoint_mismatch);
+            rep.restored_from = begun.restored_from;
+            rep.stopped = begun.stopped;
+            continue;
+        }
         // A batch with no `Out` after it produced no commands.
         if !matches!(r, Record::Out { .. })
             && let Some((at, got)) = pending.take()
@@ -788,7 +832,20 @@ fn replay_records<R: Borrow<Record>>(
                     rep.checkpoint_mismatch = Some(i);
                 }
             }
+            Record::Link { archive, .. } => {
+                if i != 0 {
+                    return Err(ReplayError::Header(format!(
+                        "record {i}: a link is only ever a journal's first record"
+                    )));
+                }
+                linked = Some((i, archive.clone()));
+            }
         }
+    }
+    if let Some((at, _)) = linked {
+        return Err(ReplayError::Header(format!(
+            "the link at record {at} is not followed by its checkpoint"
+        )));
     }
     // The last batch's commands were computed but never written, so never
     // sent (orders are synced before they leave).

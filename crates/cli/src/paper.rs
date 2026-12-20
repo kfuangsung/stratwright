@@ -643,7 +643,8 @@ fn write_prom(path: &Path, v: &serde_json::Value) {
     }
 }
 
-/// The shadow-gap report for a config's journal, as Markdown.
+/// The shadow-gap report for a config's journal, its archives first, as
+/// Markdown.
 pub fn shadow(
     cfg: &PaperConfig,
     fill: Box<dyn stratwright_sim::models::FillModel>,
@@ -654,8 +655,7 @@ pub fn shadow(
         .map_err(|e| format!("{}: {e}", cfg.journal.display()))?
         .ok_or_else(|| format!("{}: no journal", cfg.journal.display()))?;
     let engine = build_engine(&origin_of(cfg)?, seed)?;
-    let records =
-        journal::read(&cfg.journal).map_err(|e| format!("{}: {e}", cfg.journal.display()))?;
+    let records = stratwright_live::archive::read_chain(&cfg.journal)?.records;
     let inst = engine.instruments().clone();
     let mut sh = stratwright_parity::shadow(
         &records,
@@ -675,15 +675,15 @@ pub fn shadow(
     }))
 }
 
-/// The decisions recorded in the journal, stamped with the time of the
-/// input that produced them and named after their strategies.
+/// The decisions recorded in the journal, its archives first, stamped with
+/// the time of the input that produced them and named after their
+/// strategies.
 pub fn decisions(cfg: &PaperConfig) -> Result<Vec<stratwright_research::decisions::Row>, String> {
     let seed = journal::seed_of(&cfg.journal)
         .map_err(|e| format!("{}: {e}", cfg.journal.display()))?
         .ok_or_else(|| format!("{}: no journal", cfg.journal.display()))?;
     let engine = build_engine(&origin_of(cfg)?, seed)?;
-    let records =
-        journal::read(&cfg.journal).map_err(|e| format!("{}: {e}", cfg.journal.display()))?;
+    let records = stratwright_live::archive::read_chain(&cfg.journal)?.records;
     let mut at = Timestamp::EPOCH;
     let mut cmds = vec![];
     for r in &records {
@@ -692,7 +692,7 @@ pub fn decisions(cfg: &PaperConfig) -> Result<Vec<stratwright_research::decision
             | journal::Record::In { ts, .. }
             | journal::Record::Stop { ts } => at = *ts,
             journal::Record::Out { cmds: out } => cmds.extend(out.iter().map(|c| (at, c))),
-            journal::Record::Checkpoint { .. } => {}
+            journal::Record::Checkpoint { .. } | journal::Record::Link { .. } => {}
         }
     }
     Ok(stratwright_research::decisions::from_commands(cmds, |id| {
@@ -702,19 +702,44 @@ pub fn decisions(cfg: &PaperConfig) -> Result<Vec<stratwright_research::decision
     }))
 }
 
-/// Replays the journal (see `stratwright replay`): with `verify`, also from
-/// each of its checkpoints.
+/// Archives the journal (see `stratwright journal archive`), once a fresh
+/// engine restores the checkpoint it will begin at
+/// ([`stratwright_live::archive::verify`]).
+pub fn archive(cfg: &PaperConfig) -> Result<String, String> {
+    use stratwright_live::archive;
+    let path = &cfg.journal;
+    let plan = archive::plan(path)?;
+    archive::verify(path, &plan, build_engine(&origin_of(cfg)?, plan.seed)?)?;
+    let a = archive::archive(path, &plan)?;
+    Ok(format!(
+        "records 0..={} ({} bytes) archived to {} (sha256 {})\n{} now begins at that checkpoint: {} bytes\n",
+        plan.at,
+        a.bytes,
+        a.archive.display(),
+        a.sha256,
+        path.display(),
+        a.kept,
+    ))
+}
+
+/// Replays the journal (see `stratwright replay`), its archives first: with
+/// `verify`, also from each of its checkpoints.
 pub fn replay(cfg: &PaperConfig, verify: bool) -> Result<String, String> {
     let seed = journal::seed_of(&cfg.journal)
         .map_err(|e| format!("{}: {e}", cfg.journal.display()))?
         .ok_or_else(|| format!("{}: no journal to replay", cfg.journal.display()))?;
     let origin = origin_of(cfg)?;
     let mut engine = build_engine(&origin, seed)?;
-    let records =
-        journal::read(&cfg.journal).map_err(|e| format!("{}: {e}", cfg.journal.display()))?;
+    let history = stratwright_live::archive::read_chain(&cfg.journal)?;
+    let (archives, records) = (history.files.len() - 1, history.records);
     let rep = journal::replay(&mut engine, seed, &records).map_err(|e| e.to_string())?;
     let st = engine.stats();
-    let mut out = format!(
+    let mut out = if archives > 0 {
+        format!("{archives} archives, each as its link says; ")
+    } else {
+        String::new()
+    };
+    out += &format!(
         "{} records, {} inputs, {} commands; {}; last session {}{}\nengine: {} orders held ({} closed ones forgotten), cash {}, {} risk rejects\n",
         records.len(),
         rep.inputs,
@@ -1906,6 +1931,100 @@ every_minutes = 30
             out.contains("restored from each of 0 checkpoints: same commands, same end state\n"),
             "{out}"
         );
+    }
+
+    fn shadow_of(c: &PaperConfig) -> Result<String, String> {
+        shadow(
+            c,
+            Box::new(stratwright_sim::models::QuoteTouch),
+            Box::new(stratwright_sim::models::FixedLatency(
+                std::time::Duration::from_millis(50),
+            )),
+            None,
+        )
+    }
+
+    #[test]
+    fn archiving_refuses_what_this_build_cannot_resume_and_every_reader_follows_the_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg();
+        c.journal = dir.path().join("j.jsonl");
+        let ts = Timestamp::from_secs(1_790_000_000);
+        let mut e = build_engine(&c, 5).unwrap();
+        let mut records = vec![journal::Record::Start {
+            ts,
+            seed: 5,
+            target: Some(journal::build_target()),
+            adopted: vec![],
+        }];
+        let cmds = e.start(ts).unwrap().to_vec();
+        records.push(journal::Record::Out { cmds });
+        // The exerciser saves no state: a checkpoint no build restores.
+        let state = serde_json::to_string(&e.snapshot()).unwrap();
+        records.push(journal::Record::Checkpoint {
+            ts,
+            hash: journal::state_hash(&state),
+            state,
+        });
+        records.push(journal::Record::Stop { ts });
+        let cmds = e.stop(ts).unwrap().to_vec();
+        if !cmds.is_empty() {
+            records.push(journal::Record::Out { cmds });
+        }
+        write_journal(&c.journal, &records);
+        let before = std::fs::read(&c.journal).unwrap();
+        let (rows, gap) = (decisions(&c).unwrap(), shadow_of(&c).unwrap());
+
+        let err = archive(&c).unwrap_err();
+        assert!(
+            err.contains("not archived")
+                && err.contains("record 2")
+                && err.contains("does not restore"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read(&c.journal).unwrap(), before);
+        assert!(!dir.path().join("j.1.jsonl").exists());
+
+        // Archived all the same: replay, decisions and the shadow report
+        // read the whole history, as before.
+        let plan = stratwright_live::archive::plan(&c.journal).unwrap();
+        stratwright_live::archive::archive(&c.journal, &plan).unwrap();
+        assert_eq!(journal::read(&c.journal).unwrap().len(), records.len() - 1);
+        let out = replay(&c, false).unwrap();
+        assert!(
+            out.starts_with("1 archives, each as its link says; "),
+            "{out}"
+        );
+        assert!(out.contains("commands identical"), "{out}");
+        assert_eq!(decisions(&c).unwrap(), rows);
+        assert_eq!(shadow_of(&c).unwrap(), gap);
+        // No archive: nothing said of archives.
+        assert!(
+            !replay(&cfg_at(&dir, &records), false)
+                .unwrap()
+                .contains("archives")
+        );
+
+        // Its archive altered: each refuses, naming it.
+        std::fs::write(dir.path().join("j.1.jsonl"), "{}\n").unwrap();
+        for err in [
+            replay(&c, false).unwrap_err(),
+            decisions(&c).unwrap_err(),
+            shadow_of(&c).unwrap_err(),
+        ] {
+            assert!(
+                err.contains("j.1.jsonl") && err.contains("altered"),
+                "{err}"
+            );
+        }
+    }
+
+    /// `cfg()` with a fresh journal of `records` in `dir`.
+    fn cfg_at(dir: &tempfile::TempDir, records: &[journal::Record]) -> PaperConfig {
+        let mut c = cfg();
+        c.journal = dir.path().join("whole.jsonl");
+        write_journal(&c.journal, records);
+        c
     }
 
     /// Counts bars; buys on every third. Its count is its state; `leaks`
