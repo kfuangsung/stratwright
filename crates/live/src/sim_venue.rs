@@ -536,6 +536,187 @@ mod tests {
         ));
     }
 
+    /// The in-process venue as the runtime asks it: an order's history
+    /// with its latest fill only; open until it ends or fills in full (a
+    /// replacement and a combo leg by their own quantity); reports held
+    /// back while disconnected, then every order's history again; the
+    /// positions held, not the flat ones. A dry run's are the same.
+    #[tokio::test]
+    async fn sim_venue_states_outages_and_positions() {
+        let mut inst = Instruments::new();
+        let tick = |id| Instrument {
+            tick: Price(dec!(0.01)),
+            ..Instrument::with_defaults(id)
+        };
+        let spy = inst.intern(tick(InstrumentId::equity("SPY")));
+        let qqq = inst.intern(tick(InstrumentId::equity("QQQ")));
+        let dia = inst.intern(tick(InstrumentId::equity("DIA")));
+        let t0 = Timestamp::from_nanos(1_800_000_000_000_000_000);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let sim = SimVenue::new(
+            VenueCapabilities::permissive(),
+            inst,
+            tx,
+            Clock::starting_at(t0),
+        )
+        .with_cash(stratwright_core::Money(dec!(100000)));
+        assert_eq!(format!("{sim:?}"), "SimVenue { .. }");
+        let quote = |sym, ask: f64, size| {
+            EventKind::Quote(Quote {
+                sym,
+                bid: ask - 0.1,
+                ask,
+                bid_size: 100.0,
+                ask_size: size,
+            })
+        };
+        let intent = |sym, side, qty, limit| OrderIntent {
+            sym,
+            side,
+            qty: Qty(qty),
+            kind: OrderKind::Limit {
+                limit: Price(limit),
+            },
+            tif: TimeInForce::Day,
+            extended_hours: false,
+            position_intent: None,
+        };
+        let submit = |cid, sym, qty, limit| Command::Submit {
+            strategy: StrategyId(0),
+            cid,
+            intent: intent(sym, Side::Buy, qty, limit),
+        };
+        let cid = ClientOrderId::from_random_bits;
+        let state = |cid| {
+            let sim = &sim;
+            async move { sim.order_state(cid).await.unwrap() }
+        };
+        let fills = |st: &OrderState| -> Vec<Decimal> {
+            st.updates
+                .iter()
+                .map(|u| match u {
+                    OrderUpdate::Fill { cum_qty, .. } => cum_qty.0,
+                    _ => Decimal::ZERO,
+                })
+                .collect()
+        };
+        let drain = |rx: &mut mpsc::UnboundedReceiver<EventKind>| {
+            let mut n = 0;
+            while rx.try_recv().is_ok() {
+                n += 1;
+            }
+            n
+        };
+
+        // 3 bought one at a time: open until the third.
+        assert_eq!(state(cid(1)).await, None, "never sent");
+        sim.execute(&submit(cid(1), spy, dec!(3), dec!(500)))
+            .await
+            .unwrap();
+        let st = state(cid(1)).await.unwrap();
+        assert_eq!(
+            (st.updates.clone(), st.open),
+            (vec![OrderUpdate::Accepted], true)
+        );
+        for (n, open) in [(1, true), (2, true), (3, false)] {
+            sim.market(quote(spy, 500.0, 1.0));
+            let st = state(cid(1)).await.unwrap();
+            assert_eq!(
+                fills(&st),
+                [Decimal::ZERO, Decimal::from(n)],
+                "the latest fill"
+            );
+            assert_eq!(st.open, open, "{n} of 3");
+        }
+
+        // Canceled, and replaced: both over; the replacement open until
+        // it fills its own quantity.
+        sim.execute(&submit(cid(2), spy, dec!(1), dec!(450)))
+            .await
+            .unwrap();
+        sim.execute(&Command::Cancel {
+            strategy: StrategyId(0),
+            cid: cid(2),
+        })
+        .await
+        .unwrap();
+        assert!(!state(cid(2)).await.unwrap().open);
+        sim.execute(&submit(cid(3), spy, dec!(5), dec!(450)))
+            .await
+            .unwrap();
+        sim.execute(&Command::Replace {
+            strategy: StrategyId(0),
+            cid: cid(3),
+            new_cid: cid(4),
+            qty: Qty(dec!(1)),
+            kind: OrderKind::Limit {
+                limit: Price(dec!(460)),
+            },
+        })
+        .await
+        .unwrap();
+        let old = state(cid(3)).await.unwrap();
+        assert!(!old.open);
+        assert!(
+            old.updates
+                .contains(&OrderUpdate::Replaced { new_cid: cid(4) })
+        );
+        assert!(state(cid(4)).await.unwrap().open);
+
+        // Offline: nothing reported. The replacement fills; back online,
+        // every order's history comes again.
+        assert!(drain(&mut rx) > 0);
+        sim.set_connected(false);
+        sim.market(quote(spy, 459.0, 100.0));
+        assert_eq!(drain(&mut rx), 0, "nothing while disconnected");
+        assert!(!state(cid(4)).await.unwrap().open, "filled its 1");
+        sim.set_connected(true);
+        let replayed: usize = [1, 2, 3, 4]
+            .into_iter()
+            .map(|c| sim.inner.lock().unwrap().history[&cid(c)].len())
+            .sum();
+        assert_eq!(drain(&mut rx), replayed);
+
+        // A combo: each leg open until it fills its own quantity.
+        sim.market(quote(qqq, 400.0, 100.0));
+        sim.execute(&Command::SubmitCombo {
+            strategy: StrategyId(0),
+            combo: cid(5),
+            legs: vec![
+                (cid(5), intent(qqq, Side::Buy, dec!(2), dec!(401))),
+                (cid(6), intent(spy, Side::Sell, dec!(2), dec!(1))),
+            ],
+            units: Qty(dec!(1)),
+            net_limit: None,
+            tif: TimeInForce::Day,
+        })
+        .await
+        .unwrap();
+        for leg in [5, 6] {
+            let st = state(cid(leg)).await.unwrap();
+            assert_eq!(fills(&st).last(), Some(&dec!(2)), "leg {leg}");
+            assert!(!st.open, "leg {leg}");
+        }
+
+        // Held: SPY 3 + 1 - 2 and QQQ 2; DIA never traded.
+        let snap = sim.snapshot().await.unwrap();
+        assert_eq!(
+            snap.positions,
+            vec![
+                (InstrumentId::equity("SPY"), dec!(2)),
+                (InstrumentId::equity("QQQ"), dec!(2)),
+            ]
+        );
+        let _ = dia;
+        let dry = DryRun::new(Arc::new(Recorder::default()), sim);
+        assert_eq!(format!("{dry:?}"), "DryRun { .. }");
+        assert_eq!(dry.snapshot().await.unwrap(), snap);
+        assert_eq!(
+            dry.order_state(cid(1)).await.unwrap().map(|s| s.open),
+            Some(false)
+        );
+    }
+
     /// A real venue quoting from a table whatever it is asked for, plus,
     /// always, a call nobody asked about. It records every request and,
     /// with `hold`, answers each only once notified.

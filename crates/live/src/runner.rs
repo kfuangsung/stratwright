@@ -1000,7 +1000,9 @@ pub async fn run<V: Venue>(
         }));
     stale_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        if kill_flag.load(Relaxed) && core.engine.halt_kind() != Some(HaltKind::Operator) {
+        // A kill whose message a full queue lost. (`halt` does nothing
+        // once the kill switch is on.)
+        if kill_flag.load(Relaxed) {
             core.halt(&clock, "kill switch".into())?;
         }
         let due = core.engine.next_timer_at();
@@ -1110,7 +1112,134 @@ pub fn spawn_watchdog(handles: Handles, clock: Clock, max_busy: Duration) -> Joi
 
 #[cfg(test)]
 mod tests {
+    use rust_decimal_macros::dec;
+    use stratwright_core::{
+        Instrument, InstrumentId, Instruments, Money, OrderEvent, OrderIntent, OrderKind,
+        OrderUpdate, Price, Qty, Side, TimeInForce, Trade, VenueCapabilities,
+    };
+    use stratwright_engine::{Ctx, EngineConfig, Strategy};
+
     use super::*;
+
+    /// Bids three times on its first quote; on its second, cancels the
+    /// first bid and replaces the second.
+    struct Mover {
+        quotes: u32,
+    }
+
+    impl Strategy for Mover {
+        fn name(&self) -> &str {
+            "mover"
+        }
+        fn on_start(&mut self, ctx: &mut Ctx<'_>) {
+            ctx.subscribe(SymbolId(0));
+        }
+        fn on_event(&mut self, ev: &stratwright_core::Event, ctx: &mut Ctx<'_>) {
+            let EventKind::Quote(q) = &ev.kind else {
+                return;
+            };
+            self.quotes += 1;
+            let limit = |px| OrderKind::Limit { limit: Price(px) };
+            if self.quotes == 1 {
+                for _ in 0..3 {
+                    ctx.submit(OrderIntent {
+                        sym: q.sym,
+                        side: Side::Buy,
+                        qty: Qty(dec!(1)),
+                        kind: limit(dec!(400)),
+                        tif: TimeInForce::Day,
+                        extended_hours: false,
+                        position_intent: None,
+                    });
+                }
+            } else if self.quotes == 2 {
+                let open: Vec<ClientOrderId> = ctx.open_orders().map(|o| o.cid).collect();
+                ctx.cancel(open[0]);
+                ctx.replace(open[1], Qty(dec!(2)), limit(dec!(401)));
+            }
+        }
+    }
+
+    /// What a resync asks the venue about: a cancel or a replace still
+    /// unanswered (with the replacement's id), else what is there.
+    #[test]
+    fn a_resync_asks_about_what_the_engine_still_waits_for() {
+        let mut inst = Instruments::new();
+        inst.intern(Instrument::with_defaults(InstrumentId::equity("SPY")));
+        let cfg = EngineConfig::new(VenueCapabilities::permissive(), Money(dec!(100000)));
+        let mut e = Engine::new(cfg, inst);
+        e.add_strategy(Box::new(Mover { quotes: 0 })).unwrap();
+        let t = |s: i64| Timestamp::from_secs(1_800_000_000 + s);
+        e.start(t(0)).unwrap();
+        let quote = Input::Quote(Quote {
+            sym: SymbolId(0),
+            bid: 400.0,
+            ask: 400.02,
+            bid_size: 10.0,
+            ask_size: 10.0,
+        });
+        journal::apply(&mut e, t(1), &quote).unwrap();
+        let cids: Vec<ClientOrderId> = e.orders().map(|o| o.cid).collect();
+        assert_eq!(cids.len(), 3);
+        for cid in &cids {
+            let acked = Input::Order(OrderEvent {
+                cid: *cid,
+                update: OrderUpdate::Accepted,
+            });
+            journal::apply(&mut e, t(2), &acked).unwrap();
+        }
+        assert!(cids.iter().all(|c| pending_of(&e, *c) == Pending::New));
+        journal::apply(&mut e, t(3), &quote).unwrap();
+        let new_cid = e
+            .orders()
+            .find(|o| o.replaces == Some(cids[1]))
+            .expect("the replacement")
+            .cid;
+        assert_eq!(pending_of(&e, cids[0]), Pending::Cancel);
+        assert_eq!(pending_of(&e, cids[1]), Pending::Replace { new_cid });
+        assert_eq!(pending_of(&e, cids[2]), Pending::New);
+        assert_eq!(pending_of(&e, new_cid), Pending::New);
+        let unknown = ClientOrderId::from_random_bits(1);
+        assert_eq!(pending_of(&e, unknown), Pending::New);
+    }
+
+    /// An adapter's test sees what it fed: the queued events in order, then
+    /// the latest quote of each symbol; then nothing.
+    #[test]
+    fn drain_market_takes_the_events_then_the_latest_quotes() {
+        let lc = LiveConfig::new(0, std::env::temp_dir().join("unused.jsonl"));
+        let (h, mut inputs) = channels(&lc);
+        let q = |sym, bid| Quote {
+            sym: SymbolId(sym),
+            bid,
+            ask: bid + 0.02,
+            bid_size: 1.0,
+            ask_size: 1.0,
+        };
+        let trade = |price| {
+            EventKind::Trade(Trade {
+                sym: SymbolId(0),
+                price,
+                size: 1.0,
+            })
+        };
+        h.market.quote(q(1, 10.0));
+        h.market.event(trade(1.0));
+        h.market.quote(q(0, 20.0));
+        h.market.quote(q(1, 11.0));
+        h.market.event(trade(2.0));
+        let shown = |ks: Vec<EventKind>| format!("{ks:?}");
+        assert_eq!(
+            shown(inputs.drain_market()),
+            shown(vec![
+                trade(1.0),
+                trade(2.0),
+                EventKind::Quote(q(0, 20.0)),
+                EventKind::Quote(q(1, 11.0)),
+            ])
+        );
+        assert!(inputs.drain_market().is_empty());
+    }
 
     /// A stuck step halts automatically: closes can still go out once it
     /// ends, and the kill switch stays off.

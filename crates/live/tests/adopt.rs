@@ -273,6 +273,19 @@ fn open_orders_and_unreadable_entries_on_a_rules_root_refuse_and_every_problem_i
     let mut b = book();
     b.positions[1].market_value = None;
     assert!(plan(&rules(), &b, &Instruments::new(), &names()).is_ok());
+    // Half a unit either way is rounding (1.1 a contract at 100.5 units);
+    // past it, the venue counts contracts some other way.
+    b.positions[1].market_value = Some(Money(dec!(110.55)));
+    assert!(plan(&rules(), &b, &Instruments::new(), &names()).is_ok());
+    b.positions[1].market_value = Some(Money(dec!(109.45)));
+    assert!(plan(&rules(), &b, &Instruments::new(), &names()).is_ok());
+    b.positions[1].market_value = Some(Money(dec!(110.56)));
+    assert_eq!(
+        refused(&rules(), &b),
+        vec![
+            "SPY270115P00400000 long 1: the venue's value implies 100.51 a contract, not 100; adopt it by hand"
+        ]
+    );
 }
 
 #[test]
