@@ -35,7 +35,8 @@ pub struct ExerciserConfig {
     pub tick: Decimal,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum Phase {
     Idle,
     Resting,
@@ -264,9 +265,68 @@ impl Exerciser {
     }
 }
 
+/// What [`Exerciser`] saves: where it is in its cycle, what it knows of the
+/// session, and the settings a reload may have changed (the instrument and
+/// tick are fixed for a run).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Saved {
+    /// The format, for a later build to read this one's.
+    v: u32,
+    sym: Option<SymbolId>,
+    phase: Phase,
+    session_open: bool,
+    closes_at: Option<Timestamp>,
+    cycles: u64,
+    qty: String,
+    every: Duration,
+    step: Duration,
+    away: String,
+}
+
 impl Strategy for Exerciser {
     fn name(&self) -> &str {
         &self.name
+    }
+
+    fn save(&self) -> Option<String> {
+        serde_json::to_string(&Saved {
+            v: 1,
+            sym: self.sym,
+            phase: self.phase,
+            session_open: self.session_open,
+            closes_at: self.closes_at,
+            cycles: self.cycles,
+            qty: self.cfg.qty.to_string(),
+            every: self.cfg.every,
+            step: self.cfg.step,
+            away: self.cfg.away.to_string(),
+        })
+        .ok()
+    }
+
+    /// # Panics
+    ///
+    /// On text [`save`](Strategy::save) did not write: the restore fails
+    /// rather than carry on mid-cycle without knowing it.
+    fn load(&mut self, state: &str) {
+        let bad = |e: &dyn std::fmt::Display| -> ! {
+            panic!("{}: saved state does not read: {e}", self.name)
+        };
+        let s: Saved = serde_json::from_str(state).unwrap_or_else(|e| bad(&e));
+        assert_eq!(
+            s.v, 1,
+            "{}: saved state format {} is unknown",
+            self.name, s.v
+        );
+        self.cfg.qty = s.qty.parse().unwrap_or_else(|e| bad(&e));
+        self.cfg.away = s.away.parse().unwrap_or_else(|e| bad(&e));
+        self.cfg.every = s.every;
+        self.cfg.step = s.step;
+        self.sym = s.sym;
+        self.phase = s.phase;
+        self.session_open = s.session_open;
+        self.closes_at = s.closes_at;
+        self.cycles = s.cycles;
     }
 
     fn on_start(&mut self, ctx: &mut Ctx<'_>) {

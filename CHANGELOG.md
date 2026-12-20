@@ -9,6 +9,19 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Added
 
+- **The built-in strategies save their state.** `SmaCross` saves its
+  averages, running sums included, and whether it is long. The exerciser
+  saves where it is in its cycle, what it knows of the session, and the
+  settings a reload may have changed. Their journals now get
+  checkpoints, a restart resumes from the latest, and `journal archive`
+  can cut them. Each state carries a format version. A state the build
+  cannot read makes the restore panic, naming the strategy, rather than
+  carry on without it. A `SmaCross` whose average overflowed (past 1e308,
+  which JSON cannot hold) saves nothing, so no checkpoint is written.
+- **Indicators serialize** (engine feature `serde`). `Sma`, `Ema`,
+  `RollingStd`, `Rsi` and `Atr` derive `Serialize`, `Deserialize` and
+  `PartialEq`, whole, running sums included. A strategy can keep them in
+  its saved state, and restored they go on bit for bit.
 - **Per-kind data timeouts.** `LiveConfig.data_timeouts: DataTimeouts`
   holds one limit each for bars, quotes, option chains and the account,
   with `DataTimeouts::all(limit)` and `of(&request)`. A timed-out request

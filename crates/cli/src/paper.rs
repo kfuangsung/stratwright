@@ -2011,13 +2011,11 @@ every_minutes = 30
         }];
         let cmds = e.start(ts).unwrap().to_vec();
         records.push(journal::Record::Out { cmds });
-        // The exerciser saves no state, so the runtime would write no
-        // checkpoint; this one is its state all the same.
         let state = serde_json::to_string(&e.snapshot()).unwrap();
         records.push(journal::Record::Checkpoint {
             ts,
             hash: journal::state_hash(&state),
-            state,
+            state: state.clone(),
         });
         let at = records.len() - 1;
         records.push(journal::Record::Stop { ts });
@@ -2034,6 +2032,22 @@ every_minutes = 30
             "{out}"
         );
         assert!(!out.contains("restored from"), "{out}");
+        let out = replay(&c, true).unwrap();
+        assert!(
+            out.contains("restored from each of 1 checkpoints: same commands, same end state\n"),
+            "{out}"
+        );
+
+        // Written by a build whose strategies saved nothing: verifying it
+        // says it does not restore.
+        let unsaved = unsaved(&state);
+        records[at] = journal::Record::Checkpoint {
+            ts,
+            hash: journal::state_hash(&unsaved),
+            state: unsaved,
+        };
+        std::fs::remove_file(&c.journal).unwrap();
+        write_journal(&c.journal, &records);
         let out = replay(&c, true).unwrap();
         assert!(
             out.contains(&format!(
@@ -2068,6 +2082,86 @@ every_minutes = 30
         );
     }
 
+    /// A built-in strategy saves its state, so a journal of one, mid-cycle
+    /// at its checkpoint, archives: the cut verifies, and replay, decisions
+    /// and the shadow report read on through the archive.
+    #[test]
+    fn a_built_in_strategys_journal_archives() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg();
+        c.journal = dir.path().join("j.jsonl");
+        let t = |s: i64| Timestamp::from_secs(1_790_000_000 + s);
+        let mut e = build_engine(&c, 5).unwrap();
+        let mut records = vec![journal::Record::Start {
+            ts: t(0),
+            seed: 5,
+            target: Some(journal::build_target()),
+            adopted: vec![],
+        }];
+        let cmds = e.start(t(0)).unwrap().to_vec();
+        records.push(journal::Record::Out { cmds });
+        let sym = e
+            .instruments()
+            .lookup(&stratwright_core::InstrumentId::crypto("BTC", "USD"))
+            .unwrap();
+        let feed = |e: &mut Engine, records: &mut Vec<journal::Record>, ts, input| {
+            let cmds = journal::apply(e, ts, &input).unwrap();
+            records.push(journal::Record::In { ts, input });
+            if !cmds.is_empty() {
+                records.push(journal::Record::Out { cmds });
+            }
+        };
+        let quote = |bid: f64| {
+            journal::Input::Quote(stratwright_core::Quote {
+                sym,
+                bid,
+                ask: bid + 1.0,
+                bid_size: 1.0,
+                ask_size: 1.0,
+            })
+        };
+        feed(&mut e, &mut records, t(10), quote(60_000.0));
+        // The first cycle rests a buy: mid-cycle at the checkpoint.
+        feed(&mut e, &mut records, t(40), journal::Input::Advance);
+        assert!(e.orders().count() == 1, "a resting order");
+        records.push(journal::checkpoint(&e, t(40)).expect("it saves"));
+        feed(&mut e, &mut records, t(50), quote(60_010.0));
+        feed(&mut e, &mut records, t(80), journal::Input::Advance);
+        records.push(journal::Record::Stop { ts: t(81) });
+        let cmds = e.stop(t(81)).unwrap().to_vec();
+        if !cmds.is_empty() {
+            records.push(journal::Record::Out { cmds });
+        }
+        write_journal(&c.journal, &records);
+        let (rows, gap) = (decisions(&c).unwrap(), shadow_of(&c).unwrap());
+
+        let out = archive(&c).unwrap();
+        assert!(
+            out.contains("archived to") && out.contains("now begins at that checkpoint"),
+            "{out}"
+        );
+        assert!(dir.path().join("j.1.jsonl").exists());
+        let out = replay(&c, false).unwrap();
+        assert!(
+            out.starts_with("1 archives, each as its link says; "),
+            "{out}"
+        );
+        assert!(out.contains("commands identical"), "{out}");
+        assert_eq!(decisions(&c).unwrap(), rows);
+        assert_eq!(shadow_of(&c).unwrap(), gap);
+    }
+
+    /// `state` as a build whose strategies save nothing would write it.
+    fn unsaved(state: &str) -> String {
+        let mut v: serde_json::Value = serde_json::from_str(state).unwrap();
+        for s in v["strategies"].as_array_mut().unwrap() {
+            s["state"] = serde_json::Value::Null;
+        }
+        let snap: stratwright_engine::EngineSnapshot = serde_json::from_value(v).unwrap();
+        assert_eq!(snap.unrestorable().count(), 1);
+        serde_json::to_string(&snap).unwrap()
+    }
+
     fn shadow_of(c: &PaperConfig) -> Result<String, String> {
         shadow(
             c,
@@ -2094,8 +2188,9 @@ every_minutes = 30
         }];
         let cmds = e.start(ts).unwrap().to_vec();
         records.push(journal::Record::Out { cmds });
-        // The exerciser saves no state: a checkpoint no build restores.
-        let state = serde_json::to_string(&e.snapshot()).unwrap();
+        // Written by a build whose strategies saved nothing: a checkpoint
+        // no build restores.
+        let state = unsaved(&serde_json::to_string(&e.snapshot()).unwrap());
         records.push(journal::Record::Checkpoint {
             ts,
             hash: journal::state_hash(&state),
