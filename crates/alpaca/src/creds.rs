@@ -58,6 +58,7 @@ mod tests {
         };
         let shown = format!("{c:?}");
         assert!(!shown.contains("PKTEST") && !shown.contains("s3cr3t"));
+        assert_eq!(shown, "Credentials { <redacted> }", "says what it hides");
         assert!(c.is_paper_key());
     }
 }
