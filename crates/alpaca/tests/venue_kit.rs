@@ -569,6 +569,15 @@ async fn live_mode_refuses_paper_keys_paper_accounts_and_no_confirmation() {
     let (r, shown) = connect(creds(), Some(account_server("LIVE123").await), true).await;
     assert!(r.unwrap_err().contains("not a live key"));
     assert_eq!(shown, None);
+    // Nor does a key that is neither paper nor live.
+    let (r, shown) = connect(
+        Credentials::new("CKTEST", "s"),
+        Some(account_server("LIVE123").await),
+        true,
+    )
+    .await;
+    assert!(r.unwrap_err().contains("not a live key"));
+    assert_eq!(shown, None);
     // The paper host is refused before any request.
     let (r, _) = connect(
         live_key(),

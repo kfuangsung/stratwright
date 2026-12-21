@@ -146,6 +146,16 @@ async fn handler(State(m): State<Shared>, uri: Uri) -> Response {
             })),
             _ => boom(),
         },
+        // Paging that never ends meets an error, not a hang.
+        "/v2/options/contracts"
+            if m.log
+                .iter()
+                .filter(|(p, _)| p == "/v2/options/contracts")
+                .count()
+                > 10 =>
+        {
+            boom()
+        }
         "/v2/options/contracts" => match (m.mode, page) {
             (Mode::ContractsFail, _) => boom(),
             (Mode::ContractsRepeatToken, _) => ok(json!({
@@ -164,7 +174,9 @@ async fn handler(State(m): State<Shared>, uri: Uri) -> Response {
                     {"id": "aaaaaaaa-0000-4000-8000-000000000003", "symbol": P610, "open_interest": "7",
                      "tradable": false}
                 ],
-                "next_page_token": null
+                // The last page, said with an empty token (snapshots say it
+                // with none).
+                "next_page_token": ""
             })),
             _ => boom(),
         },
@@ -231,7 +243,11 @@ fn puts() -> DataRequest {
 #[tokio::test]
 async fn chain_joins_every_page_of_snapshots_and_open_interest() {
     let (v, mock, _) = venue(Mode::Ok).await;
-    let DataPayload::OptionChain(chain) = v.answer(&puts()).await else {
+    // Paging past the last page (an empty token) would never end.
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(5), v.answer(&puts()))
+        .await
+        .expect("paging ends at an empty token");
+    let DataPayload::OptionChain(chain) = answer else {
         panic!("no chain");
     };
     let occ: Vec<String> = chain.iter().map(|q| q.id.to_occ().unwrap()).collect();
