@@ -143,6 +143,10 @@ pub struct AdapterConfig {
     /// requests (quotes, bars, chains) go there, even with `market_data`
     /// off; it starts no stream.
     pub data_url: Option<String>,
+    /// Override for tests: the market-data streams' base URL
+    /// (`ws://127.0.0.1:8080`), each stream at its own path under it:
+    /// `/stocks`, `/crypto` and `/options`.
+    pub data_stream_url: Option<String>,
     /// Price adjustment for equity bar requests (`Ctx::request(Bars)`)
     /// that name none themselves. Never defaulted (ADR-0005): with `None`,
     /// a request that names none is refused. Crypto bars have no
@@ -1221,9 +1225,18 @@ impl AlpacaVenue {
             }
             let policy = ReconnectPolicy::default();
             let (k, sct) = (self.creds.key_id.clone(), self.creds.secret.clone());
+            let url = |path: &str| {
+                self.cfg
+                    .data_stream_url
+                    .as_ref()
+                    .map(|base| format!("{base}/{path}"))
+            };
             if !eq.is_empty() {
-                let mut s = StockDataStream::new(&k, &sct, self.cfg.stock_feed.clone())
-                    .with_reconnect(policy.clone());
+                let s = match url("stocks") {
+                    Some(u) => StockDataStream::new_with_url(&k, &sct, &u),
+                    None => StockDataStream::new(&k, &sct, self.cfg.stock_feed.clone()),
+                };
+                let mut s = s.with_reconnect(policy.clone());
                 let (q, t, b) = (self.clone(), self.clone(), self.clone());
                 s.subscribe_quotes(eq.clone(), move |x| {
                     q.on_quote(&x.symbol, x.bid_price, x.ask_price, x.bid_size, x.ask_size)
@@ -1242,7 +1255,11 @@ impl AlpacaVenue {
                 }));
             }
             if !cr.is_empty() {
-                let mut s = CryptoDataStream::new(&k, &sct).with_reconnect(policy.clone());
+                let s = match url("crypto") {
+                    Some(u) => CryptoDataStream::new_with_url(&k, &sct, &u),
+                    None => CryptoDataStream::new(&k, &sct),
+                };
+                let mut s = s.with_reconnect(policy.clone());
                 let (q, t, b) = (self.clone(), self.clone(), self.clone());
                 s.subscribe_quotes(cr.clone(), move |x| {
                     q.on_quote(&x.symbol, x.bid_price, x.ask_price, x.bid_size, x.ask_size)
@@ -1261,7 +1278,11 @@ impl AlpacaVenue {
                 }));
             }
             if !op.is_empty() {
-                let mut s = OptionDataStream::new(&k, &sct)
+                let s = match url("options") {
+                    Some(u) => OptionDataStream::new_with_url(&k, &sct, &u),
+                    None => OptionDataStream::new(&k, &sct),
+                };
+                let mut s = s
                     .with_feed(OptionsFeed::Indicative)
                     .with_reconnect(policy.clone());
                 let (q, t) = (self.clone(), self.clone());

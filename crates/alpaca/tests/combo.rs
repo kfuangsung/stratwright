@@ -255,6 +255,7 @@ async fn adapter(
         stock_feed: alpacars::data::enums::DataFeed::Iex,
         trading_url: Some(format!("http://{addr}")),
         trading_stream_url: Some(format!("ws://{addr}/stream")),
+        data_stream_url: None,
         market_data: false,
         data_url: None,
         bar_adjustment: None,

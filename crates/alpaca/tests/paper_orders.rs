@@ -126,6 +126,7 @@ fn option_orders_reach_alpaca_and_are_canceled() {
             stock_feed: alpacars::data::enums::DataFeed::Iex,
             trading_url: None,
             trading_stream_url: None,
+            data_stream_url: None,
             market_data: true,
             data_url: None,
             bar_adjustment: None,
