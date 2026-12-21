@@ -2376,7 +2376,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stratwright-alpaca"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "alpacars",
  "axum",
@@ -2395,7 +2395,7 @@ dependencies = [
 
 [[package]]
 name = "stratwright-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "alpacars",
  "axum",
@@ -2424,7 +2424,7 @@ dependencies = [
 
 [[package]]
 name = "stratwright-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "proptest",
@@ -2435,7 +2435,7 @@ dependencies = [
 
 [[package]]
 name = "stratwright-data"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -2447,7 +2447,7 @@ dependencies = [
 
 [[package]]
 name = "stratwright-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "indexmap",
  "jiff",
@@ -2463,7 +2463,7 @@ dependencies = [
 
 [[package]]
 name = "stratwright-kraken"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -2487,7 +2487,7 @@ dependencies = [
 
 [[package]]
 name = "stratwright-live"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proptest",
  "rust_decimal",
@@ -2505,7 +2505,7 @@ dependencies = [
 
 [[package]]
 name = "stratwright-options"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "rust_decimal",
@@ -2514,7 +2514,7 @@ dependencies = [
 
 [[package]]
 name = "stratwright-parity"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rust_decimal",
  "rust_decimal_macros",
@@ -2526,7 +2526,7 @@ dependencies = [
 
 [[package]]
 name = "stratwright-py"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "pyo3",
@@ -2546,14 +2546,14 @@ dependencies = [
 
 [[package]]
 name = "stratwright-quant"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "stratwright-core",
 ]
 
 [[package]]
 name = "stratwright-research"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "jiff",
  "rayon",
@@ -2573,7 +2573,7 @@ dependencies = [
 
 [[package]]
 name = "stratwright-sim"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "indexmap",
  "jiff",
@@ -2588,7 +2588,7 @@ dependencies = [
 
 [[package]]
 name = "stratwright-strategies"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "criterion",
  "jiff",
@@ -2606,7 +2606,7 @@ dependencies = [
 
 [[package]]
 name = "stratwright-venue-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rust_decimal",
  "stratwright-core",
