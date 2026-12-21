@@ -18,6 +18,10 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Changed
 
+- **Mutation testing on GitHub's runners**: a hand-started `Mutants`
+  workflow runs `cargo mutants` on a package (optionally one file or a
+  name regex), split across up to 16 runners, and lists what no test
+  caught in the run's summary.
 - **Dependencies.** arrow-array, arrow-schema and parquet 57 → 60,
   rand_core and rand_chacha 0.9 → 0.10, base64 0.22 → 0.23. The MSRV
   stays 1.89. The engine's id stream is unchanged (a test now pins it),
