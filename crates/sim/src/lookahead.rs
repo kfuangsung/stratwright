@@ -6,7 +6,7 @@
 //! difference means a command at or before `t` depended on a later price.
 
 use rand_chacha::ChaCha8Rng;
-use rand_core::{RngCore, SeedableRng};
+use rand_core::{Rng, SeedableRng};
 use stratwright_core::{Command, Event, EventKind, Feed, Timestamp};
 
 use crate::backtest::Backtest;
