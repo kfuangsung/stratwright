@@ -7,6 +7,31 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-21
+
+Work toward running a strategy for days on a paper or live account,
+unattended. In short:
+
+- **Live operation.** Unattended live starts under a person's recorded
+  consent (ADR-0012), caps a deployment sizes (ADR-0013), and
+  `stratwright check` to vet a config before a start.
+- **Journals.** Checkpoints and engine snapshots, archives, reads in
+  bounded memory on restart, and `journal::records_from` for programs that
+  tail a journal.
+- **Starting from an account.** `[[adopt]]` rules take positions another
+  program opened. Dry runs start from the real account, or from a
+  recorded account and saved strategy states.
+- **Strategies.** The built-in strategies save and load their state, and
+  `[[strategy]]` tables reload without a restart.
+- **Orders and risk.** Open and close intents, account requests, paper
+  caps an operator can raise, and reducing closes that pass the caps
+  and automatic halts (never the kill switch).
+- **Options.** Venue quotes in backtests and dry runs, option chain
+  replies in the market cache, and quotes requests past 100 contracts.
+
+Before 1.0, minor versions may break: several APIs and record formats
+changed, each marked **Breaking:** below.
+
 ### Added
 
 - **Live caps a deployment sizes** (ADR-0013). `SW_LIVE_CAPS`, with
@@ -646,5 +671,6 @@ nothing here has traded real money.
   MSRV, cargo-deny, invariants, Python and spikes; a docs site; release
   binaries and Python wheels.
 
-[Unreleased]: https://github.com/kfuangsung/stratwright/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/kfuangsung/stratwright/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/kfuangsung/stratwright/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/kfuangsung/stratwright/releases/tag/v0.1.0
