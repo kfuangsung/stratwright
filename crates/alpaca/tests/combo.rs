@@ -101,6 +101,10 @@ struct Ex {
     next: u64,
     /// Each order list's query, its pairs sorted.
     lists: Vec<String>,
+    /// Cancels are taken, then refused on the stream.
+    refuse_cancel: bool,
+    /// What a lookup by id answers instead of the order.
+    by_id: Option<StatusCode>,
 }
 
 type Shared = Arc<Mutex<Ex>>;
@@ -121,6 +125,15 @@ impl Ex {
             .map(|(s, p)| ((*s).to_owned(), (*p).to_owned()))
             .collect();
         self.emit("fill", i);
+    }
+    /// Fills order `i` without a word on the stream.
+    fn fill_quietly(&mut self, i: usize, px: &[(&str, &str)]) {
+        let o = &mut self.orders[i];
+        o.status = "filled";
+        o.fills = px
+            .iter()
+            .map(|(s, p)| ((*s).to_owned(), (*p).to_owned()))
+            .collect();
     }
 }
 
@@ -179,7 +192,14 @@ async fn rest(State(ex): State<Shared>, method: Method, uri: Uri, body: Bytes) -
                 return err(StatusCode::NOT_FOUND, "order not found");
             };
             match m {
-                "GET" => ok(ex.orders[i].json(nested)),
+                "GET" => match ex.by_id {
+                    Some(code) => err(code, "lookup refused"),
+                    None => ok(ex.orders[i].json(nested)),
+                },
+                "DELETE" if ex.refuse_cancel => {
+                    ex.emit("order_cancel_rejected", i);
+                    StatusCode::NO_CONTENT.into_response()
+                }
                 "DELETE" if ex.orders[i].open() => {
                     ex.orders[i].status = "canceled";
                     ex.emit("canceled", i);
@@ -459,5 +479,91 @@ async fn combos_trade_as_one_mleg_order_and_report_per_leg() {
     })
     .await
     .unwrap();
-    assert_eq!(ex.lock().unwrap().orders[2].status, "canceled");
+    let ex = ex.lock().unwrap();
+    assert_eq!(ex.orders[2].status, "canceled");
+    assert_eq!(
+        ex.lists.len(),
+        1,
+        "the combo found before, not searched again"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn combo_reports_reach_the_right_legs() {
+    let ex: Shared = Arc::default();
+    let app = Router::new()
+        .route("/stream", get(stream))
+        .fallback(rest)
+        .with_state(ex.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    let (v, _tasks, mut rx) = adapter(addr).await;
+    let accepted: fn(&OrderUpdate) -> bool = |u| matches!(u, OrderUpdate::Accepted);
+    let filled: fn(&OrderUpdate) -> bool = |u| matches!(u, OrderUpdate::Fill { .. });
+    let refused: fn(&OrderUpdate) -> bool = |u| matches!(u, OrderUpdate::CancelRejected);
+
+    // A fill nothing streams reaches both legs anyway: two seconds after
+    // the stream connects, the adapter asks about every combo still open.
+    let (a, b) = (cid(1), cid(2));
+    v.execute(&spread(a, b, dec!(1), S_LOW)).await.unwrap();
+    until(&mut rx, &[(a, accepted), (b, accepted)]).await;
+    ex.lock()
+        .unwrap()
+        .fill_quietly(0, &[(LOW, "1.05"), (HIGH, "1.45")]);
+    let seen = until(&mut rx, &[(a, filled), (b, filled)]).await;
+    for leg in [a, b] {
+        assert!(
+            seen.iter().any(|(c, u)| *c == leg && filled(u)),
+            "{leg:?}: {seen:?}"
+        );
+    }
+
+    // Asked about, each leg answers with its own fill.
+    let px = |s: &stratwright_live::OrderState| {
+        s.updates.iter().find_map(|u| match u {
+            OrderUpdate::Fill { avg_px, .. } => Some(avg_px.0),
+            _ => None,
+        })
+    };
+    assert_eq!(
+        px(&v.order_state(a).await.unwrap().unwrap()),
+        Some(dec!(1.45))
+    );
+    assert_eq!(
+        px(&v.order_state(b).await.unwrap().unwrap()),
+        Some(dec!(1.05))
+    );
+
+    // A refused cancel is news only for the leg being cancelled.
+    let (c, d) = (cid(3), cid(4));
+    v.execute(&spread(c, d, dec!(1), S_LOW)).await.unwrap();
+    until(&mut rx, &[(c, accepted), (d, accepted)]).await;
+    ex.lock().unwrap().refuse_cancel = true;
+    v.execute(&Command::Cancel {
+        strategy: StrategyId(0),
+        cid: d,
+    })
+    .await
+    .unwrap();
+    let seen = until(&mut rx, &[(d, refused)]).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut late = vec![];
+    while let Ok(e) = rx.try_recv() {
+        late.push(e);
+    }
+    let c_refused = seen.iter().any(|(s, u)| *s == c && refused(u))
+        || late
+            .iter()
+            .any(|e| matches!(e, EventKind::Order(o) if o.cid == c && refused(&o.update)));
+    assert!(!c_refused, "{seen:?} {late:?}");
+
+    // The combo gone at Alpaca is no order; a failed lookup is an error.
+    ex.lock().unwrap().by_id = Some(StatusCode::NOT_FOUND);
+    assert_eq!(v.order_state(c).await, Ok(None));
+    ex.lock().unwrap().by_id = Some(StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(matches!(
+        v.order_state(c).await,
+        Err(VenueError::Transient(_))
+    ));
 }
