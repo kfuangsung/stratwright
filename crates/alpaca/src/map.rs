@@ -1876,4 +1876,248 @@ mod tests {
             ]
         );
     }
+
+    /// `order(..)` with fields changed, as Alpaca would send them.
+    fn order_with(extra: Value) -> Order {
+        let mut o = serde_json::to_value(order("new", "0", None, "sw-x")).unwrap();
+        o.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(o).unwrap()
+    }
+
+    #[test]
+    fn a_bare_quote_currency_is_no_crypto_pair() {
+        assert_eq!(
+            instrument("BTCUSD", Class::Crypto),
+            Some(InstrumentId::crypto("BTC", "USD"))
+        );
+        // Nothing left for the base.
+        assert_eq!(instrument("USD", Class::Crypto), None);
+        assert_eq!(instrument("USDT", Class::Crypto), None);
+    }
+
+    #[test]
+    fn combo_units_must_be_whole_and_positive() {
+        let legs = |qty| {
+            [
+                leg(1, "SPY261218P00590000", Side::Buy, qty),
+                leg(2, "SPY261218P00600000", Side::Sell, qty),
+            ]
+        };
+        let refused = |qty, units| {
+            matches!(
+                combo_request(&legs(qty), Qty(units), None, Tif::Day),
+                Err(RejectReason::Unsupported(_))
+            )
+        };
+        // Legs of 1.5 against 1.5 units are 1:1, so only the units refuse it.
+        assert!(refused(dec!(1.5), dec!(1.5)), "fractional units");
+        assert!(refused(dec!(1), dec!(0)), "no units");
+        assert!(refused(dec!(1), dec!(-1)), "negative units");
+        assert!(!refused(dec!(1), dec!(1)));
+    }
+
+    #[test]
+    fn rejections_are_named_only_when_the_message_says_so() {
+        assert_eq!(
+            venue_error(&api(403, "market is closed")),
+            VenueError::Rejected(RejectReason::MarketClosed)
+        );
+        // One word of a pair is not enough.
+        for m in [
+            "market orders are not allowed for this asset",
+            "order is closed",
+            "client_order_id is too long",
+            "duplicate symbol in request",
+        ] {
+            assert!(
+                matches!(
+                    venue_error(&api(422, m)),
+                    VenueError::Rejected(RejectReason::Other(_))
+                ),
+                "{m}"
+            );
+        }
+        assert_eq!(
+            venue_error(&api(422, "client_order_id duplicate")),
+            VenueError::Rejected(RejectReason::DuplicateClientId)
+        );
+        assert!(is_not_found(&api(404, "position does not exist")));
+        assert!(!is_not_found(&api(403, "forbidden")));
+        assert!(!is_not_found(&api(500, "internal")));
+    }
+
+    #[test]
+    fn a_fill_needs_a_positive_average_price() {
+        let ours = render_cid(ClientOrderId::from_random_bits(1));
+        assert_eq!(fill_of(&order("filled", "10", Some("0"), &ours)), None);
+        assert_eq!(fill_of(&order("filled", "10", None, &ours)), None);
+        assert_eq!(fill_of(&order("new", "0", Some("500"), &ours)), None);
+        assert!(fill_of(&order("filled", "10", Some("0.01"), &ours)).is_some());
+    }
+
+    #[test]
+    fn expired_and_rejected_orders_close_with_their_own_report() {
+        let ours = render_cid(ClientOrderId::from_random_bits(1));
+        let s = order_state(&order("expired", "0", None, &ours), None);
+        assert!(!s.open);
+        assert_eq!(s.updates, vec![OrderUpdate::Accepted, OrderUpdate::Expired]);
+        let s = order_state(&order("rejected", "0", None, &ours), None);
+        assert!(!s.open);
+        assert!(
+            matches!(
+                s.updates[..],
+                [OrderUpdate::Rejected(RejectReason::Other(_))]
+            ),
+            "never accepted: {:?}",
+            s.updates
+        );
+    }
+
+    #[test]
+    fn intents_keep_every_order_type_tif_and_side() {
+        let kind = |extra: Value| intent_of(&order_with(extra), SymbolId(0)).map(|i| i.kind);
+        assert_eq!(
+            kind(json!({"order_type": "market", "type": "market", "limit_price": null})),
+            Some(OrderKind::Market)
+        );
+        assert_eq!(
+            kind(
+                json!({"order_type": "stop", "type": "stop", "limit_price": null, "stop_price": "480"})
+            ),
+            Some(OrderKind::Stop {
+                stop: Price(dec!(480))
+            })
+        );
+        assert_eq!(
+            kind(json!({"order_type": "stop_limit", "type": "stop_limit", "stop_price": "480"})),
+            Some(OrderKind::StopLimit {
+                stop: Price(dec!(480)),
+                limit: Price(dec!(500))
+            })
+        );
+        assert_eq!(
+            kind(json!({"order_type": "trailing_stop", "type": "trailing_stop"})),
+            None,
+            "not expressible"
+        );
+        for (name, tif) in [
+            ("gtc", Tif::Gtc),
+            ("ioc", Tif::Ioc),
+            ("fok", Tif::Fok),
+            ("opg", Tif::Opg),
+            ("cls", Tif::Cls),
+        ] {
+            let i = intent_of(&order_with(json!({"time_in_force": name})), SymbolId(0));
+            assert_eq!(i.map(|i| i.tif), Some(tif), "{name}");
+        }
+        assert_eq!(
+            intent_of(&order_with(json!({"time_in_force": "gtd"})), SymbolId(0)),
+            None
+        );
+        let i = intent_of(&order_with(json!({"side": "sell"})), SymbolId(0)).unwrap();
+        assert_eq!(i.side, Side::Sell);
+    }
+
+    #[test]
+    fn each_trade_event_becomes_its_report() {
+        let cid = ClientOrderId::from_random_bits(3);
+        let n = ClientOrderId::from_random_bits(4);
+        let ours = render_cid(cid);
+        let tu = |event: &str, status: &str| -> TradeUpdate {
+            serde_json::from_value(json!({
+                "event": event,
+                "order": serde_json::to_value(order(status, "0", None, &ours)).unwrap(),
+            }))
+            .unwrap()
+        };
+        let reports = |event: &str, status: &str, by: Option<ClientOrderId>| {
+            let (got, u) = trade_update(&tu(event, status), by).unwrap();
+            assert_eq!(got, cid);
+            u
+        };
+        assert_eq!(reports("new", "new", None), vec![OrderUpdate::Accepted]);
+        assert_eq!(
+            reports("accepted", "accepted", None),
+            vec![OrderUpdate::Accepted]
+        );
+        assert_eq!(
+            reports("expired", "expired", None),
+            vec![OrderUpdate::Expired]
+        );
+        assert!(matches!(
+            reports("rejected", "rejected", None)[..],
+            [OrderUpdate::Rejected(RejectReason::Other(_))]
+        ));
+        assert_eq!(
+            reports("replaced", "replaced", Some(n)),
+            vec![OrderUpdate::Replaced { new_cid: n }]
+        );
+        assert_eq!(
+            reports("replaced", "replaced", None),
+            vec![],
+            "no replacement known yet"
+        );
+        assert_eq!(
+            reports("order_cancel_rejected", "new", None),
+            vec![OrderUpdate::CancelRejected]
+        );
+        assert_eq!(
+            reports("order_replace_rejected", "new", None),
+            vec![OrderUpdate::ReplaceRejected]
+        );
+        assert_eq!(reports("pending_new", "pending_new", None), vec![]);
+    }
+
+    #[test]
+    fn account_orders_with_an_empty_leg_list_are_simple_orders() {
+        let orders: Vec<Order> = serde_json::from_value(json!([alpaca_order(
+            "00000000-0000-4000-8000-000000000001",
+            "someone-else",
+            "SPY",
+            json!({"asset_class": "us_equity", "legs": []})
+        )]))
+        .unwrap();
+        let (got, unmodelled) = account_orders(&orders, &Instruments::new());
+        assert!(unmodelled.is_empty());
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].id, InstrumentId::equity("SPY"));
+    }
+
+    #[test]
+    fn account_orders_without_an_asset_class_read_the_symbol() {
+        let orders: Vec<Order> = serde_json::from_value(json!([
+            alpaca_order(
+                "00000000-0000-4000-8000-000000000001",
+                "a",
+                "BTC/USD",
+                json!({})
+            ),
+            alpaca_order(
+                "00000000-0000-4000-8000-000000000002",
+                "b",
+                "SPY261218P00590000",
+                json!({})
+            ),
+            alpaca_order(
+                "00000000-0000-4000-8000-000000000003",
+                "c",
+                "SPY",
+                json!({})
+            ),
+        ]))
+        .unwrap();
+        let (got, unmodelled) = account_orders(&orders, &Instruments::new());
+        assert!(unmodelled.is_empty());
+        let mut ids: Vec<InstrumentId> = got.into_iter().map(|o| o.id).collect();
+        ids.sort();
+        let mut want = vec![
+            InstrumentId::crypto("BTC", "USD"),
+            InstrumentId::parse_occ("SPY261218P00590000").unwrap(),
+            InstrumentId::equity("SPY"),
+        ];
+        want.sort();
+        assert_eq!(ids, want);
+    }
 }

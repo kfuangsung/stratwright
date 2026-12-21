@@ -7,6 +7,11 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ## [Unreleased]
 
+### Added
+
+- **`AlpacaHistory::with_urls`**: the history source against other hosts
+  (a mock or a proxy), as `AdapterConfig`'s URLs do for the venue.
+
 ### Changed
 
 - **Dependencies.** arrow-array, arrow-schema and parquet 57 → 60,

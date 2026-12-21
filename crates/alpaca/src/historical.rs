@@ -77,15 +77,46 @@ impl AlpacaHistory {
     /// Data clients plus a **paper** trading client (for the calendar only).
     pub fn new(creds: &Credentials, feed: StockFeed) -> Result<Self, String> {
         let k = (Some(creds.key_id.as_str()), Some(creds.secret.as_str()));
+        Self::with_clients(
+            StockHistoricalDataClient::new(k.0, k.1, false).map_err(|e| e.to_string())?,
+            CryptoHistoricalDataClient::new(k.0, k.1).map_err(|e| e.to_string())?,
+            TradingClient::new(&creds.key_id, &creds.secret, true).map_err(|e| e.to_string())?,
+            feed,
+        )
+    }
+
+    /// [`Self::new`] against other hosts, such as a mock or a proxy:
+    /// `data_url` for the market data API and `trading_url` for the
+    /// calendar, each without a version path (`http://127.0.0.1:8080`).
+    pub fn with_urls(
+        creds: &Credentials,
+        feed: StockFeed,
+        data_url: &str,
+        trading_url: &str,
+    ) -> Result<Self, String> {
+        let (k, s) = (creds.key_id.as_str(), creds.secret.as_str());
+        Self::with_clients(
+            StockHistoricalDataClient::new_with_url(k, s, data_url).map_err(|e| e.to_string())?,
+            CryptoHistoricalDataClient::new_with_url(k, s, data_url).map_err(|e| e.to_string())?,
+            TradingClient::new_with_url(k, s, trading_url).map_err(|e| e.to_string())?,
+            feed,
+        )
+    }
+
+    fn with_clients(
+        stocks: StockHistoricalDataClient,
+        crypto: CryptoHistoricalDataClient,
+        trading: TradingClient,
+        feed: StockFeed,
+    ) -> Result<Self, String> {
         Ok(Self {
             rt: tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(|e| e.to_string())?,
-            stocks: StockHistoricalDataClient::new(k.0, k.1, false).map_err(|e| e.to_string())?,
-            crypto: CryptoHistoricalDataClient::new(k.0, k.1).map_err(|e| e.to_string())?,
-            trading: TradingClient::new(&creds.key_id, &creds.secret, true)
-                .map_err(|e| e.to_string())?,
+            stocks,
+            crypto,
+            trading,
             feed,
             eastern: TimeZone::get("America/New_York").map_err(|e| e.to_string())?,
         })
@@ -293,5 +324,10 @@ mod tests {
         assert_eq!(timeframe(3600).unwrap().value(), "1Hour");
         assert_eq!(timeframe(86_400).unwrap().value(), "1Day");
         assert!(timeframe(90).is_err());
+        assert_eq!(timeframe(7200).unwrap().value(), "2Hour");
+        assert_eq!(timeframe(120).unwrap().value(), "2Min");
+        // Past the largest count of each unit.
+        assert!(timeframe(48 * 3600).is_err());
+        assert!(timeframe(61 * 60).is_err());
     }
 }
