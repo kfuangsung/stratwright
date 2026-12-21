@@ -4,7 +4,7 @@
 //! it.
 
 use rand_chacha::ChaCha8Rng;
-use rand_core::{RngCore, SeedableRng};
+use rand_core::{Rng, SeedableRng};
 use rust_decimal::Decimal;
 use stratwright_core::{
     Bar, Event, EventKind, Instrument, InstrumentId, Instruments, Money, OrderIntent, OrderKind,

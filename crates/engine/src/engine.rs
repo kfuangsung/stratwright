@@ -10,7 +10,7 @@ use std::{
 
 use indexmap::{IndexMap, IndexSet};
 use rand_chacha::ChaCha8Rng;
-use rand_core::{RngCore, SeedableRng};
+use rand_core::{Rng, SeedableRng};
 use rust_decimal::Decimal;
 use stratwright_core::{
     AccountId, ClientOrderId, ComboIntent, Command, CustomEvent, DataPayload, DataRequest, Event,
@@ -1574,4 +1574,33 @@ fn split(
         given += share;
         (i, share)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Journals name orders by these ids, and a restart regenerates them
+    /// from the seed and the stream position, so a dependency upgrade must
+    /// not change the stream. The expected id was drawn with rand_chacha
+    /// 0.9 (and checked equal on 0.10 over 1000 draws of several seeds).
+    #[test]
+    fn the_id_stream_is_pinned() {
+        let mut ids = IdGen {
+            seed: 7,
+            rng: ChaCha8Rng::seed_from_u64(7),
+            next_timer: 0,
+            next_req: 0,
+            pending: Vec::new(),
+        };
+        let first = ids.cid();
+        assert_eq!(first.to_string(), "28655334-23d7-43bb-ab01-59d32e9b293a");
+        assert_eq!(ids.rng.get_word_pos(), 4);
+
+        // A snapshot restores the stream by seed and word position.
+        let mut again = ChaCha8Rng::seed_from_u64(7);
+        again.set_word_pos(0);
+        ids.rng = again;
+        assert_eq!(ids.cid(), first);
+    }
 }

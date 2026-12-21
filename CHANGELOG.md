@@ -7,6 +7,15 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ## [Unreleased]
 
+### Changed
+
+- **Dependencies.** arrow-array, arrow-schema and parquet 57 → 60,
+  rand_core and rand_chacha 0.9 → 0.10, base64 0.22 → 0.23. The MSRV
+  stays 1.89. The engine's id stream is unchanged (a test now pins it),
+  so journals and snapshots from 0.2.0 resume as before. `DataError`'s
+  `From` impls take arrow 60's `ArrowError` and parquet 60's
+  `ParquetError`.
+
 ## [0.2.0] - 2026-12-21
 
 Work toward running a strategy for days on a paper or live account,
