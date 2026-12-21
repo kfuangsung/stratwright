@@ -1,0 +1,119 @@
+name: Mutants
+
+# Mutation testing on demand, on GitHub's runners: which changes to the
+# code no test notices. Started by hand (Actions → Mutants → Run workflow,
+# or `gh workflow run mutants.yml -f package=stratwright-alpaca`), never by
+# a push: a crate's run takes tens of minutes even split across runners.
+on:
+  workflow_dispatch:
+    inputs:
+      package:
+        description: Package to mutate (e.g. stratwright-alpaca)
+        required: true
+      file:
+        description: Only mutants in this file (e.g. crates/alpaca/src/venue.rs)
+        required: false
+        default: ""
+      re:
+        description: Only mutants whose name matches this regex
+        required: false
+        default: ""
+      shards:
+        description: Runners to split the mutants across (1-16)
+        required: false
+        default: "8"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_MUTANTS_VERSION: 27.1.0
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      list: ${{ steps.plan.outputs.list }}
+    steps:
+      - id: plan
+        env:
+          SHARDS: ${{ inputs.shards }}
+        run: |
+          n="$SHARDS"
+          case "$n" in ''|*[!0-9]*) echo "shards must be a number: $n"; exit 1;; esac
+          [ "$n" -ge 1 ] && [ "$n" -le 16 ] || { echo "shards must be 1-16: $n"; exit 1; }
+          echo "shards=$n" >> "$GITHUB_OUTPUT"
+          echo "list=$(seq -s, 0 $((n - 1)) | sed 's/^/[/; s/$/]/')" >> "$GITHUB_OUTPUT"
+
+  mutants:
+    name: shard ${{ matrix.shard }}
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.list) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: mutants
+      - run: cargo install --locked "cargo-mutants@$CARGO_MUTANTS_VERSION"
+      - name: cargo mutants
+        env:
+          PACKAGE: ${{ inputs.package }}
+          FILE: ${{ inputs.file }}
+          RE: ${{ inputs.re }}
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ needs.plan.outputs.shards }}
+        run: |
+          args=(--package "$PACKAGE" --shard "$SHARD/$SHARDS" --in-place --no-shuffle -o mutants-run)
+          [ -n "$FILE" ] && args+=(--file "$FILE")
+          [ -n "$RE" ] && args+=(--re "$RE")
+          # Missed mutants are the result, not a failure of the job.
+          cargo mutants "${args[@]}" || code=$?
+          case "${code:-0}" in 0|2|3) ;; *) exit "$code";; esac
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mutants-shard-${{ matrix.shard }}
+          path: mutants-run/mutants.out
+          if-no-files-found: ignore
+
+  report:
+    name: report
+    needs: mutants
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: mutants-shard-*
+          path: shards
+      - name: summary
+        env:
+          PACKAGE: ${{ inputs.package }}
+        run: |
+          count() { cat shards/*/"$1".txt 2>/dev/null | grep -c . || true; }
+          {
+            echo "## Mutants: $PACKAGE"
+            echo
+            echo "| caught | missed | timeout | unviable |"
+            echo "|---|---|---|---|"
+            echo "| $(count caught) | $(count missed) | $(count timeout) | $(count unviable) |"
+            for kind in missed timeout; do
+              if [ "$(count $kind)" -gt 0 ]; then
+                echo
+                echo "### $kind"
+                echo
+                echo '```'
+                cat shards/*/$kind.txt | sort -V
+                echo '```'
+              fi
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

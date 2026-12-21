@@ -55,7 +55,11 @@ maturin develop -m crates/py/Cargo.toml && pytest -q crates/py/tests_py
    can be agreed before code is written.
 2. **Write the test first.** A bug fix comes with a test that fails without
    it. For order-path changes, show that the test catches the bug: break
-   the code on purpose and watch the test fail.
+   the code on purpose and watch the test fail. For a whole crate, the
+   **Mutants** workflow does that on GitHub's runners: Actions → Mutants →
+   Run workflow, or
+   `gh workflow run mutants.yml -f package=stratwright-alpaca -f file=crates/alpaca/src/venue.rs`.
+   The run's summary lists the changes no test noticed.
 3. **Record decisions.** Architecture choices get an ADR in `docs/adr/`
    (copy `0000-template.md`).
 4. **New venues** implement the `Venue` trait and must pass the venue kit
