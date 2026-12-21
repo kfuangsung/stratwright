@@ -11,6 +11,10 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 - **`AlpacaHistory::with_urls`**: the history source against other hosts
   (a mock or a proxy), as `AdapterConfig`'s URLs do for the venue.
+- **`AdapterConfig::data_stream_url`**: the market-data streams against
+  another host, each stream at its own path under it (`/stocks`,
+  `/crypto`, `/options`). **Breaking:** `AdapterConfig` literals need
+  `data_stream_url` (`None` keeps Alpaca's).
 
 ### Changed
 

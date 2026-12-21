@@ -139,6 +139,7 @@ async fn run_sessions_with(
         stock_feed: alpacars::data::enums::DataFeed::Iex,
         trading_url: Some(url.clone()),
         trading_stream_url: None,
+        data_stream_url: None,
         market_data: false,
         data_url: Some(url),
         bar_adjustment: None,
