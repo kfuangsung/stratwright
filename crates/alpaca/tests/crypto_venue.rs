@@ -602,6 +602,42 @@ async fn fills_found_by_asking_are_booked_and_close_the_order() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_catch_up_reports_fills_nothing_streamed() {
+    let mut r = Rig::start().await;
+    r.ex.lock().unwrap().quiet = true;
+    let a = r.order(Side::Buy, dec!(1)).await;
+    r.fill(a, dec!(1), Some(dec!(0.9975))).await;
+    r.venue.gap_fill().await;
+    let filled = tokio::time::timeout(SOON, async {
+        loop {
+            match r.rx.recv().await {
+                Some(EventKind::Order(o))
+                    if o.cid == a && matches!(o.update, OrderUpdate::Fill { .. }) =>
+                {
+                    return;
+                }
+                Some(_) => {}
+                None => std::future::pending::<()>().await,
+            }
+        }
+    })
+    .await;
+    assert!(filled.is_ok(), "the open order's fill, asked for");
+    assert_eq!(r.fee(SOON).await, Some(dec!(0.0025)));
+    // Closed now: the next catch-up neither asks nor reports it again.
+    let asked = r.ex.lock().unwrap().lookups;
+    r.venue.gap_fill().await;
+    assert_eq!(r.ex.lock().unwrap().lookups, asked);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while let Ok(e) = r.rx.try_recv() {
+        assert!(
+            !matches!(&e, EventKind::Order(o) if o.cid == a),
+            "reported twice: {e:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lookups_that_fail_are_errors_not_missing_orders() {
     let (ex, addr) = mock().await;
     let mut old = Rig::connect(ex.clone(), addr, 0).await;
