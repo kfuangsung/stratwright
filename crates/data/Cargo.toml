@@ -12,7 +12,7 @@ publish.workspace = true
 stratwright-core.workspace = true
 jiff.workspace = true
 arrow-array = "57"
-arrow-schema = "57"
+arrow-schema = "60"
 parquet = { version = "57", default-features = false, features = ["arrow", "zstd"] }
 
 [dev-dependencies]
