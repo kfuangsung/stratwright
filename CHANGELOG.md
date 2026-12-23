@@ -29,6 +29,15 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
   `From` impls take arrow 60's `ArrowError` and parquet 60's
   `ParquetError`.
 
+### Fixed
+
+- **Alpaca: an option order could be replaced only once.** The paper
+  account's stream reports such an order as `replaced` but says nothing
+  of its replacement, which the engine then held as pending and refused
+  to replace again. The adapter now accepts the replacement when it
+  reports the old order `Replaced`, unless something was already reported
+  on it. No API or journal format change.
+
 ## [0.2.0] - 2026-12-21
 
 Work toward running a strategy for days on a paper or live account,
