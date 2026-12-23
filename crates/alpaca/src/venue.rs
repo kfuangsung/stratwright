@@ -178,6 +178,9 @@ struct State {
     combo_parent: BTreeMap<ClientOrderId, uuid::Uuid>,
     /// Combo legs with a cancel in flight: a refusal answers only these.
     canceling: BTreeSet<ClientOrderId>,
+    /// Replacements sent, with nothing reported on them yet: see
+    /// [`AlpacaVenue::send`].
+    unreported: BTreeSet<ClientOrderId>,
 }
 
 /// Called when the adapter cannot go on (refused credentials).
@@ -590,22 +593,42 @@ impl AlpacaVenue {
         self.st.lock().expect("adapter state lock")
     }
 
+    /// Reports `updates` on `cid`.
+    ///
+    /// Alpaca reports a crypto replacement as `new`, but an option one not
+    /// at all (seen on paper): the old order's `replaced` is then the only
+    /// word that the new one works. So a `Replaced` also accepts the
+    /// replacement, unless something was already reported on it. The lock
+    /// is held throughout, so that no other report on the replacement goes
+    /// out between that check and the acceptance.
     fn send(&self, cid: ClientOrderId, updates: Vec<stratwright_core::OrderUpdate>) {
-        if updates.iter().any(|u| {
-            matches!(
-                u,
-                stratwright_core::OrderUpdate::Canceled
-                    | stratwright_core::OrderUpdate::Expired
-                    | stratwright_core::OrderUpdate::Rejected(_)
-                    | stratwright_core::OrderUpdate::Replaced { .. }
-            )
-        }) {
-            self.lock().open.remove(&cid);
+        use stratwright_core::OrderUpdate as U;
+        let mut st = self.lock();
+        if !updates.is_empty() {
+            st.unreported.remove(&cid);
         }
-        for update in updates {
+        let report = |cid, update| {
             let _ = self
                 .reports
                 .send(EventKind::Order(OrderEvent { cid, update }));
+        };
+        for update in updates {
+            if matches!(
+                update,
+                U::Canceled | U::Expired | U::Rejected(_) | U::Replaced { .. }
+            ) {
+                st.open.remove(&cid);
+            }
+            let replacement = match update {
+                U::Replaced { new_cid } => Some(new_cid),
+                _ => None,
+            };
+            report(cid, update);
+            if let Some(n) = replacement
+                && st.unreported.remove(&n)
+            {
+                report(n, U::Accepted);
+            }
         }
     }
 
@@ -1706,6 +1729,7 @@ impl Venue for AlpacaVenue {
                 {
                     let mut st = self.lock();
                     st.open.insert(*new_cid);
+                    st.unreported.insert(*new_cid);
                     st.intents.insert(*new_cid, intent);
                 }
                 match self.trading.replace_order_by_id(&id, &req).await {
@@ -1718,7 +1742,9 @@ impl Venue for AlpacaVenue {
                         // An unknown outcome keeps tracking the new id: the
                         // replace may have gone through.
                         if matches!(v, VenueError::Rejected(_) | VenueError::RateLimited) {
-                            self.lock().open.remove(new_cid);
+                            let mut st = self.lock();
+                            st.open.remove(new_cid);
+                            st.unreported.remove(new_cid);
                         }
                         Err(v)
                     }
@@ -1964,7 +1990,11 @@ impl Venue for AlpacaVenue {
         let s = map::order_state(&o, by);
         self.learn(cid, &o, s.open);
         if !s.open {
-            self.lock().open.remove(&cid);
+            // While it is open the caller may drop this answer, so only the
+            // end of a replacement counts as a report on it.
+            let mut st = self.lock();
+            st.open.remove(&cid);
+            st.unreported.remove(&cid);
         }
         // Fills learned here skip the stream: recorded now, before the
         // caller delivers them, and checked for an asset fee after (the fee
