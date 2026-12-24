@@ -10,6 +10,12 @@
 //! and seed reproduces the commands exactly ([`replay`]), which both checks
 //! determinism and rebuilds the engine's state on restart.
 //!
+//! The engine's own log lines are the exception: they are compared, but
+//! only reported apart ([`ReplayReport::first_log_mismatch`]). Their words
+//! change between versions, and a bot must still restart after an upgrade
+//! on a journal whose every order, request and decision it reproduces. What
+//! a strategy logs is the strategy's, and is held to the letter.
+//!
 //! Checkpoints ([`Record::Checkpoint`]) hold the engine's whole state between
 //! two inputs. A restart restores the latest one and replays only what
 //! follows it ([`resume`]); a replay from the start checks each one against
@@ -503,8 +509,13 @@ pub struct ReplayReport {
     pub inputs: u64,
     pub commands: u64,
     /// The first place the replayed commands differ from the journal's:
-    /// (record index, journaled, replayed).
+    /// (record index, journaled, replayed). The engine's own log lines do
+    /// not count.
     pub first_mismatch: Option<(usize, Vec<Command>, Vec<Command>)>,
+    /// The first place where only the engine's own log lines differ, as
+    /// [`Self::first_mismatch`]: another version, which words them
+    /// otherwise, wrote the journal.
+    pub first_log_mismatch: Option<(usize, Vec<Command>, Vec<Command>)>,
     /// The journal ends after an input whose commands were never written
     /// (a crash between the two): those commands, which were never sent.
     pub torn: Vec<Command>,
@@ -523,6 +534,17 @@ pub struct ReplayReport {
     /// [`resume`]: the latest checkpoint (record index), and why the replay
     /// did not begin from it.
     pub checkpoint_skipped: Option<(usize, String)>,
+}
+
+/// A log line of the engine's own, not a strategy's.
+fn engine_log(c: &Command) -> bool {
+    matches!(c, Command::Log { strategy: None, .. })
+}
+
+/// Whether two batches are the same but for the engine's own log lines.
+fn same_but_engine_logs(a: &[Command], b: &[Command]) -> bool {
+    let rest = |c: &&Command| !engine_log(c);
+    a.iter().filter(rest).eq(b.iter().filter(rest))
 }
 
 #[derive(Debug)]
@@ -835,8 +857,16 @@ fn replay_records<R: Borrow<Record>>(
     let mut linked: Option<(usize, String)> = None;
     let check = |rep: &mut ReplayReport, at: usize, got: Vec<Command>, want: &[Command]| {
         rep.commands += want.len() as u64;
-        if rep.first_mismatch.is_none() && got != want {
-            rep.first_mismatch = Some((at, want.to_vec(), got));
+        if got == want {
+            return;
+        }
+        let first = if same_but_engine_logs(&got, want) {
+            &mut rep.first_log_mismatch
+        } else {
+            &mut rep.first_mismatch
+        };
+        if first.is_none() {
+            *first = Some((at, want.to_vec(), got));
         }
     };
     for item in records {
@@ -1095,6 +1125,60 @@ mod tests {
             replay(&mut bare_engine(), 9, &[rec]),
             Err(ReplayError::Engine(EngineError::Adoption(_)))
         ));
+    }
+
+    /// A journal of 0.1.0's, whose engine printed its limits without
+    /// `band_max_age`: the words differ, the replay does not. Anything but
+    /// the engine's own log lines still must match.
+    #[test]
+    fn only_the_engines_own_log_lines_may_be_worded_otherwise() {
+        let old = [
+            r#"{"r":"in","ts":1796957269406582467,"input":{"k":"config","v":{"target":null,"text":"max_order_notional=50"}}}"#,
+            r#"{"r":"out","cmds":[{"Log":{"strategy":null,"level":"Info","msg":"risk limits changed: RiskLimits { max_order_notional: Some(Money(50)) }"}}]}"#,
+        ]
+        .map(|l| serde_json::from_str::<Record>(l).unwrap());
+        let replay = |out: Vec<Command>| {
+            let records = [
+                start(1_796_957_269, None),
+                old[0].clone(),
+                Record::Out { cmds: out },
+            ];
+            replay(&mut bare_engine(), 9, &records).unwrap()
+        };
+        let Record::Out { cmds } = &old[1] else {
+            panic!("{old:?}")
+        };
+
+        let rep = replay(cmds.clone());
+        assert_eq!(rep.first_mismatch, None);
+        let (at, want, got) = rep.first_log_mismatch.unwrap();
+        assert_eq!((at, &want), (1, cmds));
+        assert!(matches!(&got[..], [Command::Log { msg, .. }] if msg.contains("band_max_age")));
+        // Its own words: nothing to report.
+        let same = replay(got.clone());
+        assert_eq!((same.first_mismatch, same.first_log_mismatch), (None, None));
+        // A line more or less is wording too.
+        let rep = replay(vec![]);
+        assert_eq!(rep.first_mismatch, None);
+        assert_eq!(rep.first_log_mismatch.map(|(at, ..)| at), Some(1));
+
+        // Anything else beside it is not.
+        for other in [
+            Command::Log {
+                strategy: Some(StrategyId(0)),
+                level: stratwright_core::LogLevel::Info,
+                msg: "a strategy's".into(),
+            },
+            Command::Subscribe {
+                sym: stratwright_core::SymbolId(0),
+            },
+        ] {
+            let mut out = cmds.clone();
+            out.push(other);
+            let rep = replay(out.clone());
+            assert_eq!(rep.first_mismatch, Some((1, out, got.clone())));
+            assert_eq!(rep.first_log_mismatch, None);
+        }
     }
 
     /// Journals from before the target was recorded still read and replay;

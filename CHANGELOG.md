@@ -31,6 +31,15 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Fixed
 
+- **A journal resumes and replays across versions that word the engine's
+  own log lines differently.** Such a line counted as a mismatch, so a bot
+  could not restart on its journal after an upgrade (0.2.0 refused every
+  0.1.0 journal holding a config change: "risk limits changed" had
+  gained `band_max_age`). `ReplayReport::first_log_mismatch` now holds
+  the first such difference, `stratwright replay` and the start's log
+  mention it, and only orders, requests, decisions and strategies' own
+  logs must match. **Breaking:** `ReplayReport` literals need the new
+  field.
 - **Alpaca: an option order could be replaced only once.** The paper
   account's stream reports such an order as `replaced` but says nothing
   of its replacement, which the engine then held as pending and refused

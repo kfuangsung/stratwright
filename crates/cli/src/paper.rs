@@ -1020,7 +1020,12 @@ pub fn replay(cfg: &PaperConfig, verify: bool) -> Result<String, String> {
         rep.inputs,
         rep.commands,
         match &rep.first_mismatch {
-            None => "commands identical".to_owned(),
+            None => match &rep.first_log_mismatch {
+                None => "commands identical".to_owned(),
+                Some((at, ..)) => format!(
+                    "commands identical, but for the wording of the engine's own log lines (first at record {at}: another version wrote it)"
+                ),
+            },
             Some((at, want, got)) =>
                 format!("MISMATCH at record {at}: journal {want:?}, replay {got:?}"),
         },
@@ -3625,6 +3630,49 @@ every_minutes = 30
             .filter(|(_, r)| matches!(r, journal::Record::Checkpoint { .. }))
             .map(|(i, _)| i)
             .collect()
+    }
+
+    #[test]
+    fn replay_tells_reworded_engine_logs_from_other_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg();
+        c.journal = dir.path().join("j.jsonl");
+        let ts = Timestamp::from_secs(1_790_000_000);
+        let mut e = build_engine(&c, 5).unwrap();
+        let mut start = e.start(ts).unwrap().to_vec();
+        let mut write = |extra: stratwright_core::Command| {
+            let _ = std::fs::remove_file(&c.journal);
+            start.push(extra);
+            write_journal(
+                &c.journal,
+                &[
+                    journal::Record::Start {
+                        ts,
+                        seed: 5,
+                        target: Some(journal::build_target()),
+                        adopted: vec![],
+                        cash: None,
+                        seeded: vec![],
+                    },
+                    journal::Record::Out {
+                        cmds: start.clone(),
+                    },
+                ],
+            );
+            replay(&c, false).unwrap()
+        };
+        let line = |strategy| stratwright_core::Command::Log {
+            strategy,
+            level: stratwright_core::LogLevel::Info,
+            msg: "as another version put it".into(),
+        };
+        let out = write(line(None));
+        assert!(
+            out.contains("commands identical, but for the wording of the engine's own log lines (first at record 0:"),
+            "{out}"
+        );
+        let out = write(line(Some(stratwright_core::StrategyId(0))));
+        assert!(out.contains("MISMATCH at record 0"), "{out}");
     }
 
     #[test]
