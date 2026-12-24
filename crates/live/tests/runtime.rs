@@ -1047,6 +1047,70 @@ async fn a_resumed_session_knows_whether_the_market_was_open() {
     assert_eq!(s.summary.halted, None, "closed when it crashed");
 }
 
+/// Another bot's orders on the same account report here too. They are
+/// counted and the first is logged; none is journaled, and our own orders'
+/// reports are.
+#[tokio::test(start_paused = true)]
+async fn reports_on_another_bots_orders_are_counted_not_journaled() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    let theirs = [7001, 7002].map(stratwright_core::ClientOrderId::from_random_bits);
+    let s = session(
+        &path,
+        engine(2, dec!(1)),
+        vec![],
+        |c| c.log = Some(note),
+        |h| {
+            for cid in theirs {
+                for update in [OrderUpdate::Accepted, OrderUpdate::Canceled] {
+                    let _ = h.reports.send(EventKind::Order(OrderEvent { cid, update }));
+                }
+            }
+        },
+        5,
+    )
+    .await;
+    assert_eq!(s.summary.foreign_order_events, 4);
+    assert_eq!(s.summary.engine.unknown_order_events, 0);
+    let about = |cid| {
+        let id = format!("{cid}");
+        let notes = NOTES.lock().unwrap();
+        notes
+            .iter()
+            .filter(|n| n.contains(&id))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        about(theirs[0]),
+        [format!(
+            "Warn ignoring a report on order {}, which this engine does not hold: another bot trades this account? Further ones are only counted",
+            theirs[0]
+        )]
+    );
+    assert!(about(theirs[1]).is_empty());
+
+    let records = journal::read(&path).unwrap();
+    let mut ours = 0;
+    for r in &records {
+        if let journal::Record::In {
+            input: journal::Input::Order(o),
+            ..
+        } = r
+        {
+            assert!(!theirs.contains(&o.cid), "{o:?}");
+            ours += 1;
+        }
+    }
+    assert!(ours >= 2, "{ours}");
+    assert_eq!(
+        statuses(&s.summary.final_engine),
+        vec![OrderStatus::Filled; 2]
+    );
+    let rep = journal::replay(&mut engine(2, dec!(1)), SEED, &records).unwrap();
+    assert_eq!(rep.first_mismatch, None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_config_change_is_journaled_and_replays() {
     let dir = tempfile::tempdir().unwrap();
