@@ -758,6 +758,16 @@ fn open_journal(engine: &mut Engine, cfg: &LiveConfig) -> Result<Resume, LiveErr
                 &format!("checkpoint at journal record {at}: {why}"),
             );
         }
+        if let Some((at, ..)) = &rep.first_log_mismatch {
+            log(
+                ts,
+                None,
+                LogLevel::Info,
+                &format!(
+                    "the engine's log lines are worded otherwise from journal record {at} on: another version wrote it"
+                ),
+            );
+        }
     }
     if let Some((at, want, got)) = &rep.first_mismatch {
         return Err(LiveError::Replay(format!(

@@ -1287,6 +1287,71 @@ fn inputs_in(records: &[journal::Record]) -> u64 {
 }
 
 /// The runtime's own notes (strategy `None`), from the tests that ask.
+/// After an upgrade the engine may word its log lines otherwise. The bot
+/// resumes on its journal all the same, says so, and trades on; a journal
+/// whose orders differ is still refused.
+#[tokio::test(start_paused = true)]
+async fn a_restart_takes_a_journal_whose_engine_logs_are_worded_otherwise() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("j.jsonl");
+    let limits = |h: &stratwright_live::Handles| {
+        let _ = h
+            .reports
+            .send(EventKind::Config(stratwright_core::ConfigChange {
+                target: None,
+                text: "max_open_orders_total=7".into(),
+            }));
+    };
+    let first = session(&path, engine(99, dec!(1)), vec![], |_| {}, limits, 5).await;
+    let bought = first.summary.final_engine.ledger().qty(SPY);
+    let text = std::fs::read_to_string(&path).unwrap();
+    let old = text.replace("band_max_age: Some(60s), ", "");
+    assert_ne!(old, text);
+    std::fs::write(&path, &old).unwrap();
+    let at = journal::read(&path)
+        .unwrap()
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                journal::Record::In {
+                    input: journal::Input::Config(_),
+                    ..
+                }
+            )
+        })
+        .unwrap();
+
+    let log = |c: &mut LiveConfig| c.log = Some(note);
+    let s = session(&path, engine(99, dec!(1)), vec![], log, |_| {}, 5).await;
+    assert_eq!(s.summary.halted, None);
+    assert!(bought > Qty(dec!(0)));
+    assert!(
+        s.summary.final_engine.ledger().qty(SPY) > bought,
+        "trades on"
+    );
+    assert!(noted(&format!(
+        "Info the engine's log lines are worded otherwise from journal record {at} on: another version wrote it"
+    )));
+
+    // Another quantity in the journal's orders is no matter of words.
+    let other = old.replace(r#""qty":"1""#, r#""qty":"2""#);
+    assert_ne!(other, old);
+    std::fs::write(&path, &other).unwrap();
+    let (r, _) = run_session(
+        &path,
+        engine(99, dec!(1)),
+        Book::default(),
+        |_| {},
+        |_| {},
+        1,
+        1,
+    )
+    .await;
+    let e = r.expect_err("refused").to_string();
+    assert!(e.contains("start a new journal"), "{e}");
+}
+
 static NOTES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 fn note(
