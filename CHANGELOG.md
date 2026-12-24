@@ -18,6 +18,12 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Changed
 
+- **Another bot's orders on the same account no longer fill the journal and
+  the log.** The live runner journaled every report on an order it does
+  not hold, and the engine warned of each. Such reports are now dropped
+  before the journal: the first of a session is logged, and
+  `Summary::foreign_order_events` counts them (`Stats::unknown_order_events`
+  no longer grows in a live session). Older journals replay unchanged.
 - **Mutation testing on GitHub's runners**: a hand-started `Mutants`
   workflow runs `cargo mutants` on a package (optionally one file or a
   name regex), split across up to 16 runners, and lists what no test

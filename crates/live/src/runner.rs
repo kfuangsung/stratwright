@@ -11,6 +11,12 @@
 //! Each input is stamped `max(clock, engine time)`, journaled, applied, and
 //! its commands journaled (synced when they touch orders) before they go to
 //! the execution actor.
+//!
+//! An order report on an id the engine does not hold is another bot's on the
+//! same account (or a late word on an order long closed and forgotten). The
+//! engine could only ignore it, so it is neither stamped nor journaled: the
+//! first of a session is logged, and all are counted
+//! ([`Summary::foreign_order_events`]).
 
 use std::{
     collections::BTreeMap,
@@ -392,6 +398,8 @@ pub struct Summary {
     pub adopted: usize,
     pub inputs: u64,
     pub commands: u64,
+    /// Order reports on ids the engine does not hold, dropped unjournaled.
+    pub foreign_order_events: u64,
     pub halted: Option<String>,
     pub journal_records: u64,
     pub engine: Stats,
@@ -423,11 +431,41 @@ struct Core<V: Venue> {
     /// start).
     last_checkpoint: Timestamp,
     checkpoints: u64,
+    foreign_order_events: u64,
 }
 
 impl<V: Venue> Core<V> {
     fn stamp(&self, clock: &Clock) -> Timestamp {
         clock.now().max(self.engine.now())
+    }
+
+    /// A venue report: journaled and applied, unless it is on an order that
+    /// is not ours. Ours are in the engine before they leave for the venue,
+    /// and a restart rebuilds them before it hears from it.
+    fn report(&mut self, clock: &Clock, k: EventKind) -> Result<(), LiveError> {
+        if let EventKind::Order(o) = &k
+            && self.engine.order(o.cid).is_none()
+        {
+            self.foreign_order_events += 1;
+            if self.foreign_order_events == 1
+                && let Some(log) = self.cfg.log
+            {
+                log(
+                    self.stamp(clock),
+                    None,
+                    LogLevel::Warn,
+                    &format!(
+                        "ignoring a report on order {}, which this engine does not hold: another bot trades this account? Further ones are only counted",
+                        o.cid
+                    ),
+                );
+            }
+            return Ok(());
+        }
+        match Input::from_event(&stratwright_core::Event::new(Timestamp::EPOCH, k)) {
+            Some(i) => self.input(clock, i),
+            None => Ok(()),
+        }
     }
 
     fn input(&mut self, clock: &Clock, input: Input) -> Result<(), LiveError> {
@@ -924,6 +962,7 @@ pub async fn run<V: Venue>(
         open_since: None,
         last_checkpoint: Timestamp::MIN,
         checkpoints: 0,
+        foreign_order_events: 0,
     };
     let kill_flag = handles.kill_flag.clone();
     drop(handles);
@@ -1094,11 +1133,7 @@ pub async fn run<V: Venue>(
             },
             // Before the data branches: a busy feed must not starve it.
             _ = stale_tick.tick() => core.check_stale(&clock)?,
-            Some(k) = inputs.reports.recv() => {
-                if let Some(i) = Input::from_event(&stratwright_core::Event::new(Timestamp::EPOCH, k)) {
-                    core.input(&clock, i)?;
-                }
-            }
+            Some(k) = inputs.reports.recv() => core.report(&clock, k)?,
             () = async { sleep_until(wake.expect("guarded")).await }, if wake.is_some() => {
                 core.input(&clock, Input::Advance)?;
             }
@@ -1137,6 +1172,7 @@ pub async fn run<V: Venue>(
         commands,
         recon,
         checkpoints,
+        foreign_order_events,
         ..
     } = core;
     drop(exec);
@@ -1150,6 +1186,7 @@ pub async fn run<V: Venue>(
         checkpoints,
         inputs: n_inputs,
         commands,
+        foreign_order_events,
         halted: engine.halted().map(str::to_owned),
         journal_records: journal.records(),
         engine: engine.stats(),
