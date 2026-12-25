@@ -765,6 +765,60 @@ async fn reconciliation_ignores_foreign_state_and_halts_on_a_real_gap() {
     );
 }
 
+/// An order that ends while the venue answers for the account is still
+/// listed in that answer. It is no orphan: nothing is asked, so its history
+/// is not reported a second time. Listed again at the next run, it is one:
+/// the engine is told the venue holds it open, and logs the error.
+#[tokio::test(start_paused = true)]
+async fn an_order_that_ended_during_the_snapshot_is_not_an_orphan() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lc = LiveConfig::new(SEED, dir.path().join("j.jsonl"));
+    lc.reconcile_every = None;
+    let (h, inputs) = channels(&lc);
+    let venue = Arc::new(MockVenue {
+        reports: h.reports.clone(),
+        px: 500.0,
+        book: Mutex::new(Book {
+            instruments: engine(1, dec!(1)).instruments().clone(),
+            ..Book::default()
+        }),
+    });
+    let task = tokio::spawn(run(
+        engine(2, dec!(1)),
+        venue.clone(),
+        h.clone(),
+        inputs,
+        Clock::starting_at(t0()),
+        lc,
+    ));
+    h.market.quote(quote(500.0));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let cids: Vec<_> = venue.book.lock().unwrap().orders.keys().copied().collect();
+    let [raced, orphan] = cids[..] else {
+        panic!("{cids:?}")
+    };
+    // `raced` is listed once, `orphan` twice; both are filled by now.
+    for listed in [&[raced, orphan][..], &[orphan], &[]] {
+        let mut snap = venue.snapshot().await.unwrap();
+        snap.open_orders.extend(listed.iter().map(|cid| VenueOrder {
+            client_id: render_cid(*cid),
+            instrument: InstrumentId::equity("SPY"),
+            filled: Decimal::ZERO,
+        }));
+        h.control(Control::Reconcile(snap)).await;
+        tokio::time::sleep(Duration::from_secs(10)).await;
+    }
+    h.stop().await;
+    let s = task.await.unwrap().unwrap();
+    assert_eq!(s.reconcile.orphans, 1);
+    // The orphan's history again: `Accepted` is the error, the fill a
+    // duplicate.
+    assert_eq!(s.engine.invalid_order_updates, 1);
+    assert_eq!(s.engine.duplicate_order_updates, 1);
+    assert_eq!(statuses(&s.final_engine), vec![OrderStatus::Filled; 2]);
+    assert_eq!(s.halted, None);
+}
+
 #[test]
 fn client_ids_carry_the_prefix() {
     let cid = ClientOrderId::from_random_bits(42);

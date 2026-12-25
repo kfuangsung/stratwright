@@ -88,8 +88,8 @@ replay, and honest about every failure.
    - A venue position larger than ours, in the same direction, is ours
      plus a foreign part.
    - These are problems:
-     - an orphan (our order open at the venue but closed in the engine):
-       resynced;
+     - an orphan (our order open at the venue but closed in the engine),
+       twice running: resynced;
      - an engine-open order the venue doesn't list, twice running:
        resynced;
      - a position the account cannot contain, twice running: halt.
