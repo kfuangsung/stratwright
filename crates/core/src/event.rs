@@ -398,7 +398,7 @@ impl ChainQuote {
 
     /// The midpoint, if both sides are quoted and not crossed.
     pub fn mid(&self) -> Option<f64> {
-        (self.bid > 0.0 && self.ask >= self.bid).then(|| (self.bid + self.ask) / 2.0)
+        (self.bid > 0.0 && self.ask >= self.bid).then_some((self.bid + self.ask) / 2.0)
     }
 }
 
