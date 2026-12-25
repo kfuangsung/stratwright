@@ -18,6 +18,11 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ### Changed
 
+- **A session's last line says what its account checks found**: how many
+  reconciliations ran, and the unexpected open orders, missing orders and
+  position mismatches they counted (`Summary::reconcile`). `paper` and
+  `live` print it, dry runs included, and send it to the notifier. The
+  rest of the line is unchanged.
 - **Another bot's orders on the same account no longer fill the journal and
   the log.** The live runner journaled every report on an order it does
   not hold, and the engine warned of each. Such reports are now dropped
