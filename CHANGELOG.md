@@ -7,6 +7,23 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-25
+
+Fixes found by running bots for days on Alpaca paper. In short:
+
+- **Option orders can be replaced more than once on Alpaca.** Confirmed on
+  the paper account: one order replaced six times in a row.
+- **A journal resumes after an upgrade** that only words the engine's own
+  log lines differently.
+- **Less noise.** Another bot's orders on the same account stay out of the
+  journal, and an order that ends during an account check no longer logs a
+  false error.
+- **A session's last line says what its account checks found.**
+
+Before 1.0, minor versions may break: `AdapterConfig` and `ReplayReport`
+literals need a new field each, and `DataError` converts from newer arrow
+and parquet errors. Journals and snapshots from 0.2.0 resume as before.
+
 ### Added
 
 - **`AlpacaHistory::with_urls`**: the history source against other hosts
@@ -728,6 +745,7 @@ nothing here has traded real money.
   MSRV, cargo-deny, invariants, Python and spikes; a docs site; release
   binaries and Python wheels.
 
-[Unreleased]: https://github.com/kfuangsung/stratwright/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/kfuangsung/stratwright/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/kfuangsung/stratwright/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/kfuangsung/stratwright/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/kfuangsung/stratwright/releases/tag/v0.1.0

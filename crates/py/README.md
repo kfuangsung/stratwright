@@ -17,7 +17,7 @@ each [GitHub release](https://github.com/kfuangsung/stratwright/releases):
 
 ```sh
 pip install polars
-pip install stratwright-0.2.0-cp312-cp312-<platform>.whl   # the file for your platform
+pip install stratwright-0.3.0-cp312-cp312-<platform>.whl   # the file for your platform
 ```
 
 ## Build from source (project `.venv`)
