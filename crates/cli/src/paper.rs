@@ -2193,16 +2193,45 @@ async fn drive<V: stratwright_live::Venue>(
         t.abort();
     }
     let end = format!(
-        "{mode:?} session ended: {} inputs, {} commands, resumed {}, halted {:?}",
-        s.inputs, s.commands, s.resumed, s.halted
+        "{mode:?} session ended: {} inputs, {} commands, resumed {}, halted {:?}, {}",
+        s.inputs,
+        s.commands,
+        s.resumed,
+        s.halted,
+        account_checks(&s.reconcile)
     );
     crate::notify::notify_wait(&end).await;
     Ok(format!("{end}\n"))
 }
 
+/// What the session's reconciliations found, for its last line. A problem
+/// that lasts counts once for each check that finds it.
+fn account_checks(c: &stratwright_live::recon::Counts) -> String {
+    format!(
+        "account checks: {} run, {} unexpected open orders, {} missing orders, {} position mismatches",
+        c.runs, c.orphans, c.missing, c.mismatches
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_line_says_what_the_account_checks_found() {
+        let c = stratwright_live::recon::Counts {
+            runs: 1460,
+            orphans: 2,
+            missing: 3,
+            foreign_positions: 50,
+            mismatches: 4,
+            graced: 60,
+        };
+        assert_eq!(
+            account_checks(&c),
+            "account checks: 1460 run, 2 unexpected open orders, 3 missing orders, 4 position mismatches"
+        );
+    }
 
     macro_rules! dec {
         ($e:literal) => {
