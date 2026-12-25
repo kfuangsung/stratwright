@@ -52,6 +52,12 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
   to replace again. The adapter now accepts the replacement when it
   reports the old order `Replaced`, unless something was already reported
   on it. No API or journal format change.
+- **A false error when an order ended during a reconciliation.** The
+  venue's answer still listed the order, so the live runner took it for an
+  orphan and asked about it at once; its history came again and the engine
+  logged "order is already terminal: Accepted". An orphan is now asked
+  about when two reconciliations in a row list it, as a missing order
+  already was.
 
 ## [0.2.0] - 2026-12-21
 

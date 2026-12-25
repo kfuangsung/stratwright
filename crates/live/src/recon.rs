@@ -8,7 +8,8 @@
 //!
 //! What counts as a problem:
 //! - one of our orders open at the venue that the engine thinks is closed
-//!   (an orphan): resynced at once;
+//!   (an orphan), twice in a row (once could be an order that ended while
+//!   the venue was answering): resynced;
 //! - an order the engine thinks is open that the venue does not list, twice
 //!   in a row (once could be a report in flight): resynced;
 //! - a position the venue's account cannot contain (smaller, or the other
@@ -67,6 +68,8 @@ pub struct Outcome {
 
 #[derive(Debug, Default)]
 pub struct Reconciler {
+    /// Closed here, listed as open by the last snapshot.
+    listed: BTreeSet<ClientOrderId>,
     missing: BTreeMap<ClientOrderId, u32>,
     positions: BTreeMap<SymbolId, u32>,
     /// When each option-related mismatch was first seen, while it lasts.
@@ -104,14 +107,22 @@ impl Reconciler {
             .filter(|o| o.status().is_open())
             .map(|o| o.cid)
             .collect();
+        let mut listed = BTreeSet::new();
         for cid in at_venue.difference(&open) {
             // Ours only if this engine placed it: another stratwright
             // process on the account uses the same prefix.
-            if engine.order(*cid).is_some() {
+            if engine.order(*cid).is_none() {
+                continue;
+            }
+            // An order that ended while the snapshot was on its way is
+            // still in it.
+            if self.listed.contains(cid) {
                 self.counts.orphans += 1;
                 out.resync.push(*cid);
             }
+            listed.insert(*cid);
         }
+        self.listed = listed;
         let mut missing = BTreeMap::new();
         for cid in open.difference(&at_venue) {
             // An order still pending its first ack may not be listed yet.
@@ -385,12 +396,13 @@ mod tests {
     }
 
     /// An order of ours the venue lists that we hold closed is asked about
-    /// at once; one the venue does not list that we hold open, only when it
-    /// is still not listed at the next run (an order not yet acked may not
-    /// be). Orders this engine never placed, ours by prefix or not, are
-    /// another process's.
+    /// when it is still listed at the next run (it may have ended while the
+    /// venue was answering), and at every run from then on; one the venue
+    /// does not list that we hold open, when it is still not listed at the
+    /// next run (an order not yet acked may not be). Orders this engine
+    /// never placed, ours by prefix or not, are another process's.
     #[test]
-    fn orphans_are_asked_about_at_once_and_missing_orders_at_the_second_run() {
+    fn orphans_and_missing_orders_are_asked_about_at_the_second_run() {
         let (e, [a, b, c]) = bidding();
         assert!(e.order(c).is_some_and(|o| !o.status().is_open()));
         let other = render_cid(ClientOrderId::from_random_bits(999));
@@ -399,25 +411,25 @@ mod tests {
         let mut r = Reconciler::default();
 
         let out = r.check(&e, &snap, at(3));
-        assert_eq!(out.resync, vec![c], "the orphan; b may be pending");
-        assert_eq!((r.counts().orphans, r.counts().missing), (1, 0));
+        assert_eq!(out.resync, vec![], "c may just have ended; b be pending");
+        assert_eq!((r.counts().orphans, r.counts().missing), (0, 0));
         let out = r.check(&e, &snap, at(4));
-        assert_eq!(out.resync, vec![c, b], "b unlisted twice");
-        assert_eq!((r.counts().orphans, r.counts().missing), (2, 1));
+        assert_eq!(out.resync, vec![c, b], "c listed twice, b unlisted twice");
+        assert_eq!((r.counts().orphans, r.counts().missing), (1, 1));
         // Asked about, b's count starts over: the answer gets a run to
         // land before b is asked about again.
         let out = r.check(&e, &snap, at(5));
         assert_eq!(out.resync, vec![c]);
-        assert_eq!((r.counts().orphans, r.counts().missing), (3, 1));
+        assert_eq!((r.counts().orphans, r.counts().missing), (2, 1));
         let out = r.check(&e, &snap, at(6));
         assert_eq!(out.resync, vec![c, b]);
-        assert_eq!((r.counts().orphans, r.counts().missing), (4, 2));
+        assert_eq!((r.counts().orphans, r.counts().missing), (3, 2));
         assert_eq!(out.halt, None, "orders alone never halt");
 
-        // Listed again: b's count starts over too.
+        // Listed again: b's count starts over too. So does c's, not listed.
         let rb = render_cid(b);
         assert_eq!(r.check(&e, &listing(&[&ra, &rb]), at(7)).resync, vec![]);
-        assert_eq!(r.check(&e, &snap, at(8)).resync, vec![c]);
+        assert_eq!(r.check(&e, &snap, at(8)).resync, vec![]);
         assert_eq!(r.check(&e, &snap, at(9)).resync, vec![c, b]);
         assert_eq!(r.counts().runs, 7);
     }
