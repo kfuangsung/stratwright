@@ -7,6 +7,12 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before
 
 ## [Unreleased]
 
+### Changed
+
+- **Releases are for Linux x86_64 only**, from 0.3.0 on: no more macOS CLI
+  or wheels. GitHub's macOS runners were too scarce to build 0.3.0. On
+  macOS, build from source.
+
 ## [0.3.0] - 2026-12-25
 
 Fixes found by running bots for days on Alpaca paper. In short:

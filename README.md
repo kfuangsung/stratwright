@@ -68,9 +68,9 @@ flowchart LR
 
 ### Install
 
-Prebuilt CLI binaries (Linux x86_64, macOS arm64) and Python wheels are on
-the [releases page](https://github.com/kfuangsung/stratwright/releases).
-Or build from source (Rust 1.89+):
+A prebuilt CLI and Python wheels for Linux x86_64 are on the
+[releases page](https://github.com/kfuangsung/stratwright/releases).
+Anywhere else, build from source (Rust 1.89+):
 
 ```sh
 git clone https://github.com/kfuangsung/stratwright && cd stratwright
