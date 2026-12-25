@@ -27,7 +27,7 @@ pub fn percentile(history: &[f64], x: f64) -> Option<f64> {
     let (below, n) = usable.fold((0usize, 0usize), |(b, n), v| {
         (b + usize::from(*v < x), n + 1)
     });
-    (n > 0).then(|| below as f64 / n as f64)
+    (n > 0).then_some(below as f64 / n as f64)
 }
 
 /// Drawdown from the running high-water mark.
