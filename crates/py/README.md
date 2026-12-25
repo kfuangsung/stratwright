@@ -12,12 +12,12 @@ API reference: <https://kfuangsung.github.io/stratwright/python/>
 
 ## Install a release wheel
 
-Wheels for CPython 3.10–3.13 (Linux x86_64, macOS arm64) are attached to
-each [GitHub release](https://github.com/kfuangsung/stratwright/releases):
+Wheels for CPython 3.10–3.13 on Linux x86_64 are attached to each
+[GitHub release](https://github.com/kfuangsung/stratwright/releases):
 
 ```sh
 pip install polars
-pip install stratwright-0.3.0-cp312-cp312-<platform>.whl   # the file for your platform
+pip install stratwright-0.3.0-cp312-cp312-manylinux_2_28_x86_64.whl   # cp312: Python 3.12
 ```
 
 ## Build from source (project `.venv`)
